@@ -1197,86 +1197,91 @@ def _build_weinstein_daily_chart(df_daily: pd.DataFrame, company_name: str, code
 
 def _build_weinstein_reference_chart() -> go.Figure:
     """
-    첨부 Stock XYZ 이미지와 동일하게
-    - 고점저항구간(y: 70.0 ~ 79.0)은 이동평균선 위쪽,
-    - 지지구간(y: 32.0 ~ 40.5)은 이동평균선 아래쪽(y: 44.5 ~ 49.0)
-    에 위치하도록 기준 다이어그램을 차트 객체로 고정 렌더링
+    첨부 Stock XYZ 이미지와 동일한 구조로 기준 다이어그램 렌더링:
+    - 이동평균선(검은 곡선): 좌측 상승 -> 고점저항구간 하단(y~69) 정점 -> 하락(역배열구간 위) ->
+      지지구간 상단(y~44.5) 바닥 라운드 -> 우상향(정배열구간 아래)
+    - 고점저항구간: y 69.5 ~ 78.5 (이동평균선 위쪽)
+    - 지지구간: y 31.5 ~ 40.0 (이동평균선 아래쪽)
     """
     t = np.linspace(0, 100, 600)
 
-    # 이동평균선: 상단 고점저항구간(70~79) 아래에서 상승 -> 고점 이탈 후 하락 ->
-    # 하단 지지구간(32~40.5) 위쪽(44.5~49.0)에서 바닥을 다지며 상승 전환
+    # 1. 이동평균선 곡선 (첨부 Stock XYZ 이미지와 동일한 매끄러운 S자/U자 흐름)
+    # x: 0~34 -> 49.0 ~ 69.5 (상단 박스권 하단 지지선 부근까지 완만 상승)
+    # x: 34~67 -> 69.5 -> 44.5 (하락하며 지지구간 박스권 위쪽에서 완만한 바닥 형성)
+    # x: 67~100 -> 44.5 -> 67.5 (우상향하며 정배열구간 아래를 지지)
     ma_curve = np.zeros_like(t)
     for i, x_val in enumerate(t):
-        if x_val <= 36.0:
-            prog_top = x_val / 36.0
-            ma_curve[i] = 51.0 + 17.5 * np.sin(prog_top * np.pi * 0.5)
-        elif x_val <= 63.0:
-            prog_dn = (x_val - 36.0) / 27.0
-            ma_curve[i] = 68.5 - 23.5 * (prog_dn ** 1.1)
-        elif x_val <= 78.0:
-            prog_bot = (x_val - 63.0) / 15.0
-            ma_curve[i] = 45.0 + 3.5 * np.sin(prog_bot * np.pi)
+        if x_val <= 34.0:
+            u = x_val / 34.0
+            ma_curve[i] = 49.0 + 20.5 * (u ** 1.15)
+        elif x_val <= 67.0:
+            u = (x_val - 34.0) / 33.0
+            # 코사인 보간으로 고점(69.5)에서 부드럽게 꺾여 바닥(44.5)에 도달
+            ma_curve[i] = 44.5 + 25.0 * (0.5 * (1.0 + np.cos(np.pi * u)))
         else:
-            prog_up = (x_val - 78.0) / 22.0
-            ma_curve[i] = 45.0 + 27.0 * (prog_up ** 1.2)
+            u = (x_val - 67.0) / 33.0
+            ma_curve[i] = 44.5 + 23.0 * (u ** 1.25)
 
-    # 주가 파동: 고점저항구간 박스권(70~79) -> 역배열 하락 ->
-    # 지지구간 박스권(32~40.5, 이동평균선 아래) -> Breakout/Pullback -> 정배열 상승
+    # 2. 주가 파동 곡선
+    # - x < 10: 상승 진입 후 상단 박스권 진입
+    # - x 10~36: 고점저항구간(69.5 ~ 78.5) 내 4차례 파동
+    # - x 36~57.5: Breakdown & Pullback 후 역배열 하락(이동평균선 아래)
+    # - x 57.5~76: 지지구간(31.5 ~ 40.0) 내 파동(이동평균선 아래쪽 박스권)
+    # - x 76~98: Breakout & Pullback 후 정배열 상승(이동평균선 위, 빨간 추세선 아래 지지)
     wave = np.zeros_like(t)
     for i, x_val in enumerate(t):
-        if x_val < 36.5:
-            if x_val < 10.0:
-                wave[i] = 52.0 + (x_val / 10.0) * 24.0
-            else:
-                box_t = (x_val - 10.0) / 26.5
-                wave[i] = 74.5 + 4.2 * np.sin(box_t * np.pi * 7.0)
-        elif x_val < 58.0:
-            prog = (x_val - 36.5) / 21.5
-            pullback_bump = 4.0 * np.exp(-((x_val - 39.5) / 2.0) ** 2)
-            saw = 2.4 * np.sin(x_val * 1.45)
-            wave[i] = 70.0 - 33.5 * prog + pullback_bump + saw
-        elif x_val < 76.5:
-            box_b = (x_val - 58.0) / 18.5
-            # 지지구간 박스권(32.0 ~ 40.5) 내에서 이동평균선 아래 파동 형성
-            wave[i] = 36.2 + 3.8 * np.sin(box_b * np.pi * 6.5)
+        if x_val < 10.0:
+            wave[i] = 44.0 + (x_val / 10.0) * 32.0
+        elif x_val < 36.0:
+            box_u = (x_val - 10.0) / 26.0
+            # 상단 박스권(69.5 ~ 78.5) 안에서 등락 (중심 74.0, 진폭 4.0)
+            wave[i] = 74.0 + 4.0 * np.sin(box_u * np.pi * 7.0)
+        elif x_val < 57.5:
+            prog = (x_val - 36.0) / 21.5
+            pullback_peak = 4.2 * np.exp(-((x_val - 39.2) / 1.8) ** 2)
+            saw = 2.3 * np.sin((x_val - 36.0) * 1.45)
+            wave[i] = 69.5 - 35.5 * prog + pullback_peak + saw
+        elif x_val < 76.0:
+            box_d = (x_val - 57.5) / 18.5
+            # 하단 지지구간 박스권(31.5 ~ 40.0) 내에서 파동 형성 (중심 35.8, 진폭 3.8)
+            wave[i] = 35.8 + 3.8 * np.sin(box_d * np.pi * 6.5)
         else:
-            prog_up = (x_val - 76.5) / 23.5
-            bo_spike = 5.2 * np.exp(-((x_val - 78.0) / 1.7) ** 2)
-            saw_up = 2.6 * np.sin(x_val * 1.4)
-            wave[i] = 40.5 + 36.5 * prog_up + bo_spike + saw_up
+            prog_up = (x_val - 76.0) / 22.0
+            breakout_peak = 5.5 * np.exp(-((x_val - 77.8) / 1.6) ** 2)
+            saw_up = 2.6 * np.sin((x_val - 76.0) * 1.45)
+            wave[i] = 40.0 + 38.0 * prog_up + breakout_peak + saw_up
 
     fig = go.Figure()
 
-    # 1. 고점저항구간 박스권 (이동평균선 위쪽 y: 70.0 ~ 79.0)
+    # 1. 고점저항구간 박스권 (이동평균선 위쪽 y: 69.5 ~ 78.5)
     fig.add_shape(
         type="rect",
         x0=9.5,
         x1=36.0,
-        y0=70.0,
-        y1=79.0,
-        fillcolor="rgba(239, 68, 68, 0.15)",
+        y0=69.5,
+        y1=78.5,
+        fillcolor="rgba(239, 68, 68, 0.14)",
         line=dict(color="#ef4444", width=1.6, dash="dash"),
     )
-    fig.add_shape(type="line", x0=9.5, x1=36.0, y0=79.0, y1=79.0, line=dict(color="#ef4444", width=4.5))
-    fig.add_shape(type="line", x0=9.5, x1=36.0, y0=70.0, y1=70.0, line=dict(color="#111827", width=1.8))
+    fig.add_shape(type="line", x0=9.5, x1=36.0, y0=78.5, y1=78.5, line=dict(color="#ef4444", width=4.5))
+    fig.add_shape(type="line", x0=9.5, x1=36.0, y0=69.5, y1=69.5, line=dict(color="#111827", width=1.8))
 
-    # 2. 지지구간 박스권 (이동평균선 아래쪽 y: 32.0 ~ 40.5)
+    # 2. 지지구간 박스권 (이동평균선 아래쪽 y: 31.5 ~ 40.0)
     fig.add_shape(
         type="rect",
         x0=56.5,
         x1=82.0,
-        y0=32.0,
-        y1=40.5,
-        fillcolor="rgba(59, 130, 246, 0.15)",
+        y0=31.5,
+        y1=40.0,
+        fillcolor="rgba(59, 130, 246, 0.14)",
         line=dict(color="#2563eb", width=1.6, dash="dash"),
     )
-    fig.add_shape(type="line", x0=56.5, x1=82.0, y0=40.5, y1=40.5, line=dict(color="#111827", width=1.8))
-    fig.add_shape(type="line", x0=56.5, x1=82.0, y0=32.0, y1=32.0, line=dict(color="#ef4444", width=4.5))
+    fig.add_shape(type="line", x0=56.5, x1=82.0, y0=40.0, y1=40.0, line=dict(color="#111827", width=1.8))
+    fig.add_shape(type="line", x0=56.5, x1=82.0, y0=31.5, y1=31.5, line=dict(color="#ef4444", width=4.5))
 
     # 3. Downtrend & Uptrend 빨간 추세선
-    fig.add_shape(type="line", x0=36.5, x1=56.5, y0=73.5, y1=34.5, line=dict(color="#ef4444", width=3.6))
-    fig.add_shape(type="line", x0=75.0, x1=98.0, y0=35.5, y1=69.5, line=dict(color="#ef4444", width=3.6))
+    fig.add_shape(type="line", x0=36.0, x1=56.5, y0=72.5, y1=33.5, line=dict(color="#ef4444", width=3.6))
+    fig.add_shape(type="line", x0=75.0, x1=98.0, y0=35.0, y1=70.5, line=dict(color="#ef4444", width=3.6))
 
     fig.add_trace(
         go.Scatter(
@@ -1300,23 +1305,23 @@ def _build_weinstein_reference_chart() -> go.Figure:
     )
 
     annotations = [
-        dict(x=22.8, y=86.0, text="<b>Resistance<br>zone</b>", showarrow=False, font=dict(size=10, color="#1f2937")),
-        dict(x=22.8, y=81.6, text="<b>고점저항구간</b>", showarrow=False, font=dict(size=14, color="#111827")),
-        dict(x=8.7, y=74.5, xanchor="right", text="<b>Trading<br>range</b>", showarrow=False, font=dict(size=9.5, color="#1f2937")),
-        dict(x=15.0, y=70.0, ax=0, ay=24, text="<b>Support<br>area</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
-        dict(x=32.0, y=70.0, ax=-18, ay=24, text="<b>Breakdown</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
-        dict(x=39.5, y=71.0, ax=24, ay=-20, text="<b>Pullback</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
-        dict(x=44.5, y=55.5, xanchor="right", text="<b>Downtrend</b>", textangle=56, showarrow=False, font=dict(size=9.5, color="#111827")),
-        dict(x=33.5, y=51.5, text="<b>역배열구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
-        dict(x=62.5, y=32.0, ax=-18, ay=24, text="<b>Support<br>area</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
-        dict(x=70.5, y=28.5, text="<b>지지구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
-        dict(x=75.0, y=40.5, ax=12, ay=22, text="<b>Resistance<br>zone</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
-        dict(x=82.8, y=36.3, xanchor="left", text="<b>Trading<br>range</b>", showarrow=False, font=dict(size=9.5, color="#1f2937")),
-        dict(x=76.5, y=40.5, ax=-24, ay=-26, text="<b>Breakout</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#111827")),
-        dict(x=81.0, y=40.5, ax=24, ay=0, text="<b>Pullback</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#111827")),
-        dict(x=75.0, y=61.5, text="<b>정배열구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
-        dict(x=85.0, y=56.0, text="<b>Uptrend</b>", textangle=-42, showarrow=False, font=dict(size=9.5, color="#111827")),
-        dict(x=94.0, y=54.0, xanchor="left", text="<b>Trendline</b>", showarrow=False, font=dict(size=9.5, color="#111827")),
+        dict(x=22.8, y=85.5, text="<b>Resistance<br>zone</b>", showarrow=False, font=dict(size=10, color="#1f2937")),
+        dict(x=22.8, y=81.0, text="<b>고점저항구간</b>", showarrow=False, font=dict(size=14, color="#111827")),
+        dict(x=8.7, y=74.0, xanchor="right", text="<b>Trading<br>range</b>", showarrow=False, font=dict(size=9.5, color="#1f2937")),
+        dict(x=15.0, y=69.5, ax=0, ay=24, text="<b>Support<br>area</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
+        dict(x=32.0, y=69.5, ax=-18, ay=24, text="<b>Breakdown</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
+        dict(x=39.2, y=70.5, ax=24, ay=-20, text="<b>Pullback</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
+        dict(x=44.2, y=55.5, xanchor="right", text="<b>Downtrend</b>", textangle=56, showarrow=False, font=dict(size=9.5, color="#111827")),
+        dict(x=33.0, y=51.5, text="<b>역배열구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
+        dict(x=62.0, y=31.5, ax=-18, ay=24, text="<b>Support<br>area</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
+        dict(x=70.0, y=28.0, text="<b>지지구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
+        dict(x=75.0, y=40.0, ax=12, ay=22, text="<b>Resistance<br>zone</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
+        dict(x=82.8, y=35.8, xanchor="left", text="<b>Trading<br>range</b>", showarrow=False, font=dict(size=9.5, color="#1f2937")),
+        dict(x=76.0, y=40.0, ax=-24, ay=-26, text="<b>Breakout</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#111827")),
+        dict(x=81.0, y=40.0, ax=24, ay=0, text="<b>Pullback</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
+        dict(x=75.0, y=62.5, text="<b>정배열구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
+        dict(x=85.0, y=57.0, text="<b>Uptrend</b>", textangle=-42, showarrow=False, font=dict(size=9.5, color="#111827")),
+        dict(x=94.0, y=54.5, xanchor="left", text="<b>Trendline</b>", showarrow=False, font=dict(size=9.5, color="#111827")),
         dict(
             x=2.0,
             y=16.5,
