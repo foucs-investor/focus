@@ -199,17 +199,18 @@ def _trim_2y_period(df: pd.DataFrame) -> pd.DataFrame:
     return df.loc[df.index >= (last_dt - pd.DateOffset(years=2))].copy()
 
 
-def _detect_zone_bands(
+def _detect_trading_zones(
     df: pd.DataFrame,
     window: int = 8,
-    band_pct: float = 0.032,
-) -> tuple[dict | None, dict | None]:
+    band_width_pct: float = 0.035,
+    max_zones: int = 3,
+) -> list[dict]:
     """
-    첨부 이미지의 '저항 지역' 및 '지지 지역' 개념을 반영해
-    현재 종가 기준 상단 핵심 저항 지역(resistance_zone)과 하단 핵심 지지 지역(support_zone)을 산출합니다.
+    OHLCV 데이터에서 주요 스윙 고점·저점 및 종가 밀집도를 바탕으로
+    핵심 트레이딩 구간(low_price ~ high_price)을 추출합니다.
     """
     if df.empty or len(df) < window * 2 + 1:
-        return None, None
+        return []
 
     highs = df["High"].to_numpy(dtype=float)
     lows = df["Low"].to_numpy(dtype=float)
@@ -217,168 +218,144 @@ def _detect_zone_bands(
     last_close = float(closes[-1])
     n = len(df)
 
-    swing_highs: list[tuple[float, int]] = []
-    swing_lows: list[tuple[float, int]] = []
+    anchor_points: list[tuple[float, int]] = []
     for i in range(window, n - window):
         if highs[i] >= highs[i - window : i + window + 1].max():
-            swing_highs.append((float(highs[i]), i))
+            anchor_points.append((float(highs[i]), i))
         if lows[i] <= lows[i - window : i + window + 1].min():
-            swing_lows.append((float(lows[i]), i))
+            anchor_points.append((float(lows[i]), i))
 
-    swing_highs.append((float(df["High"].max()), n - 1))
-    swing_lows.append((float(df["Low"].min()), n - 1))
+    recent_slice = df.iloc[max(0, n - max(window * 3, 20)) :]
+    anchor_points.append((float(recent_slice["High"].max()), n - 1))
+    anchor_points.append((float(recent_slice["Low"].min()), n - 1))
 
-    def _build_best_zone(candidates: list[tuple[float, int]], kind: str) -> dict | None:
-        if not candidates:
-            return None
-        scored: list[dict] = []
-        for anchor_p, anchor_idx in candidates:
-            if anchor_p <= 0:
-                continue
-            z_low = anchor_p * (1.0 - band_pct * 0.5)
-            z_high = anchor_p * (1.0 + band_pct * 0.5)
-            touches = sum(1 for p, _ in candidates if z_low <= p <= z_high)
-            in_closes = int(np.sum((closes >= z_low) & (closes <= z_high)))
-            recency = anchor_idx / max(n, 1)
-
-            if kind == "resistance":
-                dist_penalty = abs(anchor_p - last_close) / max(last_close, 1.0)
-                above_bonus = 3.0 if anchor_p >= last_close * 0.995 else 0.0
+    anchor_points.sort(key=lambda x: x[0])
+    clusters: list[dict] = []
+    for price, idx in anchor_points:
+        if price <= 0:
+            continue
+        if not clusters:
+            clusters.append({"prices": [price], "last_idx": idx, "count": 1})
+        else:
+            avg_p = float(np.mean(clusters[-1]["prices"]))
+            if abs(price - avg_p) / avg_p <= band_width_pct * 0.85:
+                clusters[-1]["prices"].append(price)
+                clusters[-1]["last_idx"] = max(clusters[-1]["last_idx"], idx)
+                clusters[-1]["count"] += 1
             else:
-                dist_penalty = abs(last_close - anchor_p) / max(last_close, 1.0)
-                above_bonus = 3.0 if anchor_p <= last_close * 1.005 else 0.0
+                clusters.append({"prices": [price], "last_idx": idx, "count": 1})
 
-            score = touches * 2.5 + in_closes * 0.3 + recency * 2.0 + above_bonus - dist_penalty * 4.0
-            scored.append({
-                "low": float(z_low),
-                "high": float(z_high),
-                "mid": float((z_low + z_high) * 0.5),
-                "score": float(score),
-            })
+    zones: list[dict] = []
+    for c in clusters:
+        mid = float(np.mean(c["prices"]))
+        half_span = mid * (band_width_pct * 0.5)
+        raw_low = min(c["prices"])
+        raw_high = max(c["prices"])
+        z_low = min(raw_low, mid - half_span)
+        z_high = max(raw_high, mid + half_span)
 
-        if not scored:
-            return None
+        in_zone_closes = int(np.sum((closes >= z_low) & (closes <= z_high)))
+        recency = c["last_idx"] / max(n, 1)
+        score = c["count"] * 2.5 + in_zone_closes * 0.35 + recency * 2.0
 
-        best = max(scored, key=lambda x: x["score"])
-        for s in scored:
-            if s["low"] <= best["high"] * 1.015 and s["high"] >= best["low"] * 0.985:
-                best["low"] = min(best["low"], s["low"])
-                best["high"] = max(best["high"], s["high"])
-        best["mid"] = (best["low"] + best["high"]) * 0.5
-        best["label"] = "저항 지역" if kind == "resistance" else "지지 지역"
-        return best
+        if z_low > last_close * 1.005:
+            role = "상단 트레이딩 구간"
+        elif z_high < last_close * 0.995:
+            role = "하단 트레이딩 구간"
+        else:
+            role = "현재 트레이딩 구간"
 
-    res_zone = _build_best_zone(swing_highs, "resistance")
-    sup_zone = _build_best_zone(swing_lows, "support")
+        zones.append({
+            "low": float(z_low),
+            "high": float(z_high),
+            "mid": float(mid),
+            "score": float(score),
+            "role": role,
+        })
 
-    if res_zone and sup_zone and res_zone["low"] <= sup_zone["high"]:
-        mid_split = (res_zone["mid"] + sup_zone["mid"]) * 0.5
-        if res_zone["mid"] >= sup_zone["mid"]:
-            res_zone["low"] = max(res_zone["low"], mid_split * 1.005)
-            sup_zone["high"] = min(sup_zone["high"], mid_split * 0.995)
-            if res_zone["high"] < res_zone["low"]:
-                res_zone["high"] = res_zone["low"] * (1.0 + band_pct * 0.5)
-            if sup_zone["low"] > sup_zone["high"]:
-                sup_zone["low"] = sup_zone["high"] * (1.0 - band_pct * 0.5)
+    zones.sort(key=lambda z: z["mid"])
+    merged: list[dict] = []
+    for z in zones:
+        if not merged:
+            merged.append(z)
+        else:
+            prev = merged[-1]
+            if z["low"] <= prev["high"] * 1.012:
+                prev["low"] = min(prev["low"], z["low"])
+                prev["high"] = max(prev["high"], z["high"])
+                prev["mid"] = (prev["low"] + prev["high"]) * 0.5
+                prev["score"] = max(prev["score"], z["score"]) + 1.0
+                if prev["low"] <= last_close <= prev["high"]:
+                    prev["role"] = "현재 트레이딩 구간"
+                elif prev["low"] > last_close:
+                    prev["role"] = "상단 트레이딩 구간"
+                else:
+                    prev["role"] = "하단 트레이딩 구간"
+            else:
+                merged.append(z)
 
-    return res_zone, sup_zone
+    top_zones = sorted(merged, key=lambda z: -z["score"])[:max_zones]
+    top_zones.sort(key=lambda z: -z["mid"])
+    return top_zones
 
 
-def _add_zone_bands_to_fig(
+def _add_trading_zones_to_fig(
     fig: go.Figure,
     df: pd.DataFrame,
-    res_zone: dict | None,
-    sup_zone: dict | None,
+    zones: list[dict],
 ) -> None:
-    """차트에 '저항 지역'과 '지지 지역' 밴드 및 우측 가격 범위를 표기"""
-    if df.empty:
+    """차트 주가 영역(row=1)에 트레이딩 구간 밴드와 오른쪽 가격 범위를 표기"""
+    if df.empty or not zones:
         return
 
     y_min = float(df["Low"].min())
     y_max = float(df["High"].max())
     y_span = max(y_max - y_min, 1.0)
-    min_gap = y_span * 0.055
+    min_gap = y_span * 0.045
 
-    items: list[tuple[float, str, str, str, str]] = []
-    if res_zone:
+    palette = [
+        ("rgba(56, 189, 248, 0.12)", "#38bdf8", "rgba(12, 74, 110, 0.90)"),
+        ("rgba(251, 146, 60, 0.12)", "#fb923c", "rgba(124, 45, 18, 0.90)"),
+        ("rgba(167, 139, 250, 0.12)", "#a78bfa", "rgba(76, 29, 149, 0.90)"),
+    ]
+
+    label_items: list[tuple[float, str, str, str]] = []
+    for idx, z in enumerate(zones, start=1):
+        fill_rgba, border_hex, badge_bg = palette[(idx - 1) % len(palette)]
         fig.add_hrect(
-            y0=res_zone["low"],
-            y1=res_zone["high"],
-            fillcolor="rgba(244, 63, 94, 0.14)",
-            line=dict(color="#fb7185", width=1.2, dash="dash"),
+            y0=z["low"],
+            y1=z["high"],
+            fillcolor=fill_rgba,
+            line=dict(color=border_hex, width=1.0, dash="dot"),
             row=1,
             col=1,
         )
-        fig.add_hline(y=res_zone["high"], line_dash="dot", line_width=1.0, line_color="#fb7185", opacity=0.75, row=1, col=1)
-        fig.add_hline(y=res_zone["low"], line_dash="dot", line_width=1.0, line_color="#fb7185", opacity=0.75, row=1, col=1)
-        items.append((
-            res_zone["mid"],
-            f"저항 지역 ({res_zone['low']:,.0f} ~ {res_zone['high']:,.0f}원)",
-            "저항 지역",
-            "#fb7185",
-            "rgba(136, 19, 55, 0.92)",
-        ))
+        text = f"구간{idx}: {z['low']:,.0f} ~ {z['high']:,.0f}원"
+        label_items.append((z["mid"], text, border_hex, badge_bg))
 
-    if sup_zone:
-        fig.add_hrect(
-            y0=sup_zone["low"],
-            y1=sup_zone["high"],
-            fillcolor="rgba(56, 189, 248, 0.14)",
-            line=dict(color="#38bdf8", width=1.2, dash="dash"),
-            row=1,
-            col=1,
-        )
-        fig.add_hline(y=sup_zone["high"], line_dash="dot", line_width=1.0, line_color="#38bdf8", opacity=0.75, row=1, col=1)
-        fig.add_hline(y=sup_zone["low"], line_dash="dot", line_width=1.0, line_color="#38bdf8", opacity=0.75, row=1, col=1)
-        items.append((
-            sup_zone["mid"],
-            f"지지 지역 ({sup_zone['low']:,.0f} ~ {sup_zone['high']:,.0f}원)",
-            "지지 지역",
-            "#38bdf8",
-            "rgba(12, 74, 110, 0.92)",
-        ))
-
-    if not items:
-        return
-
-    items.sort(key=lambda x: x[0])
+    label_items.sort(key=lambda x: x[0])
     adjusted_y: list[float] = []
-    for mid_p, _, _, _, _ in items:
+    for mid_p, _, _, _ in label_items:
         y_pos = mid_p
         if adjusted_y and (y_pos - adjusted_y[-1]) < min_gap:
             y_pos = adjusted_y[-1] + min_gap
         adjusted_y.append(y_pos)
 
-    for (_, right_text, badge_short, border_hex, bg_rgba), y_pos in zip(items, adjusted_y):
+    for (_, label_text, border_hex, badge_bg), y_pos in zip(label_items, adjusted_y):
         fig.add_annotation(
             x=1.004,
             xref="paper",
             y=y_pos,
             yref="y",
-            text=f"<b>{right_text}</b>",
+            text=f"<b>{label_text}</b>",
             showarrow=False,
             xanchor="left",
             yanchor="middle",
             font=dict(color="#f8fafc", size=10.5),
-            bgcolor=bg_rgba,
+            bgcolor=badge_bg,
             bordercolor=border_hex,
             borderwidth=1,
             borderpad=3,
-        )
-        fig.add_annotation(
-            x=0.01,
-            xref="x domain",
-            y=y_pos,
-            yref="y",
-            text=f"<b>{badge_short}</b>",
-            showarrow=False,
-            xanchor="left",
-            yanchor="middle",
-            font=dict(color="#f8fafc", size=10.5),
-            bgcolor=bg_rgba,
-            bordercolor=border_hex,
-            borderwidth=1,
-            borderpad=2,
         )
 
 
@@ -539,7 +516,7 @@ def _detect_ftd_signals(
 
 
 def _prepare_weekly_dataframe(df_daily: pd.DataFrame) -> pd.DataFrame:
-    """일봉 데이터를 주봉(W-FRI)으로 변환하고 30주 MA 및 추세 지표를 계산한 뒤 최근 2년 반환"""
+    """일봉 데이터를 주봉(W-FRI)으로 변환하고 20주 EMA, 50주 SMA, 30주 MA를 계산한 뒤 최근 2년 반환"""
     weekly = pd.DataFrame({
         "Open": df_daily["Open"].resample("W-FRI").first(),
         "High": df_daily["High"].resample("W-FRI").max(),
@@ -548,13 +525,9 @@ def _prepare_weekly_dataframe(df_daily: pd.DataFrame) -> pd.DataFrame:
         "Volume": df_daily["Volume"].resample("W-FRI").sum(),
     }).dropna(subset=["Open", "High", "Low", "Close"])
 
+    weekly["EMA_20W"] = weekly["Close"].ewm(span=20, adjust=False).mean()
+    weekly["SMA_50W"] = weekly["Close"].rolling(50, min_periods=10).mean()
     weekly["MA_30W"] = weekly["Close"].rolling(30, min_periods=5).mean()
-    weekly["MA_30W_Slope_Pct"] = weekly["MA_30W"].pct_change(4) * 100.0
-    weekly["Dist_MA30W_Pct"] = np.where(
-        weekly["MA_30W"] > 0,
-        (weekly["Close"] - weekly["MA_30W"]) / weekly["MA_30W"] * 100.0,
-        0.0,
-    )
 
     if not weekly.empty:
         cutoff_2y = weekly.index.max() - pd.DateOffset(years=2)
@@ -564,7 +537,7 @@ def _prepare_weekly_dataframe(df_daily: pd.DataFrame) -> pd.DataFrame:
 
 
 def _build_ftd_chart(df: pd.DataFrame, company_name: str, code: str) -> go.Figure:
-    """일봉(최근 2년) + 이평선(20 EMA, 50 SMA, 200 SMA) + Day1/FTD/FTD깨짐(X) + 지지/저항 지역"""
+    """일봉(최근 2년) + 이평선(20 EMA, 50 SMA, 200 SMA) + Day1/FTD/FTD깨짐(X) + 우측 트레이딩 구간"""
     fig = make_subplots(
         rows=2,
         cols=1,
@@ -724,12 +697,12 @@ def _build_ftd_chart(df: pd.DataFrame, company_name: str, code: str) -> go.Figur
         col=1,
     )
 
-    res_zone, sup_zone = _detect_zone_bands(df, window=8, band_pct=0.030)
-    _add_zone_bands_to_fig(fig, df, res_zone, sup_zone)
+    zones = _detect_trading_zones(df, window=8, band_width_pct=0.035, max_zones=3)
+    _add_trading_zones_to_fig(fig, df, zones)
 
     fig.update_layout(
         title=dict(
-            text=f"<b>{company_name} ({code}) - 일봉 FTD 및 지지·저항 지역(최근 2년 · 20 EMA / 50 SMA / 200 SMA)</b>",
+            text=f"<b>{company_name} ({code}) - 일봉 FTD 및 트레이딩 구간(최근 2년 · 20 EMA / 50 SMA / 200 SMA)</b>",
             font=dict(size=18, color="#f8fafc"),
             x=0.02,
         ),
@@ -738,7 +711,7 @@ def _build_ftd_chart(df: pd.DataFrame, company_name: str, code: str) -> go.Figur
         plot_bgcolor="#0f172a",
         height=650,
         xaxis_rangeslider_visible=False,
-        margin=dict(l=45, r=230, t=55, b=30),
+        margin=dict(l=45, r=195, t=55, b=30),
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -756,10 +729,7 @@ def _build_ftd_chart(df: pd.DataFrame, company_name: str, code: str) -> go.Figur
 
 
 def _build_weekly_chart(weekly: pd.DataFrame, company_name: str, code: str) -> go.Figure:
-    """
-    첨부 스탠와인스타인 구조(고점저항구간, 역배열구간, 정배열구간, 지지구간, 30주 MA)를
-    최근 2년 주봉 차트에 표기
-    """
+    """최근 2년 주봉 차트 + 오른쪽 트레이딩 구간 표기"""
     fig = make_subplots(
         rows=2,
         cols=1,
@@ -775,7 +745,7 @@ def _build_weekly_chart(weekly: pd.DataFrame, company_name: str, code: str) -> g
             high=weekly["High"],
             low=weekly["Low"],
             close=weekly["Close"],
-            name="주봉 (주가)",
+            name="주봉",
             increasing_line_color="#ef4444",
             decreasing_line_color="#3b82f6",
         ),
@@ -786,11 +756,24 @@ def _build_weekly_chart(weekly: pd.DataFrame, company_name: str, code: str) -> g
     fig.add_trace(
         go.Scatter(
             x=weekly.index,
-            y=weekly["MA_30W"],
+            y=weekly["EMA_20W"],
             mode="lines",
-            name="30주선 (30주 MA)",
-            line=dict(color="#facc15", width=2.3),
-            hovertemplate="주봉 날짜: %{x|%Y-%m-%d}<br>30주선 (30주 MA): %{y:,.0f}원<extra></extra>",
+            name="20주 EMA",
+            line=dict(color="#22c55e", width=1.8),
+            hovertemplate="주봉 날짜: %{x|%Y-%m-%d}<br>20주 EMA: %{y:,.0f}원<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=weekly.index,
+            y=weekly["SMA_50W"],
+            mode="lines",
+            name="50주 SMA",
+            line=dict(color="#f59e0b", width=2.0),
+            hovertemplate="주봉 날짜: %{x|%Y-%m-%d}<br>50주 SMA: %{y:,.0f}원<extra></extra>",
         ),
         row=1,
         col=1,
@@ -812,101 +795,21 @@ def _build_weekly_chart(weekly: pd.DataFrame, company_name: str, code: str) -> g
         col=1,
     )
 
-    res_zone_w, sup_zone_w = _detect_zone_bands(weekly, window=4, band_pct=0.042)
-    _add_zone_bands_to_fig(fig, weekly, res_zone_w, sup_zone_w)
-
-    # 첨부 다이어그램 스타일 구조 라벨(고점저항구간 / 역배열구간 / 정배열구간 / 지지구간) 표기
-    if not weekly.empty:
-        n_w = len(weekly)
-        half_idx = max(1, n_w // 2)
-        first_half = weekly.iloc[:half_idx]
-        second_half = weekly.iloc[half_idx:]
-
-        if not first_half.empty:
-            fh_top_dt = first_half["High"].idxmax()
-            fh_top_val = float(first_half.loc[fh_top_dt, "High"])
-            fig.add_annotation(
-                x=fh_top_dt,
-                y=fh_top_val * 1.03,
-                xref="x",
-                yref="y",
-                text="<b>고점저항구간</b>",
-                showarrow=True,
-                arrowhead=2,
-                arrowsize=1,
-                arrowwidth=1.2,
-                arrowcolor="#fb7185",
-                font=dict(color="#fda4af", size=11),
-                bgcolor="rgba(136, 19, 55, 0.85)",
-                bordercolor="#fb7185",
-                borderwidth=1,
-            )
-
-            # 하락/역배열 구간 대표 지점
-            fh_sub = first_half.iloc[max(0, len(first_half) // 2) :]
-            if not fh_sub.empty:
-                down_dt = fh_sub["Close"].idxmin()
-                down_val = float(fh_sub.loc[down_dt, "Close"])
-                fig.add_annotation(
-                    x=down_dt,
-                    y=down_val * 0.96,
-                    xref="x",
-                    yref="y",
-                    text="<b>역배열구간 (Cut your losses)</b>",
-                    showarrow=False,
-                    font=dict(color="#93c5fd", size=11),
-                    bgcolor="rgba(30, 58, 138, 0.85)",
-                    bordercolor="#60a5fa",
-                    borderwidth=1,
-                )
-
-        if not second_half.empty:
-            sh_low_dt = second_half["Low"].idxmin()
-            sh_low_val = float(second_half.loc[sh_low_dt, "Low"])
-            fig.add_annotation(
-                x=sh_low_dt,
-                y=sh_low_val * 0.96,
-                xref="x",
-                yref="y",
-                text="<b>지지구간</b>",
-                showarrow=True,
-                arrowhead=2,
-                arrowsize=1,
-                arrowwidth=1.2,
-                arrowcolor="#38bdf8",
-                font=dict(color="#7dd3fc", size=11),
-                bgcolor="rgba(12, 74, 110, 0.85)",
-                bordercolor="#38bdf8",
-                borderwidth=1,
-            )
-
-            sh_up_dt = second_half["High"].idxmax()
-            sh_up_val = float(second_half.loc[sh_up_dt, "High"])
-            fig.add_annotation(
-                x=sh_up_dt,
-                y=sh_up_val * 1.03,
-                xref="x",
-                yref="y",
-                text="<b>정배열구간 (Let your winners run)</b>",
-                showarrow=False,
-                font=dict(color="#86efac", size=11),
-                bgcolor="rgba(20, 83, 45, 0.85)",
-                bordercolor="#4ade80",
-                borderwidth=1,
-            )
+    zones_w = _detect_trading_zones(weekly, window=4, band_width_pct=0.045, max_zones=3)
+    _add_trading_zones_to_fig(fig, weekly, zones_w)
 
     fig.update_layout(
         title=dict(
-            text=f"<b>{company_name} ({code}) - 주봉 차트 (최근 2년 · 30주선 · 고점저항/지지/정배열/역배열 구간)</b>",
+            text=f"<b>{company_name} ({code}) - 주봉 차트 및 트레이딩 구간 (최근 2년 · 20주 EMA / 50주 SMA)</b>",
             font=dict(size=18, color="#f8fafc"),
             x=0.02,
         ),
         dragmode="pan",
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
-        height=580,
+        height=570,
         xaxis_rangeslider_visible=False,
-        margin=dict(l=45, r=230, t=55, b=30),
+        margin=dict(l=45, r=195, t=55, b=30),
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -923,101 +826,389 @@ def _build_weekly_chart(weekly: pd.DataFrame, company_name: str, code: str) -> g
     return fig
 
 
-def _render_weinstein_price_analysis(
-    weekly: pd.DataFrame,
-    company_name: str,
-    code: str,
-) -> None:
-    """주봉 차트 아래에 '스탠와인스타인 가격 분석' 섹션을 렌더링"""
-    st.markdown("### 📊 스탠와인스타인 가격 분석")
+def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -> go.Figure:
+    """
+    첨부 이미지의 스탠 와인스타인 구조 다이어그램 요소를 실제 주봉/30주 MA 차트 위에 직접 표기:
+    - 고점저항구간 (Resistance zone / Support area / Trading range / 상단 빨간 저항선)
+    - Breakdown / Pullback / 역배열구간 / Downtrend (하락 빨간 추세선)
+    - 지지구간 (Support area / Resistance zone / Trading range / 하단 빨간 지지선)
+    - Breakout / Pullback / 정배열구간 / Uptrend / Trendline (상승 빨간 추세선)
+    - 좌측 하단 핵심 원칙 문구 (·역배열에선 Cut your losses / ·정배열에선 Let your winners run)
+    """
+    fig = go.Figure()
 
-    if weekly.empty or len(weekly) < 5:
-        st.info("스탠와인스타인 주봉 가격 분석을 위한 데이터가 충분하지 않습니다.")
-        return
+    if weekly.empty:
+        return fig
 
-    latest_w = weekly.iloc[-1]
-    w_close = float(latest_w["Close"])
-    ma30_val = float(latest_w["MA_30W"]) if pd.notna(latest_w["MA_30W"]) else np.nan
-    slope_pct = float(latest_w["MA_30W_Slope_Pct"]) if pd.notna(latest_w["MA_30W_Slope_Pct"]) else 0.0
-    dist_pct = float(latest_w["Dist_MA30W_Pct"]) if pd.notna(latest_w["Dist_MA30W_Pct"]) else 0.0
+    n = len(weekly)
+    y_min = float(weekly["Low"].min())
+    y_max = float(weekly["High"].max())
+    y_span = max(y_max - y_min, 1.0)
 
-    res_zone_w, sup_zone_w = _detect_zone_bands(weekly, window=4, band_pct=0.042)
-
-    # 현재 위치 및 와인스타인 구간 판별
-    if pd.notna(ma30_val):
-        if w_close >= ma30_val and slope_pct > 0.5:
-            regime_title = "정배열구간 (Uptrend / Stage 2)"
-            action_rule = "Let your winners run (상승 추세·풀백 지지 확인 시 추세 추종)"
-            regime_tone = "success"
-        elif w_close < ma30_val and slope_pct < -0.5:
-            regime_title = "역배열구간 (Downtrend / Stage 4)"
-            action_rule = "Cut your losses (30주 MA 하회·하락 기울기 구간 손실 제한 및 보수적 대응)"
-            regime_tone = "error"
-        elif res_zone_w and w_close >= res_zone_w["low"]:
-            regime_title = "고점저항구간 (Resistance zone / Trading range)"
-            action_rule = "저항 상단 돌파 안착 여부 및 지지선 이탈(Breakdown) 점검"
-            regime_tone = "warning"
-        else:
-            regime_title = "지지구간·박스권 (Support area / Trading range)"
-            action_rule = "지지구간 하단 방어 및 30주 MA 상향 돌파(Breakout)·풀백 확인"
-            regime_tone = "info"
-    else:
-        regime_title = "데이터 산출 중"
-        action_rule = "30주 MA 데이터 축적 필요"
-        regime_tone = "info"
-
-    w1, w2, w3, w4 = st.columns(4)
-    w1.metric("주봉 종가", f"{w_close:,.0f}원")
-    w2.metric("30주 MA", f"{ma30_val:,.0f}원" if pd.notna(ma30_val) else "-", f"이격 {dist_pct:+.2f}%")
-    w3.metric("30주 MA 기울기(4주)", f"{slope_pct:+.2f}%", "상승 기울기" if slope_pct > 0 else "하락 기울기")
-    w4.metric("현재 와인스타인 국면", regime_title.split(" ")[0])
-
-    if regime_tone == "success":
-        st.success(f"✅ **{regime_title}** — {action_rule}")
-    elif regime_tone == "error":
-        st.error(f"❌ **{regime_title}** — {action_rule}")
-    elif regime_tone == "warning":
-        st.warning(f"⚠️ **{regime_title}** — {action_rule}")
-    else:
-        st.info(f"ℹ️ **{regime_title}** — {action_rule}")
-
-    res_range_str = (
-        f"{res_zone_w['low']:,.0f}원 ~ {res_zone_w['high']:,.0f}원"
-        if res_zone_w
-        else "산출 대상 없음"
-    )
-    sup_range_str = (
-        f"{sup_zone_w['low']:,.0f}원 ~ {sup_zone_w['high']:,.0f}원"
-        if sup_zone_w
-        else "산출 대상 없음"
+    # 1. 주가 꺾은선(첨부 다이어그램의 파동 선) + 30주 이동평균선(부드러운 곡선)
+    fig.add_trace(
+        go.Scatter(
+            x=weekly.index,
+            y=weekly["Close"],
+            mode="lines",
+            name="주가 (주봉 종가)",
+            line=dict(color="#111827", width=2.0),
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>주가: %{y:,.0f}원<extra></extra>",
+        )
     )
 
-    recent_2y_high = float(weekly["High"].max())
-    recent_2y_low = float(weekly["Low"].min())
+    fig.add_trace(
+        go.Scatter(
+            x=weekly.index,
+            y=weekly["MA_30W"],
+            mode="lines",
+            name="30주 MA (평균동향)",
+            line=dict(color="#1f2937", width=2.8),
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>30주 MA: %{y:,.0f}원<extra></extra>",
+        )
+    )
 
-    summary_rows = [
-        {
-            "분석 항목": "현재 추세 구간 (정배열구간 / 역배열구간)",
-            "핵심 수치·범위": f"{regime_title} (30주 MA 이격 {dist_pct:+.2f}%, 4주 기울기 {slope_pct:+.2f}%)",
-            "와인스타인 해석": action_rule,
-        },
-        {
-            "분석 항목": "고점저항구간 (Resistance zone)",
-            "핵심 수치·범위": res_range_str,
-            "와인스타인 해석": "상단 저항 영역 돌파 시 Breakout, 저항 매물 소화 실패 시 Pullback/반락 주의",
-        },
-        {
-            "분석 항목": "지지구간 (Support area)",
-            "핵심 수치·범위": sup_range_str,
-            "와인스타인 해석": "하단 지지 영역 방어 시 반등/바닥 다지기, 지지 하회 시 Breakdown 경계",
-        },
-        {
-            "분석 항목": "최근 2년 주봉 가격 레인지",
-            "핵심 수치·범위": f"최고가 {recent_2y_high:,.0f}원 / 최저가 {recent_2y_low:,.0f}원",
-            "와인스타인 해석": "정배열에선 Let your winners run, 역배열에선 Cut your losses 원칙 적용",
-        },
-    ]
-    st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+    # 2. 상단 고점저항구간(전반부 또는 전체 고점 박스권) 및 하단 지지구간(후반부 또는 전체 저점 박스권) 탐색
+    split_idx = max(10, min(n - 10, n // 2))
+    top_df = weekly.iloc[:split_idx]
+    bot_df = weekly.iloc[split_idx:]
+
+    # 전체 최고점과 최저점 위치에 따라 고점저항구간 / 지지구간 구간 자동 매핑
+    global_high_idx = int(np.argmax(weekly["High"].to_numpy(dtype=float)))
+    global_low_idx = int(np.argmin(weekly["Low"].to_numpy(dtype=float)))
+
+    top_center = max(4, min(n - 5, global_high_idx))
+    top_s = max(0, top_center - max(4, n // 10))
+    top_e = min(n - 1, top_center + max(4, n // 10))
+    top_slice = weekly.iloc[top_s : top_e + 1]
+    top_res = float(top_slice["High"].max())
+    top_sup = float(np.percentile(top_slice["Low"].to_numpy(dtype=float), 25))
+    if top_res - top_sup < y_span * 0.06:
+        top_sup = top_res - y_span * 0.08
+
+    bot_center = max(4, min(n - 5, global_low_idx))
+    bot_s = max(0, bot_center - max(4, n // 10))
+    bot_e = min(n - 1, bot_center + max(4, n // 10))
+    bot_slice = weekly.iloc[bot_s : bot_e + 1]
+    bot_sup = float(bot_slice["Low"].min())
+    bot_res = float(np.percentile(bot_slice["High"].to_numpy(dtype=float), 75))
+    if bot_res - bot_sup < y_span * 0.06:
+        bot_res = bot_sup + y_span * 0.08
+
+    # 3. 고점저항구간 상·하단 라인 (상단은 빨간색 굵은 선, 하단은 검은색 선)
+    x_top_0 = weekly.index[top_s]
+    x_top_1 = weekly.index[top_e]
+    x_top_mid = weekly.index[(top_s + top_e) // 2]
+
+    fig.add_shape(
+        type="line",
+        x0=x_top_0,
+        x1=x_top_1,
+        y0=top_res,
+        y1=top_res,
+        line=dict(color="#ef4444", width=5.5),
+    )
+    fig.add_shape(
+        type="line",
+        x0=x_top_0,
+        x1=x_top_1,
+        y0=top_sup,
+        y1=top_sup,
+        line=dict(color="#111827", width=1.8),
+    )
+
+    fig.add_annotation(
+        x=x_top_mid,
+        y=top_res + y_span * 0.045,
+        text="<b>고점저항구간</b>",
+        showarrow=False,
+        font=dict(size=15, color="#111827"),
+    )
+    fig.add_annotation(
+        x=x_top_mid,
+        y=top_res + y_span * 0.11,
+        text="<b>Resistance<br>zone</b>",
+        showarrow=False,
+        font=dict(size=11, color="#1f2937"),
+    )
+    fig.add_annotation(
+        x=weekly.index[max(0, top_s + 1)],
+        y=top_sup,
+        ax=0,
+        ay=36,
+        text="<b>Support<br>area</b>",
+        showarrow=True,
+        arrowhead=2,
+        arrowwidth=1.4,
+        arrowcolor="#111827",
+        font=dict(size=11, color="#1f2937"),
+    )
+    fig.add_annotation(
+        x=x_top_0,
+        y=(top_res + top_sup) * 0.5,
+        xanchor="right",
+        text="<b>Trading<br>range</b>",
+        showarrow=False,
+        font=dict(size=10.5, color="#1f2937"),
+    )
+
+    # 4. Breakdown & Pullback 및 역배열구간 (Downtrend 빨간 추세선)
+    bd_idx = min(n - 1, top_e)
+    bd_x = weekly.index[bd_idx]
+    bd_y = top_sup
+    fig.add_annotation(
+        x=bd_x,
+        y=bd_y,
+        ax=-28,
+        ay=38,
+        text="<b>Breakdown</b>",
+        showarrow=True,
+        arrowhead=2,
+        arrowwidth=1.4,
+        arrowcolor="#111827",
+        font=dict(size=11, color="#111827"),
+    )
+    fig.add_annotation(
+        x=bd_x,
+        y=bd_y,
+        ax=34,
+        ay=-28,
+        text="<b>Pullback</b>",
+        showarrow=True,
+        arrowhead=2,
+        arrowwidth=1.4,
+        arrowcolor="#111827",
+        font=dict(size=11, color="#111827"),
+    )
+
+    # 고점저항구간 이후 하락 파동(역배열구간)에 빨간 하락 추세선 표기
+    if top_e < bot_s and (bot_s - top_e) >= 2:
+        down_slice = weekly.iloc[top_e : bot_s + 1]
+        d_x0 = down_slice.index[0]
+        d_y0 = float(down_slice["High"].iloc[0])
+        d_x1 = down_slice.index[-1]
+        d_y1 = float(down_slice["High"].iloc[-1])
+        fig.add_shape(
+            type="line",
+            x0=d_x0,
+            x1=d_x1,
+            y0=d_y0,
+            y1=d_y1,
+            line=dict(color="#ef4444", width=4.0),
+        )
+        d_mid_idx = (top_e + bot_s) // 2
+        d_mid_y = (d_y0 + d_y1) * 0.5
+        fig.add_annotation(
+            x=weekly.index[d_mid_idx],
+            y=d_mid_y - y_span * 0.04,
+            xanchor="right",
+            text="<b>Downtrend</b>",
+            textangle=48,
+            showarrow=False,
+            font=dict(size=11, color="#111827"),
+        )
+        fig.add_annotation(
+            x=weekly.index[d_mid_idx],
+            y=d_mid_y - y_span * 0.13,
+            xanchor="right",
+            text="<b>역배열구간</b>",
+            showarrow=False,
+            font=dict(size=15, color="#111827"),
+        )
+
+    # 5. 지지구간 상·하단 라인 (하단은 빨간색 굵은 선, 상단은 검은색 선)
+    x_bot_0 = weekly.index[bot_s]
+    x_bot_1 = weekly.index[bot_e]
+    x_bot_mid = weekly.index[(bot_s + bot_e) // 2]
+
+    fig.add_shape(
+        type="line",
+        x0=x_bot_0,
+        x1=x_bot_1,
+        y0=bot_res,
+        y1=bot_res,
+        line=dict(color="#111827", width=1.8),
+    )
+    fig.add_shape(
+        type="line",
+        x0=x_bot_0,
+        x1=x_bot_1,
+        y0=bot_sup,
+        y1=bot_sup,
+        line=dict(color="#ef4444", width=5.5),
+    )
+
+    fig.add_annotation(
+        x=x_bot_mid,
+        y=bot_sup - y_span * 0.055,
+        text="<b>지지구간</b>",
+        showarrow=False,
+        font=dict(size=15, color="#111827"),
+    )
+    fig.add_annotation(
+        x=weekly.index[max(0, bot_s + 1)],
+        y=bot_sup,
+        ax=-30,
+        ay=30,
+        text="<b>Support<br>area</b>",
+        showarrow=True,
+        arrowhead=2,
+        arrowwidth=1.4,
+        arrowcolor="#111827",
+        font=dict(size=11, color="#1f2937"),
+    )
+    fig.add_annotation(
+        x=weekly.index[max(0, bot_e - 1)],
+        y=bot_res,
+        ax=16,
+        ay=28,
+        text="<b>Resistance<br>zone</b>",
+        showarrow=True,
+        arrowhead=2,
+        arrowwidth=1.4,
+        arrowcolor="#111827",
+        font=dict(size=11, color="#1f2937"),
+    )
+    fig.add_annotation(
+        x=x_bot_1,
+        y=(bot_res + bot_sup) * 0.5,
+        xanchor="left",
+        text="<b> Trading range</b>",
+        showarrow=False,
+        font=dict(size=10.5, color="#1f2937"),
+    )
+
+    # 6. Breakout & Pullback 및 정배열구간 (Uptrend / Trendline 빨간 상승 추세선)
+    bo_idx = min(n - 1, bot_e)
+    bo_x = weekly.index[bo_idx]
+    bo_y = bot_res
+    fig.add_annotation(
+        x=bo_x,
+        y=bo_y,
+        ax=-32,
+        ay=-34,
+        text="<b>Breakout</b>",
+        showarrow=True,
+        arrowhead=2,
+        arrowwidth=1.4,
+        arrowcolor="#111827",
+        font=dict(size=11, color="#111827"),
+    )
+    fig.add_annotation(
+        x=bo_x,
+        y=bo_y,
+        ax=42,
+        ay=0,
+        text="<b>Pullback</b>",
+        showarrow=True,
+        arrowhead=2,
+        arrowwidth=1.4,
+        arrowcolor="#111827",
+        font=dict(size=11, color="#111827"),
+    )
+
+    if bot_e < n - 2:
+        up_slice = weekly.iloc[bot_e:]
+        u_x0 = up_slice.index[0]
+        u_y0 = float(up_slice["Low"].iloc[0])
+        u_x1 = up_slice.index[-1]
+        u_y1 = float(up_slice["Low"].iloc[-1])
+        fig.add_shape(
+            type="line",
+            x0=u_x0,
+            x1=u_x1,
+            y0=u_y0,
+            y1=u_y1,
+            line=dict(color="#ef4444", width=4.0),
+        )
+        u_mid_idx = (bot_e + n - 1) // 2
+        u_mid_y = (u_y0 + u_y1) * 0.5
+        fig.add_annotation(
+            x=weekly.index[u_mid_idx],
+            y=u_mid_y + y_span * 0.14,
+            text="<b>정배열구간</b>",
+            showarrow=False,
+            font=dict(size=15, color="#111827"),
+        )
+        fig.add_annotation(
+            x=weekly.index[u_mid_idx],
+            y=u_mid_y + y_span * 0.08,
+            text="<b>Uptrend</b>",
+            textangle=-35,
+            showarrow=False,
+            font=dict(size=11, color="#111827"),
+        )
+        fig.add_annotation(
+            x=weekly.index[min(n - 1, u_mid_idx + 1)],
+            y=u_mid_y - y_span * 0.05,
+            xanchor="left",
+            text="<b>Trendline</b>",
+            showarrow=False,
+            font=dict(size=11, color="#111827"),
+        )
+
+    # 7. 좌측 하단 핵심 매매 원칙 텍스트 (첨부 이미지 동일 표기)
+    fig.add_annotation(
+        x=0.015,
+        xref="paper",
+        y=0.03,
+        yref="paper",
+        xanchor="left",
+        yanchor="bottom",
+        align="left",
+        text=(
+            "<b>· 역배열에선</b><br>"
+            "  Cut your losses<br><br>"
+            "<b>· 정배열에선</b><br>"
+            "  Let your winners run"
+        ),
+        showarrow=False,
+        font=dict(size=14, color="#111827"),
+        bgcolor="rgba(248, 250, 252, 0.90)",
+        bordercolor="#cbd5e1",
+        borderwidth=1,
+        borderpad=8,
+    )
+
+    fig.update_layout(
+        title=dict(
+            text=f"<b>{company_name} ({code}) — 스탠와인스타인 가격 분석</b>",
+            font=dict(size=20, color="#111827"),
+            x=0.5,
+            xanchor="center",
+        ),
+        dragmode="pan",
+        paper_bgcolor="#f5f5f4",
+        plot_bgcolor="#f5f5f4",
+        height=680,
+        margin=dict(l=65, r=95, t=65, b=45),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.01,
+            xanchor="right",
+            x=1.0,
+            font=dict(color="#111827", size=11),
+        ),
+        xaxis=dict(
+            tickformat="%Y-%m-%d",
+            gridcolor="#e5e7eb",
+            linecolor="#111827",
+            linewidth=1.5,
+            mirror=True,
+            tickfont=dict(color="#111827"),
+        ),
+        yaxis=dict(
+            gridcolor="#e5e7eb",
+            linecolor="#111827",
+            linewidth=1.5,
+            mirror=True,
+            tickformat=",",
+            tickfont=dict(color="#111827"),
+            range=[y_min - y_span * 0.22, y_max + y_span * 0.20],
+        ),
+    )
+    return fig
 
 
 def render():
@@ -1026,7 +1217,7 @@ def render():
 
     st.markdown("## 🎯 한국 상장기업 Follow-Through Day (FTD) 체크")
     st.caption(
-        f"일봉·주봉 최근 2년 기준 | 일봉(20 EMA · 50 SMA · 200 SMA) · 주봉(30주선) | FTD(★) · FTD 깨짐(✕) · 지지/저항 지역 | 조회 시각: {run_timestamp}"
+        f"일봉·주봉 최근 2년 기준 | 20일 EMA · 50일 SMA · 200일 SMA | FTD(★) · FTD 깨짐(✕) · 우측 트레이딩 구간 | 조회 시각: {run_timestamp}"
     )
 
     listing_df = _load_krx_listing()
@@ -1069,7 +1260,7 @@ def render():
 
     code, company_name, market = resolved
 
-    with st.spinner(f"{company_name} ({code}) 일봉 데이터를 불러와 FTD 신호 및 지지·저항 지역을 계산하는 중입니다..."):
+    with st.spinner(f"{company_name} ({code}) 일봉 데이터를 불러와 FTD 신호 및 트레이딩 구간을 계산하는 중입니다..."):
         df_ohlcv_full = _fetch_stock_ohlcv(code, market)
 
     if df_ohlcv_full.empty:
@@ -1156,7 +1347,7 @@ def render():
         st.dataframe(pd.DataFrame(history_rows), use_container_width=True, hide_index=True)
 
     st.markdown("---")
-    st.markdown("### 📈 주봉 차트 (최근 2년 · 30주선)")
+    st.markdown("### 📈 주봉 차트 (최근 2년)")
     weekly_df = _prepare_weekly_dataframe(df_ftd_full)
     st.plotly_chart(
         _build_weekly_chart(weekly_df, company_name, code),
@@ -1165,4 +1356,9 @@ def render():
     )
 
     st.markdown("---")
-    _render_weinstein_price_analysis(weekly_df, company_name, code)
+    st.markdown("### 📊 스탠와인스타인 가격 분석")
+    st.plotly_chart(
+        _build_weinstein_chart(weekly_df, company_name, code),
+        use_container_width=True,
+        config=PLOTLY_INTERACTIVE_CONFIG,
+    )
