@@ -1,5 +1,6 @@
 # modules/12_FTD_check.py
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -51,6 +52,112 @@ PLOTLY_INTERACTIVE_CONFIG = {
     "displayModeBar": True,
     "doubleClick": "reset",
 }
+
+# 첨부된 스탠 와인스타인 기준 이미지 로컬 탐색 후보 경로
+WEINSTEIN_GUIDE_IMAGE_PATHS = [
+    Path("assets/stan_weinstein_guide.jpg"),
+    Path("assets/stan_weinstein_guide.png"),
+    Path("assets/stan_weinstein_guide.webp"),
+    Path(__file__).resolve().parent.parent / "assets" / "stan_weinstein_guide.jpg",
+    Path(__file__).resolve().parent.parent / "assets" / "stan_weinstein_guide.png",
+]
+
+# 로컬 이미지 파일이 없을 때도 첨부 이미지와 동일하게 고정 표시되는 내장 SVG 다이어그램
+WEINSTEIN_GUIDE_SVG = """
+<div style="background:#f5f5f4; border:2px solid #111827; border-radius:6px; padding:10px 8px; text-align:center;">
+  <svg viewBox="0 0 420 510" width="100%" xmlns="http://www.w3.org/2000/svg" style="font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif;">
+    <rect x="0" y="0" width="420" height="510" fill="#f5f5f4"/>
+    <text x="210" y="28" text-anchor="middle" font-size="20" font-weight="800" fill="#111827">Stock XYZ</text>
+
+    <!-- 상단 고점저항구간 -->
+    <text x="128" y="64" text-anchor="middle" font-size="11" font-weight="700" fill="#1f2937">Resistance</text>
+    <text x="128" y="77" text-anchor="middle" font-size="11" font-weight="700" fill="#1f2937">zone</text>
+    <text x="95" y="102" text-anchor="middle" font-size="18" font-weight="900" fill="#111827">고점저항구간</text>
+
+    <!-- Trading range 좌측 -->
+    <text x="26" y="132" text-anchor="middle" font-size="10" font-weight="700" fill="#1f2937" transform="rotate(-90 26 132)">Trading</text>
+    <text x="37" y="132" text-anchor="middle" font-size="10" font-weight="700" fill="#1f2937" transform="rotate(-90 37 132)">range</text>
+    <path d="M 45 112 L 41 112 L 41 154 L 45 154" fill="none" stroke="#111827" stroke-width="1.3"/>
+
+    <!-- 고점저항구간 상/하단 선 -->
+    <line x1="48" y1="112" x2="148" y2="112" stroke="#ef4444" stroke-width="4.5" stroke-linecap="round"/>
+    <line x1="148" y1="112" x2="176" y2="112" stroke="#111827" stroke-width="1.5"/>
+    <line x1="42" y1="154" x2="176" y2="154" stroke="#111827" stroke-width="1.5"/>
+
+    <!-- Support area & Breakdown & Pullback -->
+    <line x1="68" y1="184" x2="68" y2="156" stroke="#111827" stroke-width="1.3"/>
+    <polygon points="68,154 65,160 71,160" fill="#111827"/>
+    <text x="72" y="198" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f2937">Support</text>
+    <text x="72" y="210" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f2937">area</text>
+
+    <line x1="120" y1="176" x2="138" y2="156" stroke="#111827" stroke-width="1.3"/>
+    <polygon points="140,154 133,157 138,161" fill="#111827"/>
+    <text x="115" y="190" text-anchor="middle" font-size="10.5" font-weight="700" fill="#111827">Breakdown</text>
+
+    <line x1="176" y1="134" x2="158" y2="153" stroke="#111827" stroke-width="1.3"/>
+    <polygon points="156,155 163,152 158,148" fill="#111827"/>
+    <text x="198" y="132" text-anchor="middle" font-size="10.5" font-weight="700" fill="#111827">Pullback</text>
+
+    <!-- 이동평균선 곡선 -->
+    <path d="M 35 232 C 62 162, 112 146, 156 154 C 188 162, 212 248, 250 296 C 282 332, 314 338, 344 316 C 368 298, 388 262, 405 232"
+          fill="none" stroke="#111827" stroke-width="2.3"/>
+
+    <!-- 주가 파동 꺾은선 -->
+    <polyline points="35,204 44,174 51,184 60,146 66,152 78,116 90,152 103,116 115,152 126,116 136,152 142,135 151,164 157,154
+                      166,192 174,178 184,224 192,208 202,256 209,242 218,292 225,278 234,328 242,312 252,366
+                      265,332 278,366 291,332 304,366 315,314 324,332 336,282 345,296 358,248 367,264 380,218 389,234 402,188"
+              fill="none" stroke="#111827" stroke-width="1.7" stroke-linejoin="round"/>
+
+    <!-- 역배열구간 & Downtrend -->
+    <line x1="158" y1="154" x2="232" y2="330" stroke="#ef4444" stroke-width="4.0" stroke-linecap="round"/>
+    <text x="174" y="236" text-anchor="middle" font-size="10.5" font-weight="700" fill="#111827" transform="rotate(64 174 236)">Downtrend</text>
+    <text x="132" y="274" text-anchor="middle" font-size="18" font-weight="900" fill="#111827">역배열구간</text>
+
+    <!-- 하단 지지구간 -->
+    <line x1="210" y1="330" x2="362" y2="330" stroke="#111827" stroke-width="1.5"/>
+    <line x1="210" y1="366" x2="234" y2="366" stroke="#111827" stroke-width="1.5"/>
+    <line x1="234" y1="366" x2="336" y2="366" stroke="#ef4444" stroke-width="4.5" stroke-linecap="round"/>
+    <line x1="336" y1="366" x2="362" y2="366" stroke="#111827" stroke-width="1.5"/>
+
+    <!-- 지지구간 라벨 -->
+    <line x1="252" y1="388" x2="270" y2="368" stroke="#111827" stroke-width="1.3"/>
+    <polygon points="272,366 265,369 270,373" fill="#111827"/>
+    <text x="230" y="394" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f2937">Support</text>
+    <text x="230" y="406" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1f2937">area</text>
+    <text x="315" y="402" text-anchor="middle" font-size="18" font-weight="900" fill="#111827">지지구간</text>
+
+    <!-- 우측 Trading range & Resistance zone -->
+    <path d="M 364 330 L 368 330 L 368 366 L 364 366" fill="none" stroke="#111827" stroke-width="1.3"/>
+    <text x="373" y="346" text-anchor="start" font-size="9.5" font-weight="700" fill="#1f2937">Trading</text>
+    <text x="373" y="357" text-anchor="start" font-size="9.5" font-weight="700" fill="#1f2937">range</text>
+    <text x="312" y="345" text-anchor="start" font-size="9.5" font-weight="700" fill="#1f2937">Resistance</text>
+    <text x="312" y="356" text-anchor="start" font-size="9.5" font-weight="700" fill="#1f2937">zone</text>
+
+    <!-- Breakout & Pullback & 정배열구간 & Uptrend & Trendline -->
+    <line x1="286" y1="304" x2="310" y2="328" stroke="#111827" stroke-width="1.3"/>
+    <polygon points="312,330 309,323 305,327" fill="#111827"/>
+    <text x="275" y="298" text-anchor="middle" font-size="10.5" font-weight="700" fill="#111827">Breakout</text>
+
+    <line x1="358" y1="322" x2="328" y2="322" stroke="#111827" stroke-width="1.3"/>
+    <polygon points="325,322 331,319 331,325" fill="#111827"/>
+    <text x="382" y="325" text-anchor="middle" font-size="10.5" font-weight="700" fill="#111827">Pullback</text>
+
+    <line x1="324" y1="332" x2="405" y2="216" stroke="#ef4444" stroke-width="4.0" stroke-linecap="round"/>
+    <text x="292" y="266" text-anchor="middle" font-size="18" font-weight="900" fill="#111827">정배열구간</text>
+    <text x="348" y="236" text-anchor="middle" font-size="10.5" font-weight="700" fill="#111827" transform="rotate(-48 348 236)">Uptrend</text>
+
+    <line x1="382" y1="276" x2="371" y2="265" stroke="#111827" stroke-width="1.3"/>
+    <polygon points="369,263 372,270 376,266" fill="#111827"/>
+    <text x="392" y="289" text-anchor="middle" font-size="10.5" font-weight="700" fill="#111827">Trendline</text>
+
+    <!-- 좌측 하단 핵심 원칙 -->
+    <text x="16" y="438" text-anchor="start" font-size="15.5" font-weight="800" fill="#111827">· 역배열에선</text>
+    <text x="18" y="458" text-anchor="start" font-size="15" font-weight="600" fill="#111827">Cut your losses</text>
+    <text x="16" y="484" text-anchor="start" font-size="15.5" font-weight="800" fill="#111827">· 정배열에선</text>
+    <text x="18" y="503" text-anchor="start" font-size="15" font-weight="600" fill="#111827">Let your winners run</text>
+  </svg>
+</div>
+"""
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -142,7 +249,7 @@ def _resolve_company(query: str, listing_df: pd.DataFrame) -> tuple[str, str, st
 def _fetch_stock_ohlcv(code: str, market: str) -> pd.DataFrame:
     """
     한국 상장종목 일봉 OHLCV 데이터 조회.
-    200일 SMA 및 주봉 30주 MA 계산에 충분한 과거 데이터를 포함해 조회합니다.
+    200일 SMA 및 주봉 50주 SMA 계산에 충분한 과거 데이터를 포함해 조회합니다.
     """
     df = pd.DataFrame()
     fetch_period = "5y"
@@ -192,7 +299,7 @@ def _fetch_stock_ohlcv(code: str, market: str) -> pd.DataFrame:
 
 
 def _trim_2y_period(df: pd.DataFrame) -> pd.DataFrame:
-    """이동평균선(20 EMA, 50 SMA, 200 SMA) 계산 후 최근 2년 구간으로 슬라이싱"""
+    """이동평균선(20 EMA, 50 SMA, 150 SMA, 200 SMA) 계산 후 최근 2년 구간으로 슬라이싱"""
     if df.empty:
         return df
     last_dt = df.index.max()
@@ -369,7 +476,7 @@ def _detect_ftd_signals(
     vol_mult_avg20: float = 1.0,
 ) -> pd.DataFrame:
     """
-    일봉 OHLCV 기준 이동평균선(20일 EMA, 50일 SMA, 200일 SMA) 및
+    일봉 OHLCV 기준 이동평균선(20일 EMA, 50일 SMA, 150일 SMA, 200일 SMA) 및
     Rally Attempt Day 1 / Follow-Through Day(FTD) / FTD 깨짐(실패) 탐지
     """
     out = df.copy()
@@ -378,9 +485,10 @@ def _detect_ftd_signals(
     out["Prev_Volume"] = out["Volume"].shift(1)
     out["Vol_MA20"] = out["Volume"].rolling(20, min_periods=5).mean()
 
-    # 이동평균선: 20일 EMA, 50일 SMA, 200일 SMA
+    # 이동평균선: 20일 EMA, 50일 SMA, 150일 SMA(30주선 대응), 200일 SMA
     out["EMA_20"] = out["Close"].ewm(span=20, adjust=False).mean()
     out["SMA_50"] = out["Close"].rolling(50, min_periods=10).mean()
+    out["SMA_150"] = out["Close"].rolling(150, min_periods=15).mean()
     out["SMA_200"] = out["Close"].rolling(200, min_periods=20).mean()
 
     out["High_20D"] = out["High"].rolling(20, min_periods=5).max().shift(1)
@@ -513,27 +621,6 @@ def _detect_ftd_signals(
                 dist_days_after_ftd = 0
 
     return out
-
-
-def _prepare_weekly_dataframe(df_daily: pd.DataFrame) -> pd.DataFrame:
-    """일봉 데이터를 주봉(W-FRI)으로 변환하고 20주 EMA, 50주 SMA, 30주 MA를 계산한 뒤 최근 2년 반환"""
-    weekly = pd.DataFrame({
-        "Open": df_daily["Open"].resample("W-FRI").first(),
-        "High": df_daily["High"].resample("W-FRI").max(),
-        "Low": df_daily["Low"].resample("W-FRI").min(),
-        "Close": df_daily["Close"].resample("W-FRI").last(),
-        "Volume": df_daily["Volume"].resample("W-FRI").sum(),
-    }).dropna(subset=["Open", "High", "Low", "Close"])
-
-    weekly["EMA_20W"] = weekly["Close"].ewm(span=20, adjust=False).mean()
-    weekly["SMA_50W"] = weekly["Close"].rolling(50, min_periods=10).mean()
-    weekly["MA_30W"] = weekly["Close"].rolling(30, min_periods=5).mean()
-
-    if not weekly.empty:
-        cutoff_2y = weekly.index.max() - pd.DateOffset(years=2)
-        weekly = weekly.loc[weekly.index >= cutoff_2y].copy()
-
-    return weekly
 
 
 def _build_ftd_chart(df: pd.DataFrame, company_name: str, code: str) -> go.Figure:
@@ -728,8 +815,23 @@ def _build_ftd_chart(df: pd.DataFrame, company_name: str, code: str) -> go.Figur
     return fig
 
 
-def _build_weekly_chart(weekly: pd.DataFrame, company_name: str, code: str) -> go.Figure:
-    """최근 2년 주봉 차트 + 오른쪽 트레이딩 구간 표기"""
+def _build_weekly_chart(df_daily: pd.DataFrame, company_name: str, code: str) -> go.Figure:
+    """일봉 데이터를 주봉(W-FRI)으로 변환 후 최근 2년 주봉 차트 + 오른쪽 트레이딩 구간 표기"""
+    weekly = pd.DataFrame({
+        "Open": df_daily["Open"].resample("W-FRI").first(),
+        "High": df_daily["High"].resample("W-FRI").max(),
+        "Low": df_daily["Low"].resample("W-FRI").min(),
+        "Close": df_daily["Close"].resample("W-FRI").last(),
+        "Volume": df_daily["Volume"].resample("W-FRI").sum(),
+    }).dropna(subset=["Open", "High", "Low", "Close"])
+
+    weekly["EMA_20W"] = weekly["Close"].ewm(span=20, adjust=False).mean()
+    weekly["SMA_50W"] = weekly["Close"].rolling(50, min_periods=10).mean()
+
+    if not weekly.empty:
+        cutoff_2y = weekly.index.max() - pd.DateOffset(years=2)
+        weekly = weekly.loc[weekly.index >= cutoff_2y].copy()
+
     fig = make_subplots(
         rows=2,
         cols=1,
@@ -826,79 +928,74 @@ def _build_weekly_chart(weekly: pd.DataFrame, company_name: str, code: str) -> g
     return fig
 
 
-def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -> go.Figure:
+def _build_weinstein_daily_chart(df_daily: pd.DataFrame, company_name: str, code: str) -> go.Figure:
     """
-    첨부 이미지의 스탠 와인스타인 구조 다이어그램 요소를 실제 주봉/30주 MA 차트 위에 직접 표기:
+    일봉 차트(최근 2년 · 150일 SMA 기준) 위에 첨부 이미지의 스탠 와인스타인 구조 요소를 직접 표기:
     - 고점저항구간 (Resistance zone / Support area / Trading range / 상단 빨간 저항선)
     - Breakdown / Pullback / 역배열구간 / Downtrend (하락 빨간 추세선)
     - 지지구간 (Support area / Resistance zone / Trading range / 하단 빨간 지지선)
     - Breakout / Pullback / 정배열구간 / Uptrend / Trendline (상승 빨간 추세선)
-    - 좌측 하단 핵심 원칙 문구 (·역배열에선 Cut your losses / ·정배열에선 Let your winners run)
     """
     fig = go.Figure()
 
-    if weekly.empty:
+    if df_daily.empty:
         return fig
 
-    n = len(weekly)
-    y_min = float(weekly["Low"].min())
-    y_max = float(weekly["High"].max())
+    n = len(df_daily)
+    y_min = float(df_daily["Low"].min())
+    y_max = float(df_daily["High"].max())
     y_span = max(y_max - y_min, 1.0)
 
-    # 1. 주가 꺾은선(첨부 다이어그램의 파동 선) + 30주 이동평균선(부드러운 곡선)
+    # 1. 일봉 종가 추이선 + 150일 SMA(30주선 대응 기준선)
     fig.add_trace(
         go.Scatter(
-            x=weekly.index,
-            y=weekly["Close"],
+            x=df_daily.index,
+            y=df_daily["Close"],
             mode="lines",
-            name="주가 (주봉 종가)",
-            line=dict(color="#111827", width=2.0),
-            hovertemplate="날짜: %{x|%Y-%m-%d}<br>주가: %{y:,.0f}원<extra></extra>",
+            name="일봉 종가",
+            line=dict(color="#111827", width=1.6),
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>일봉 종가: %{y:,.0f}원<extra></extra>",
         )
     )
 
     fig.add_trace(
         go.Scatter(
-            x=weekly.index,
-            y=weekly["MA_30W"],
+            x=df_daily.index,
+            y=df_daily["SMA_150"],
             mode="lines",
-            name="30주 MA (평균동향)",
+            name="150일 SMA (30주선 대응)",
             line=dict(color="#1f2937", width=2.8),
-            hovertemplate="날짜: %{x|%Y-%m-%d}<br>30주 MA: %{y:,.0f}원<extra></extra>",
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>150일 SMA: %{y:,.0f}원<extra></extra>",
         )
     )
 
-    # 2. 상단 고점저항구간(전반부 또는 전체 고점 박스권) 및 하단 지지구간(후반부 또는 전체 저점 박스권) 탐색
-    split_idx = max(10, min(n - 10, n // 2))
-    top_df = weekly.iloc[:split_idx]
-    bot_df = weekly.iloc[split_idx:]
+    # 2. 일봉 내 최고점 주변(고점저항구간)과 최저점 주변(지지구간) 산출
+    global_high_idx = int(np.argmax(df_daily["High"].to_numpy(dtype=float)))
+    global_low_idx = int(np.argmin(df_daily["Low"].to_numpy(dtype=float)))
 
-    # 전체 최고점과 최저점 위치에 따라 고점저항구간 / 지지구간 구간 자동 매핑
-    global_high_idx = int(np.argmax(weekly["High"].to_numpy(dtype=float)))
-    global_low_idx = int(np.argmin(weekly["Low"].to_numpy(dtype=float)))
-
-    top_center = max(4, min(n - 5, global_high_idx))
-    top_s = max(0, top_center - max(4, n // 10))
-    top_e = min(n - 1, top_center + max(4, n // 10))
-    top_slice = weekly.iloc[top_s : top_e + 1]
+    half_win = max(12, n // 12)
+    top_center = max(half_win, min(n - half_win - 1, global_high_idx))
+    top_s = max(0, top_center - half_win)
+    top_e = min(n - 1, top_center + half_win)
+    top_slice = df_daily.iloc[top_s : top_e + 1]
     top_res = float(top_slice["High"].max())
     top_sup = float(np.percentile(top_slice["Low"].to_numpy(dtype=float), 25))
-    if top_res - top_sup < y_span * 0.06:
-        top_sup = top_res - y_span * 0.08
+    if top_res - top_sup < y_span * 0.055:
+        top_sup = top_res - y_span * 0.075
 
-    bot_center = max(4, min(n - 5, global_low_idx))
-    bot_s = max(0, bot_center - max(4, n // 10))
-    bot_e = min(n - 1, bot_center + max(4, n // 10))
-    bot_slice = weekly.iloc[bot_s : bot_e + 1]
+    bot_center = max(half_win, min(n - half_win - 1, global_low_idx))
+    bot_s = max(0, bot_center - half_win)
+    bot_e = min(n - 1, bot_center + half_win)
+    bot_slice = df_daily.iloc[bot_s : bot_e + 1]
     bot_sup = float(bot_slice["Low"].min())
     bot_res = float(np.percentile(bot_slice["High"].to_numpy(dtype=float), 75))
-    if bot_res - bot_sup < y_span * 0.06:
-        bot_res = bot_sup + y_span * 0.08
+    if bot_res - bot_sup < y_span * 0.055:
+        bot_res = bot_sup + y_span * 0.075
 
-    # 3. 고점저항구간 상·하단 라인 (상단은 빨간색 굵은 선, 하단은 검은색 선)
-    x_top_0 = weekly.index[top_s]
-    x_top_1 = weekly.index[top_e]
-    x_top_mid = weekly.index[(top_s + top_e) // 2]
+    # 3. 고점저항구간 (상단 빨간 굵은 선 + 하단 지지 경계선)
+    x_top_0 = df_daily.index[top_s]
+    x_top_1 = df_daily.index[top_e]
+    x_top_mid = df_daily.index[(top_s + top_e) // 2]
 
     fig.add_shape(
         type="line",
@@ -906,7 +1003,7 @@ def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -
         x1=x_top_1,
         y0=top_res,
         y1=top_res,
-        line=dict(color="#ef4444", width=5.5),
+        line=dict(color="#ef4444", width=5.0),
     )
     fig.add_shape(
         type="line",
@@ -914,7 +1011,7 @@ def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -
         x1=x_top_1,
         y0=top_sup,
         y1=top_sup,
-        line=dict(color="#111827", width=1.8),
+        line=dict(color="#111827", width=1.6),
     )
 
     fig.add_annotation(
@@ -922,26 +1019,26 @@ def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -
         y=top_res + y_span * 0.045,
         text="<b>고점저항구간</b>",
         showarrow=False,
-        font=dict(size=15, color="#111827"),
+        font=dict(size=14, color="#111827"),
     )
     fig.add_annotation(
         x=x_top_mid,
-        y=top_res + y_span * 0.11,
+        y=top_res + y_span * 0.115,
         text="<b>Resistance<br>zone</b>",
         showarrow=False,
-        font=dict(size=11, color="#1f2937"),
+        font=dict(size=10.5, color="#1f2937"),
     )
     fig.add_annotation(
-        x=weekly.index[max(0, top_s + 1)],
+        x=df_daily.index[min(n - 1, top_s + 3)],
         y=top_sup,
         ax=0,
-        ay=36,
+        ay=34,
         text="<b>Support<br>area</b>",
         showarrow=True,
         arrowhead=2,
-        arrowwidth=1.4,
+        arrowwidth=1.3,
         arrowcolor="#111827",
-        font=dict(size=11, color="#1f2937"),
+        font=dict(size=10.5, color="#1f2937"),
     )
     fig.add_annotation(
         x=x_top_0,
@@ -949,41 +1046,39 @@ def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -
         xanchor="right",
         text="<b>Trading<br>range</b>",
         showarrow=False,
-        font=dict(size=10.5, color="#1f2937"),
+        font=dict(size=10, color="#1f2937"),
     )
 
-    # 4. Breakdown & Pullback 및 역배열구간 (Downtrend 빨간 추세선)
+    # 4. Breakdown & Pullback 및 역배열구간 (Downtrend)
     bd_idx = min(n - 1, top_e)
-    bd_x = weekly.index[bd_idx]
-    bd_y = top_sup
+    bd_x = df_daily.index[bd_idx]
     fig.add_annotation(
         x=bd_x,
-        y=bd_y,
-        ax=-28,
-        ay=38,
+        y=top_sup,
+        ax=-26,
+        ay=34,
         text="<b>Breakdown</b>",
         showarrow=True,
         arrowhead=2,
-        arrowwidth=1.4,
+        arrowwidth=1.3,
         arrowcolor="#111827",
-        font=dict(size=11, color="#111827"),
+        font=dict(size=10.5, color="#111827"),
     )
     fig.add_annotation(
         x=bd_x,
-        y=bd_y,
-        ax=34,
-        ay=-28,
+        y=top_sup,
+        ax=30,
+        ay=-26,
         text="<b>Pullback</b>",
         showarrow=True,
         arrowhead=2,
-        arrowwidth=1.4,
+        arrowwidth=1.3,
         arrowcolor="#111827",
-        font=dict(size=11, color="#111827"),
+        font=dict(size=10.5, color="#111827"),
     )
 
-    # 고점저항구간 이후 하락 파동(역배열구간)에 빨간 하락 추세선 표기
-    if top_e < bot_s and (bot_s - top_e) >= 2:
-        down_slice = weekly.iloc[top_e : bot_s + 1]
+    if top_e < bot_s and (bot_s - top_e) >= 5:
+        down_slice = df_daily.iloc[top_e : bot_s + 1]
         d_x0 = down_slice.index[0]
         d_y0 = float(down_slice["High"].iloc[0])
         d_x1 = down_slice.index[-1]
@@ -994,32 +1089,32 @@ def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -
             x1=d_x1,
             y0=d_y0,
             y1=d_y1,
-            line=dict(color="#ef4444", width=4.0),
+            line=dict(color="#ef4444", width=3.8),
         )
         d_mid_idx = (top_e + bot_s) // 2
         d_mid_y = (d_y0 + d_y1) * 0.5
         fig.add_annotation(
-            x=weekly.index[d_mid_idx],
+            x=df_daily.index[d_mid_idx],
             y=d_mid_y - y_span * 0.04,
             xanchor="right",
             text="<b>Downtrend</b>",
-            textangle=48,
+            textangle=45,
             showarrow=False,
-            font=dict(size=11, color="#111827"),
+            font=dict(size=10.5, color="#111827"),
         )
         fig.add_annotation(
-            x=weekly.index[d_mid_idx],
+            x=df_daily.index[d_mid_idx],
             y=d_mid_y - y_span * 0.13,
             xanchor="right",
             text="<b>역배열구간</b>",
             showarrow=False,
-            font=dict(size=15, color="#111827"),
+            font=dict(size=14, color="#111827"),
         )
 
-    # 5. 지지구간 상·하단 라인 (하단은 빨간색 굵은 선, 상단은 검은색 선)
-    x_bot_0 = weekly.index[bot_s]
-    x_bot_1 = weekly.index[bot_e]
-    x_bot_mid = weekly.index[(bot_s + bot_e) // 2]
+    # 5. 지지구간 (하단 빨간 굵은 선 + 상단 저항 경계선)
+    x_bot_0 = df_daily.index[bot_s]
+    x_bot_1 = df_daily.index[bot_e]
+    x_bot_mid = df_daily.index[(bot_s + bot_e) // 2]
 
     fig.add_shape(
         type="line",
@@ -1027,7 +1122,7 @@ def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -
         x1=x_bot_1,
         y0=bot_res,
         y1=bot_res,
-        line=dict(color="#111827", width=1.8),
+        line=dict(color="#111827", width=1.6),
     )
     fig.add_shape(
         type="line",
@@ -1035,39 +1130,39 @@ def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -
         x1=x_bot_1,
         y0=bot_sup,
         y1=bot_sup,
-        line=dict(color="#ef4444", width=5.5),
+        line=dict(color="#ef4444", width=5.0),
     )
 
     fig.add_annotation(
         x=x_bot_mid,
-        y=bot_sup - y_span * 0.055,
+        y=bot_sup - y_span * 0.06,
         text="<b>지지구간</b>",
         showarrow=False,
-        font=dict(size=15, color="#111827"),
+        font=dict(size=14, color="#111827"),
     )
     fig.add_annotation(
-        x=weekly.index[max(0, bot_s + 1)],
+        x=df_daily.index[min(n - 1, bot_s + 3)],
         y=bot_sup,
-        ax=-30,
-        ay=30,
+        ax=-28,
+        ay=28,
         text="<b>Support<br>area</b>",
         showarrow=True,
         arrowhead=2,
-        arrowwidth=1.4,
+        arrowwidth=1.3,
         arrowcolor="#111827",
-        font=dict(size=11, color="#1f2937"),
+        font=dict(size=10.5, color="#1f2937"),
     )
     fig.add_annotation(
-        x=weekly.index[max(0, bot_e - 1)],
+        x=df_daily.index[max(0, bot_e - 3)],
         y=bot_res,
-        ax=16,
-        ay=28,
+        ax=14,
+        ay=26,
         text="<b>Resistance<br>zone</b>",
         showarrow=True,
         arrowhead=2,
-        arrowwidth=1.4,
+        arrowwidth=1.3,
         arrowcolor="#111827",
-        font=dict(size=11, color="#1f2937"),
+        font=dict(size=10.5, color="#1f2937"),
     )
     fig.add_annotation(
         x=x_bot_1,
@@ -1075,40 +1170,39 @@ def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -
         xanchor="left",
         text="<b> Trading range</b>",
         showarrow=False,
-        font=dict(size=10.5, color="#1f2937"),
+        font=dict(size=10, color="#1f2937"),
     )
 
-    # 6. Breakout & Pullback 및 정배열구간 (Uptrend / Trendline 빨간 상승 추세선)
+    # 6. Breakout & Pullback 및 정배열구간 (Uptrend / Trendline)
     bo_idx = min(n - 1, bot_e)
-    bo_x = weekly.index[bo_idx]
-    bo_y = bot_res
+    bo_x = df_daily.index[bo_idx]
     fig.add_annotation(
         x=bo_x,
-        y=bo_y,
-        ax=-32,
-        ay=-34,
+        y=bot_res,
+        ax=-28,
+        ay=-32,
         text="<b>Breakout</b>",
         showarrow=True,
         arrowhead=2,
-        arrowwidth=1.4,
+        arrowwidth=1.3,
         arrowcolor="#111827",
-        font=dict(size=11, color="#111827"),
+        font=dict(size=10.5, color="#111827"),
     )
     fig.add_annotation(
         x=bo_x,
-        y=bo_y,
-        ax=42,
+        y=bot_res,
+        ax=38,
         ay=0,
         text="<b>Pullback</b>",
         showarrow=True,
         arrowhead=2,
-        arrowwidth=1.4,
+        arrowwidth=1.3,
         arrowcolor="#111827",
-        font=dict(size=11, color="#111827"),
+        font=dict(size=10.5, color="#111827"),
     )
 
-    if bot_e < n - 2:
-        up_slice = weekly.iloc[bot_e:]
+    if bot_e < n - 5:
+        up_slice = df_daily.iloc[bot_e:]
         u_x0 = up_slice.index[0]
         u_y0 = float(up_slice["Low"].iloc[0])
         u_x1 = up_slice.index[-1]
@@ -1119,69 +1213,46 @@ def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -
             x1=u_x1,
             y0=u_y0,
             y1=u_y1,
-            line=dict(color="#ef4444", width=4.0),
+            line=dict(color="#ef4444", width=3.8),
         )
         u_mid_idx = (bot_e + n - 1) // 2
         u_mid_y = (u_y0 + u_y1) * 0.5
         fig.add_annotation(
-            x=weekly.index[u_mid_idx],
+            x=df_daily.index[u_mid_idx],
             y=u_mid_y + y_span * 0.14,
             text="<b>정배열구간</b>",
             showarrow=False,
-            font=dict(size=15, color="#111827"),
+            font=dict(size=14, color="#111827"),
         )
         fig.add_annotation(
-            x=weekly.index[u_mid_idx],
+            x=df_daily.index[u_mid_idx],
             y=u_mid_y + y_span * 0.08,
             text="<b>Uptrend</b>",
-            textangle=-35,
+            textangle=-32,
             showarrow=False,
-            font=dict(size=11, color="#111827"),
+            font=dict(size=10.5, color="#111827"),
         )
         fig.add_annotation(
-            x=weekly.index[min(n - 1, u_mid_idx + 1)],
+            x=df_daily.index[min(n - 1, u_mid_idx + 2)],
             y=u_mid_y - y_span * 0.05,
             xanchor="left",
             text="<b>Trendline</b>",
             showarrow=False,
-            font=dict(size=11, color="#111827"),
+            font=dict(size=10.5, color="#111827"),
         )
-
-    # 7. 좌측 하단 핵심 매매 원칙 텍스트 (첨부 이미지 동일 표기)
-    fig.add_annotation(
-        x=0.015,
-        xref="paper",
-        y=0.03,
-        yref="paper",
-        xanchor="left",
-        yanchor="bottom",
-        align="left",
-        text=(
-            "<b>· 역배열에선</b><br>"
-            "  Cut your losses<br><br>"
-            "<b>· 정배열에선</b><br>"
-            "  Let your winners run"
-        ),
-        showarrow=False,
-        font=dict(size=14, color="#111827"),
-        bgcolor="rgba(248, 250, 252, 0.90)",
-        bordercolor="#cbd5e1",
-        borderwidth=1,
-        borderpad=8,
-    )
 
     fig.update_layout(
         title=dict(
-            text=f"<b>{company_name} ({code}) — 스탠와인스타인 가격 분석</b>",
-            font=dict(size=20, color="#111827"),
+            text=f"<b>{company_name} ({code}) — 스탠와인스타인 일봉 가격 분석 (150일 SMA)</b>",
+            font=dict(size=18, color="#111827"),
             x=0.5,
             xanchor="center",
         ),
         dragmode="pan",
         paper_bgcolor="#f5f5f4",
         plot_bgcolor="#f5f5f4",
-        height=680,
-        margin=dict(l=65, r=95, t=65, b=45),
+        height=610,
+        margin=dict(l=60, r=85, t=60, b=40),
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -1205,10 +1276,24 @@ def _build_weinstein_chart(weekly: pd.DataFrame, company_name: str, code: str) -
             mirror=True,
             tickformat=",",
             tickfont=dict(color="#111827"),
-            range=[y_min - y_span * 0.22, y_max + y_span * 0.20],
+            range=[y_min - y_span * 0.22, y_max + y_span * 0.22],
         ),
     )
     return fig
+
+
+def _render_weinstein_guide_panel() -> None:
+    """일봉 차트 오른쪽에 스탠와인스타인 기준 다이어그램 이미지를 고정 표시"""
+    found_path = next((p for p in WEINSTEIN_GUIDE_IMAGE_PATHS if p.is_file()), None)
+    if found_path is not None:
+        st.image(
+            str(found_path),
+            caption="스탠 와인스타인 4단계 매매 구조 기준표",
+            use_container_width=True,
+        )
+    else:
+        st.markdown(WEINSTEIN_GUIDE_SVG, unsafe_allow_html=True)
+        st.caption("스탠 와인스타인 4단계 매매 구조 기준표")
 
 
 def render():
@@ -1348,17 +1433,20 @@ def render():
 
     st.markdown("---")
     st.markdown("### 📈 주봉 차트 (최근 2년)")
-    weekly_df = _prepare_weekly_dataframe(df_ftd_full)
     st.plotly_chart(
-        _build_weekly_chart(weekly_df, company_name, code),
+        _build_weekly_chart(df_ftd_full, company_name, code),
         use_container_width=True,
         config=PLOTLY_INTERACTIVE_CONFIG,
     )
 
     st.markdown("---")
     st.markdown("### 📊 스탠와인스타인 가격 분석")
-    st.plotly_chart(
-        _build_weinstein_chart(weekly_df, company_name, code),
-        use_container_width=True,
-        config=PLOTLY_INTERACTIVE_CONFIG,
-    )
+    col_chart, col_guide = st.columns([7, 3], gap="medium")
+    with col_chart:
+        st.plotly_chart(
+            _build_weinstein_daily_chart(df_ftd, company_name, code),
+            use_container_width=True,
+            config=PLOTLY_INTERACTIVE_CONFIG,
+        )
+    with col_guide:
+        _render_weinstein_guide_panel()
