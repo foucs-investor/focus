@@ -1197,53 +1197,54 @@ def _build_weinstein_daily_chart(df_daily: pd.DataFrame, company_name: str, code
 
 def _build_weinstein_reference_chart() -> go.Figure:
     """
-    첨부 Stock XYZ 이미지와 동일하게 '고점저항구간' 박스권이 이동평균선 위쪽에 위치하도록
-    기준 다이어그램을 차트 객체로 고정 렌더링
+    첨부 Stock XYZ 이미지와 동일하게
+    - 고점저항구간(y: 70.0 ~ 79.0)은 이동평균선 위쪽,
+    - 지지구간(y: 32.0 ~ 40.5)은 이동평균선 아래쪽(y: 44.5 ~ 49.0)
+    에 위치하도록 기준 다이어그램을 차트 객체로 고정 렌더링
     """
     t = np.linspace(0, 100, 600)
 
-    # 이동평균선: 고점저항구간(y: 70~79) 아래(y: 53~67)에서 고개를 들다가 하락(역배열) 후
-    # 지지구간(y: 34~42.5) 하단에서 바닥을 다지고 정배열 상승 전환
+    # 이동평균선: 상단 고점저항구간(70~79) 아래에서 상승 -> 고점 이탈 후 하락 ->
+    # 하단 지지구간(32~40.5) 위쪽(44.5~49.0)에서 바닥을 다지며 상승 전환
     ma_curve = np.zeros_like(t)
     for i, x_val in enumerate(t):
         if x_val <= 36.0:
-            # 고점저항구간 아래쪽에서 완만하게 상승하며 저항선 하단과 맞물림
             prog_top = x_val / 36.0
-            ma_curve[i] = 52.0 + 17.0 * np.sin(prog_top * np.pi * 0.5)
-        elif x_val <= 66.0:
-            # 고점저항구간 하단 이탈 후 하락(역배열)하며 바닥권으로 내려옴
-            prog_dn = (x_val - 36.0) / 30.0
-            ma_curve[i] = 69.0 - 33.5 * (prog_dn ** 1.15)
+            ma_curve[i] = 51.0 + 17.5 * np.sin(prog_top * np.pi * 0.5)
+        elif x_val <= 63.0:
+            prog_dn = (x_val - 36.0) / 27.0
+            ma_curve[i] = 68.5 - 23.5 * (prog_dn ** 1.1)
+        elif x_val <= 78.0:
+            prog_bot = (x_val - 63.0) / 15.0
+            ma_curve[i] = 45.0 + 3.5 * np.sin(prog_bot * np.pi)
         else:
-            # 하단 지지구간 하단에서 횡보 후 상승 전환(정배열)
-            prog_up = (x_val - 66.0) / 34.0
-            ma_curve[i] = 35.5 + 31.0 * (prog_up ** 1.25)
+            prog_up = (x_val - 78.0) / 22.0
+            ma_curve[i] = 45.0 + 27.0 * (prog_up ** 1.2)
 
-    # 주가 파동: 고점저항구간 박스권(70~79) 안에서 등락 -> Breakdown/Pullback -> 역배열 하락 ->
-    # 지지구간 박스권(34~42.5) 등락 -> Breakout/Pullback -> 정배열 상승
+    # 주가 파동: 고점저항구간 박스권(70~79) -> 역배열 하락 ->
+    # 지지구간 박스권(32~40.5, 이동평균선 아래) -> Breakout/Pullback -> 정배열 상승
     wave = np.zeros_like(t)
     for i, x_val in enumerate(t):
         if x_val < 36.5:
             if x_val < 10.0:
-                wave[i] = 53.0 + (x_val / 10.0) * 23.0
+                wave[i] = 52.0 + (x_val / 10.0) * 24.0
             else:
                 box_t = (x_val - 10.0) / 26.5
-                # 고점저항구간(70~79) 내에서 4차례 파동 형성
                 wave[i] = 74.5 + 4.2 * np.sin(box_t * np.pi * 7.0)
-        elif x_val < 60.0:
-            prog = (x_val - 36.5) / 23.5
-            pullback_bump = 4.2 * np.exp(-((x_val - 39.5) / 2.0) ** 2)
-            saw = 2.5 * np.sin(x_val * 1.45)
+        elif x_val < 58.0:
+            prog = (x_val - 36.5) / 21.5
+            pullback_bump = 4.0 * np.exp(-((x_val - 39.5) / 2.0) ** 2)
+            saw = 2.4 * np.sin(x_val * 1.45)
             wave[i] = 70.0 - 33.5 * prog + pullback_bump + saw
         elif x_val < 76.5:
-            box_b = (x_val - 60.0) / 16.5
-            # 지지구간(34~42.5) 내에서 파동 형성
-            wave[i] = 38.5 + 3.8 * np.sin(box_b * np.pi * 6.5)
+            box_b = (x_val - 58.0) / 18.5
+            # 지지구간 박스권(32.0 ~ 40.5) 내에서 이동평균선 아래 파동 형성
+            wave[i] = 36.2 + 3.8 * np.sin(box_b * np.pi * 6.5)
         else:
             prog_up = (x_val - 76.5) / 23.5
-            bo_spike = 5.0 * np.exp(-((x_val - 78.0) / 1.7) ** 2)
+            bo_spike = 5.2 * np.exp(-((x_val - 78.0) / 1.7) ** 2)
             saw_up = 2.6 * np.sin(x_val * 1.4)
-            wave[i] = 41.5 + 36.0 * prog_up + bo_spike + saw_up
+            wave[i] = 40.5 + 36.5 * prog_up + bo_spike + saw_up
 
     fig = go.Figure()
 
@@ -1260,22 +1261,22 @@ def _build_weinstein_reference_chart() -> go.Figure:
     fig.add_shape(type="line", x0=9.5, x1=36.0, y0=79.0, y1=79.0, line=dict(color="#ef4444", width=4.5))
     fig.add_shape(type="line", x0=9.5, x1=36.0, y0=70.0, y1=70.0, line=dict(color="#111827", width=1.8))
 
-    # 2. 지지구간 박스권 (y: 34.0 ~ 42.5)
+    # 2. 지지구간 박스권 (이동평균선 아래쪽 y: 32.0 ~ 40.5)
     fig.add_shape(
         type="rect",
         x0=56.5,
         x1=82.0,
-        y0=34.0,
-        y1=42.5,
+        y0=32.0,
+        y1=40.5,
         fillcolor="rgba(59, 130, 246, 0.15)",
         line=dict(color="#2563eb", width=1.6, dash="dash"),
     )
-    fig.add_shape(type="line", x0=56.5, x1=82.0, y0=42.5, y1=42.5, line=dict(color="#111827", width=1.8))
-    fig.add_shape(type="line", x0=56.5, x1=82.0, y0=34.0, y1=34.0, line=dict(color="#ef4444", width=4.5))
+    fig.add_shape(type="line", x0=56.5, x1=82.0, y0=40.5, y1=40.5, line=dict(color="#111827", width=1.8))
+    fig.add_shape(type="line", x0=56.5, x1=82.0, y0=32.0, y1=32.0, line=dict(color="#ef4444", width=4.5))
 
     # 3. Downtrend & Uptrend 빨간 추세선
-    fig.add_shape(type="line", x0=36.5, x1=56.5, y0=73.5, y1=36.5, line=dict(color="#ef4444", width=3.6))
-    fig.add_shape(type="line", x0=75.0, x1=98.0, y0=37.5, y1=69.5, line=dict(color="#ef4444", width=3.6))
+    fig.add_shape(type="line", x0=36.5, x1=56.5, y0=73.5, y1=34.5, line=dict(color="#ef4444", width=3.6))
+    fig.add_shape(type="line", x0=75.0, x1=98.0, y0=35.5, y1=69.5, line=dict(color="#ef4444", width=3.6))
 
     fig.add_trace(
         go.Scatter(
@@ -1307,18 +1308,18 @@ def _build_weinstein_reference_chart() -> go.Figure:
         dict(x=39.5, y=71.0, ax=24, ay=-20, text="<b>Pullback</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
         dict(x=44.5, y=55.5, xanchor="right", text="<b>Downtrend</b>", textangle=56, showarrow=False, font=dict(size=9.5, color="#111827")),
         dict(x=33.5, y=51.5, text="<b>역배열구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
-        dict(x=62.5, y=34.0, ax=-18, ay=24, text="<b>Support<br>area</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
-        dict(x=70.5, y=30.5, text="<b>지지구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
-        dict(x=75.0, y=42.5, ax=12, ay=22, text="<b>Resistance<br>zone</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
-        dict(x=82.8, y=38.3, xanchor="left", text="<b>Trading<br>range</b>", showarrow=False, font=dict(size=9.5, color="#1f2937")),
-        dict(x=76.5, y=42.5, ax=-24, ay=-26, text="<b>Breakout</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#111827")),
-        dict(x=81.0, y=42.5, ax=24, ay=0, text="<b>Pullback</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#111827")),
-        dict(x=75.0, y=61.0, text="<b>정배열구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
+        dict(x=62.5, y=32.0, ax=-18, ay=24, text="<b>Support<br>area</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
+        dict(x=70.5, y=28.5, text="<b>지지구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
+        dict(x=75.0, y=40.5, ax=12, ay=22, text="<b>Resistance<br>zone</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#1f2937")),
+        dict(x=82.8, y=36.3, xanchor="left", text="<b>Trading<br>range</b>", showarrow=False, font=dict(size=9.5, color="#1f2937")),
+        dict(x=76.5, y=40.5, ax=-24, ay=-26, text="<b>Breakout</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#111827")),
+        dict(x=81.0, y=40.5, ax=24, ay=0, text="<b>Pullback</b>", showarrow=True, arrowhead=2, arrowwidth=1.2, font=dict(size=9.5, color="#111827")),
+        dict(x=75.0, y=61.5, text="<b>정배열구간</b>", showarrow=False, font=dict(size=13.5, color="#111827")),
         dict(x=85.0, y=56.0, text="<b>Uptrend</b>", textangle=-42, showarrow=False, font=dict(size=9.5, color="#111827")),
         dict(x=94.0, y=54.0, xanchor="left", text="<b>Trendline</b>", showarrow=False, font=dict(size=9.5, color="#111827")),
         dict(
             x=2.0,
-            y=18.0,
+            y=16.5,
             xanchor="left",
             align="left",
             text="<b>· 역배열에선</b><br>Cut your losses<br><br><b>· 정배열에선</b><br>Let your winners run",
@@ -1343,7 +1344,7 @@ def _build_weinstein_reference_chart() -> go.Figure:
         showlegend=False,
         margin=dict(l=15, r=15, t=48, b=15),
         xaxis=dict(range=[0, 106], showgrid=False, zeroline=False, showticklabels=False, linecolor="#111827", linewidth=1.5, mirror=True),
-        yaxis=dict(range=[8, 93], showgrid=False, zeroline=False, showticklabels=False, linecolor="#111827", linewidth=1.5, mirror=True),
+        yaxis=dict(range=[6, 93], showgrid=False, zeroline=False, showticklabels=False, linecolor="#111827", linewidth=1.5, mirror=True),
     )
     return fig
 
