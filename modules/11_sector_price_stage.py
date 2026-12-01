@@ -425,13 +425,23 @@ def _prepare_weekly_stage_items(
 
 
 def _build_plotly_weekly_chart(item: dict) -> go.Figure:
-    """개별 ETF의 2년 주봉 종가 + 30주 이동평균선 + 보조축 RS(1주 등락률 비율) Plotly 차트 생성"""
+    """
+    상단: 2년 주봉 종가 + 30주 이동평균선 (기존 스타일 유지)
+    하단: RS(종목 1주 등락률 / 코스피 1주 등락률) 패널
+    """
     s_weekly: pd.Series = item["weekly_close"]
     ma30: pd.Series = item["ma30"]
     rs_series: pd.Series = item["rs"]
 
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.07,
+        row_heights=[0.66, 0.34],
+    )
 
+    # 상단 패널: 주봉 종가 + 30주 이동평균선 (기존 형태 유지)
     fig.add_trace(
         go.Scatter(
             x=s_weekly.index,
@@ -441,7 +451,8 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             line=dict(color="#38bdf8", width=2.2),
             hovertemplate="날짜: %{x|%Y-%m-%d}<br>주봉 종가: %{y:,.0f}원<extra></extra>",
         ),
-        secondary_y=False,
+        row=1,
+        col=1,
     )
 
     fig.add_trace(
@@ -453,20 +464,54 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             line=dict(color="#f97316", width=2.4),
             hovertemplate="날짜: %{x|%Y-%m-%d}<br>30주선: %{y:,.0f}원<extra></extra>",
         ),
-        secondary_y=False,
+        row=1,
+        col=1,
     )
+
+    # 하단 패널: RS 상대강도 추이 및 기준선(1.0)
+    rs_valid = rs_series.dropna()
+    if not rs_valid.empty:
+        q_low, q_high = np.nanpercentile(rs_valid.to_numpy(dtype=float), [5, 95])
+        span = max(float(q_high - q_low), 0.4)
+        rs_y_min = min(float(q_low) - span * 0.25, 0.5)
+        rs_y_max = max(float(q_high) + span * 0.25, 1.5)
+
+        fig.add_hrect(
+            y0=1.0,
+            y1=rs_y_max,
+            fillcolor="rgba(16, 185, 129, 0.08)",
+            line_width=0,
+            row=2,
+            col=1,
+        )
+        fig.add_hrect(
+            y0=rs_y_min,
+            y1=1.0,
+            fillcolor="rgba(239, 68, 68, 0.08)",
+            line_width=0,
+            row=2,
+            col=1,
+        )
+        fig.add_hline(
+            y=1.0,
+            line=dict(color="#3b82f6", width=1.2, dash="solid"),
+            row=2,
+            col=1,
+        )
+    else:
+        rs_y_min, rs_y_max = -1.0, 2.0
 
     fig.add_trace(
         go.Scatter(
             x=rs_series.index,
             y=rs_series.values,
             mode="lines",
-            name="RS (종목/KOSPI 1주 등락률)",
-            line=dict(color="#eab308", width=1.7, dash="dot"),
-            opacity=0.9,
+            name="RS (1주 등락률 비율)",
+            line=dict(color="#eab308", width=1.8),
             hovertemplate="날짜: %{x|%Y-%m-%d}<br>RS(1주): %{y:.2f}<extra></extra>",
         ),
-        secondary_y=True,
+        row=2,
+        col=1,
     )
 
     ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item["curr_ma30"]) else "-"
@@ -483,12 +528,12 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             ),
             font=dict(size=15, color="#f8fafc"),
             x=0.02,
-            y=0.94,
+            y=0.95,
         ),
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
-        height=370,
-        margin=dict(l=45, r=55, t=68, b=42),
+        height=440,
+        margin=dict(l=48, r=20, t=72, b=42),
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -498,30 +543,32 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             font=dict(size=10.5, color="#e2e8f0"),
         ),
         xaxis=dict(
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickfont=dict(color="#cbd5e1", size=10.5),
+        ),
+        xaxis2=dict(
             tickformat="%Y-%m-%d",
             tickangle=-30,
             showgrid=True,
             gridcolor="#1e293b",
-            tickfont=dict(color="#cbd5e1", size=11),
+            tickfont=dict(color="#cbd5e1", size=10.5),
         ),
-    )
-
-    fig.update_yaxes(
-        title_text="가격 (원)",
-        title_font=dict(size=10.5, color="#94a3b8"),
-        showgrid=True,
-        gridcolor="#1e293b",
-        tickformat=",",
-        tickfont=dict(color="#cbd5e1", size=11),
-        secondary_y=False,
-    )
-    fig.update_yaxes(
-        title_text="RS",
-        title_font=dict(size=10.5, color="#facc15"),
-        showgrid=False,
-        tickformat=".2f",
-        tickfont=dict(color="#facc15", size=10.5),
-        secondary_y=True,
+        yaxis=dict(
+            title=dict(text="가격 (원)", font=dict(size=10, color="#94a3b8")),
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickformat=",",
+            tickfont=dict(color="#cbd5e1", size=10.5),
+        ),
+        yaxis2=dict(
+            title=dict(text="RS", font=dict(size=10, color="#facc15")),
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickformat=".2f",
+            range=[rs_y_min, rs_y_max],
+            tickfont=dict(color="#facc15", size=10),
+        ),
     )
     return fig
 
@@ -684,8 +731,8 @@ def _find_or_install_korean_font_path() -> str | None:
 @st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> bytes:
     """
-    주식 단계 오름차순으로 정렬된 ETF들의 30주 이동평균선 및 RS 보조축 차트를
-    한 페이지당 2개(좌·우 1행 2열)씩 배치한 PDF 생성 (한글 폰트 내장)
+    주식 단계 오름차순으로 정렬된 ETF들의 30주 이동평균선 차트(상단)와
+    RS 상대강도 차트(하단)를 한 페이지당 2개씩 배치한 PDF 생성 (한글 폰트 내장)
     """
     font_path = _find_or_install_korean_font_path()
     kr_prop = fm.FontProperties(fname=font_path) if font_path else None
@@ -707,8 +754,9 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
 
         for page_idx in range(total_pages):
             batch = items_serializable[page_idx * per_page : (page_idx + 1) * per_page]
-            fig, axes = plt.subplots(1, 2, figsize=(11.69, 6.2))
+            fig = plt.figure(figsize=(11.69, 6.6))
             fig.patch.set_facecolor("#ffffff")
+            gs = fig.add_gridspec(2, 2, height_ratios=[2.1, 1.0], hspace=0.22, wspace=0.20)
 
             title_text = (
                 f"섹터별 주식단계 & RS 리포트 (단계 오름차순 · 최근 2년 주봉 & 30주 이평선)  |  "
@@ -719,9 +767,13 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
             else:
                 fig.suptitle(title_text, fontsize=12, fontweight="bold", y=0.97)
 
-            for idx, ax in enumerate(axes):
+            for idx in range(2):
+                ax_top = fig.add_subplot(gs[0, idx])
+                ax_bot = fig.add_subplot(gs[1, idx], sharex=ax_top)
+
                 if idx >= len(batch):
-                    ax.axis("off")
+                    ax_top.axis("off")
+                    ax_bot.axis("off")
                     continue
 
                 item = batch[idx]
@@ -730,21 +782,8 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                 ma30 = np.array(item["ma30"], dtype=float)
                 rs_vals = np.array(item.get("rs", [np.nan] * len(dates)), dtype=float)
 
-                l1, = ax.plot(dates, closes, color="#0284c7", linewidth=1.6, label="주봉 종가")
-                l2, = ax.plot(dates, ma30, color="#ea580c", linewidth=1.8, label="30주 이동평균선")
-
-                ax_rs = ax.twinx()
-                l3, = ax_rs.plot(
-                    dates,
-                    rs_vals,
-                    color="#ca8a04",
-                    linewidth=1.2,
-                    linestyle="--",
-                    alpha=0.85,
-                    label="RS(1주)",
-                )
-                ax_rs.set_ylabel("RS", fontsize=8, color="#a16207")
-                ax_rs.tick_params(axis="y", labelsize=7.5, colors="#a16207")
+                ax_top.plot(dates, closes, color="#0284c7", linewidth=1.6, label="주봉 종가")
+                ax_top.plot(dates, ma30, color="#ea580c", linewidth=1.8, label="30주 이동평균선")
 
                 ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item["curr_ma30"]) else "-"
                 rs_str = f"{item['curr_rs']:.2f}" if pd.notna(item.get("curr_rs", np.nan)) else "-"
@@ -754,22 +793,29 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                     f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | RS: {rs_str}"
                 )
                 if kr_prop:
-                    ax.set_title(sub_title, fontsize=9.2, fontweight="bold", pad=8, fontproperties=kr_prop)
+                    ax_top.set_title(sub_title, fontsize=9.2, fontweight="bold", pad=6, fontproperties=kr_prop)
                 else:
-                    ax.set_title(sub_title, fontsize=9.2, fontweight="bold", pad=8)
+                    ax_top.set_title(sub_title, fontsize=9.2, fontweight="bold", pad=6)
 
-                ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
-                ax.xaxis.set_major_locator(mdates.MonthLocator(interval=4))
-                ax.tick_params(axis="x", labelsize=8, rotation=25)
-                ax.tick_params(axis="y", labelsize=8)
-                ax.grid(True, linestyle="--", alpha=0.35)
+                ax_top.tick_params(axis="x", labelbottom=False)
+                ax_top.tick_params(axis="y", labelsize=8)
+                ax_top.grid(True, linestyle="--", alpha=0.35)
 
-                leg = ax.legend([l1, l2, l3], ["주봉 종가", "30주 이동평균선", "RS(1주)"], loc="upper left", fontsize=7.5, frameon=True)
+                leg = ax_top.legend(loc="upper left", fontsize=7.5, frameon=True)
                 if kr_prop and leg:
                     for txt in leg.get_texts():
                         txt.set_fontproperties(kr_prop)
 
-            plt.tight_layout(rect=[0.01, 0.02, 0.99, 0.90])
+                ax_bot.axhline(1.0, color="#2563eb", linewidth=0.9, linestyle="-", alpha=0.8)
+                ax_bot.plot(dates, rs_vals, color="#b45309", linewidth=1.2, label="RS(1주)")
+                ax_bot.set_ylabel("RS", fontsize=7.5, color="#92400e")
+                ax_bot.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
+                ax_bot.xaxis.set_major_locator(mdates.MonthLocator(interval=4))
+                ax_bot.tick_params(axis="x", labelsize=7.5, rotation=25)
+                ax_bot.tick_params(axis="y", labelsize=7.5)
+                ax_bot.grid(True, linestyle="--", alpha=0.3)
+
+            plt.tight_layout(rect=[0.01, 0.02, 0.99, 0.91])
             pdf.savefig(fig, dpi=150)
             plt.close(fig)
 
@@ -785,7 +831,7 @@ def render():
 
     col_head, col_refresh = st.columns([8, 2])
     with col_head:
-        st.markdown("## 📊 섹터별 주식단계 분석 (30주 이동평균선 & RS 보조축)")
+        st.markdown("## 📊 섹터별 주식단계 분석 (30주 이동평균선 & 하단 RS)")
         st.caption(
             f"주식 단계 오름차순(1단계 → 4단계) 정렬 | RS = (티커 1주 등락률 / 코스피 1주 등락률) | 조회 시각: {run_timestamp}"
         )
