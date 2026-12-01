@@ -313,18 +313,31 @@ def _compute_rs_weekly_series(s_weekly: pd.Series, kospi_daily: pd.Series) -> pd
     """
     주봉(W-FRI) 기준 RS 계산:
     RS = (해당 티커의 1주간 등락률) / (코스피의 1주간 등락률)
+    중간 끊김 방지를 위해 결측/극소 분모 구간을 보정하고 연속 선으로 연결합니다.
     """
-    ticker_1w_ret = s_weekly.pct_change(1)
-    if kospi_daily is None or kospi_daily.empty:
-        return pd.Series(np.nan, index=s_weekly.index, dtype=float)
+    s_clean = pd.to_numeric(s_weekly, errors="coerce").ffill().bfill()
+    ticker_1w_ret = s_clean.pct_change(1)
 
-    kospi_weekly = kospi_daily.resample("W-FRI").last().dropna()
-    kospi_weekly = kospi_weekly.reindex(s_weekly.index, method="ffill")
+    if kospi_daily is None or kospi_daily.empty:
+        return pd.Series(1.0, index=s_weekly.index, dtype=float)
+
+    k_clean = pd.to_numeric(kospi_daily, errors="coerce").ffill().bfill()
+    kospi_weekly = k_clean.resample("W-FRI").last().ffill().bfill()
+    kospi_weekly = kospi_weekly.reindex(s_weekly.index).ffill().bfill()
     kospi_1w_ret = kospi_weekly.pct_change(1)
 
-    valid_denom = kospi_1w_ret.abs() >= 1e-6
-    rs = np.where(valid_denom, ticker_1w_ret / kospi_1w_ret, np.nan)
-    return pd.Series(rs, index=s_weekly.index, dtype=float)
+    denom = np.where(
+        kospi_1w_ret.abs() >= 1e-5,
+        kospi_1w_ret,
+        np.where(kospi_1w_ret >= 0, 1e-5, -1e-5),
+    )
+    rs_arr = ticker_1w_ret.to_numpy(dtype=float) / denom
+    rs_series = pd.Series(rs_arr, index=s_weekly.index, dtype=float)
+    rs_series = rs_series.replace([np.inf, -np.inf], np.nan)
+    if len(rs_series) > 1:
+        rs_series.iloc[0] = 1.0
+    rs_series = rs_series.interpolate(method="linear", limit_direction="both").fillna(1.0)
+    return rs_series
 
 
 def _classify_weinstein_stage(weekly_close: pd.Series, ma30: pd.Series) -> tuple[str, int, str, float]:
@@ -427,7 +440,7 @@ def _prepare_weekly_stage_items(
 def _build_plotly_weekly_chart(item: dict) -> go.Figure:
     """
     상단: 2년 주봉 종가 + 30주 이동평균선 (기존 스타일 유지)
-    하단: RS(종목 1주 등락률 / 코스피 1주 등락률) 패널
+    하단: RS(종목 1주 등락률 / 코스피 1주 등락률) 전체 연속 선 패널 (고점·저점 포함)
     """
     s_weekly: pd.Series = item["weekly_close"]
     ma30: pd.Series = item["ma30"]
@@ -468,13 +481,15 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
         col=1,
     )
 
-    # 하단 패널: RS 상대강도 추이 및 기준선(1.0)
-    rs_valid = rs_series.dropna()
-    if not rs_valid.empty:
-        q_low, q_high = np.nanpercentile(rs_valid.to_numpy(dtype=float), [5, 95])
-        span = max(float(q_high - q_low), 0.4)
-        rs_y_min = min(float(q_low) - span * 0.25, 0.5)
-        rs_y_max = max(float(q_high) + span * 0.25, 1.5)
+    # 하단 패널: RS 전체 고점·저점이 끊김 없이 보이도록 여백을 두고 표시
+    rs_arr = rs_series.to_numpy(dtype=float)
+    rs_finite = rs_arr[np.isfinite(rs_arr)]
+    if rs_finite.size > 0:
+        min_v = float(np.min(rs_finite))
+        max_v = float(np.max(rs_finite))
+        span = max(max_v - min_v, 0.2)
+        rs_y_min = min_v - span * 0.12
+        rs_y_max = max_v + span * 0.12
 
         fig.add_hrect(
             y0=1.0,
@@ -508,6 +523,7 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             mode="lines",
             name="RS (1주 등락률 비율)",
             line=dict(color="#eab308", width=1.8),
+            connectgaps=True,
             hovertemplate="날짜: %{x|%Y-%m-%d}<br>RS(1주): %{y:.2f}<extra></extra>",
         ),
         row=2,
@@ -566,6 +582,7 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             showgrid=True,
             gridcolor="#1e293b",
             tickformat=".2f",
+            autorange=False,
             range=[rs_y_min, rs_y_max],
             tickfont=dict(color="#facc15", size=10),
         ),
@@ -613,6 +630,23 @@ def _render_etf_title_with_bubble(item: dict) -> None:
       .etf-stage-header-wrap:hover .etf-stage-title-text {{
         color: #fbbf24;
         border-bottom-color: #fbbf24;
+      }}
+      .etf-stage-bubble {{
+        display: none;
+        position: fixed;
+        top: auto;
+        left: auto;
+        background-color: #020617;
+        color: #f8fafc;
+        border: 1px solid #38bdf8;
+        border-radius: 10px;
+        padding: 10px 14px;
+        font-size: 12.5px;
+        line-height: 1.5;
+        max-width: 360px;
+        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.7);
+        z-index: 99999;
+        pointer-events: none;
       }}
       .etf-stage-popup-card {{
         display: none;
@@ -780,7 +814,9 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                 dates = pd.to_datetime(item["dates"])
                 closes = np.array(item["closes"], dtype=float)
                 ma30 = np.array(item["ma30"], dtype=float)
-                rs_vals = np.array(item.get("rs", [np.nan] * len(dates)), dtype=float)
+                rs_vals = pd.Series(item.get("rs", [np.nan] * len(dates)), dtype=float).interpolate(
+                    method="linear", limit_direction="both"
+                ).to_numpy(dtype=float)
 
                 ax_top.plot(dates, closes, color="#0284c7", linewidth=1.6, label="주봉 종가")
                 ax_top.plot(dates, ma30, color="#ea580c", linewidth=1.8, label="30주 이동평균선")
@@ -808,6 +844,11 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
 
                 ax_bot.axhline(1.0, color="#2563eb", linewidth=0.9, linestyle="-", alpha=0.8)
                 ax_bot.plot(dates, rs_vals, color="#b45309", linewidth=1.2, label="RS(1주)")
+                rs_finite = rs_vals[np.isfinite(rs_vals)]
+                if rs_finite.size > 0:
+                    r_min, r_max = float(np.min(rs_finite)), float(np.max(rs_finite))
+                    r_span = max(r_max - r_min, 0.2)
+                    ax_bot.set_ylim(r_min - r_span * 0.12, r_max + r_span * 0.12)
                 ax_bot.set_ylabel("RS", fontsize=7.5, color="#92400e")
                 ax_bot.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
                 ax_bot.xaxis.set_major_locator(mdates.MonthLocator(interval=4))
