@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 import yfinance as yf
 from utils import clean_theme_name, download_etf_data, etf_tickers
@@ -260,13 +261,19 @@ def _extract_close_df(raw_obj) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _load_2y_etf_prices(tickers: list[str]) -> tuple[pd.DataFrame, dict[str, str]]:
-    """최근 2년치 ETF 일봉 종가 데이터 다운로드 (utils.download_etf_data 우선 -> yfinance 폴백)"""
+def _load_2y_etf_prices(tickers: list[str]) -> tuple[pd.DataFrame, dict[str, str], pd.Series]:
+    """
+    최근 2년치 ETF 일봉 종가 및 코스피(^KS11) 일봉 종가 다운로드
+    반환: (ETF 종가 DataFrame, {티커: ETF명}, 코스피 종가 Series)
+    """
     df_raw = pd.DataFrame()
     name_map: dict[str, str] = {}
+    kospi_series = pd.Series(dtype=float)
+
+    query_tickers = list(dict.fromkeys(list(tickers) + ["^KS11"]))
 
     try:
-        res = download_etf_data(tickers, period="2y")
+        res = download_etf_data(query_tickers, period="2y")
         if isinstance(res, tuple) and len(res) >= 2:
             df_raw = _extract_close_df(res[0])
             if isinstance(res[1], dict):
@@ -276,19 +283,48 @@ def _load_2y_etf_prices(tickers: list[str]) -> tuple[pd.DataFrame, dict[str, str
     except Exception:
         pass
 
-    if df_raw.empty or len(df_raw.dropna(how="all")) < 120:
+    if df_raw.empty or len(df_raw.dropna(how="all")) < 120 or "^KS11" not in df_raw.columns:
         try:
-            dl = yf.download(tickers, period="2y", auto_adjust=True, progress=False)
+            dl = yf.download(query_tickers, period="2y", auto_adjust=True, progress=False)
             fallback_df = _extract_close_df(dl)
-            if not fallback_df.empty and len(fallback_df.dropna(how="all")) > len(df_raw.dropna(how="all")):
-                df_raw = fallback_df
+            if not fallback_df.empty:
+                if df_raw.empty:
+                    df_raw = fallback_df
+                else:
+                    for col in fallback_df.columns:
+                        if col not in df_raw.columns or df_raw[col].dropna().empty:
+                            df_raw[col] = fallback_df[col]
         except Exception:
             pass
 
     if not df_raw.empty:
+        for k_col in ["^KS11", "코스피"]:
+            if k_col in df_raw.columns:
+                s_k = pd.to_numeric(df_raw[k_col], errors="coerce").dropna()
+                if not s_k.empty:
+                    kospi_series = s_k
+                    break
         df_raw = df_raw.drop(columns=["^KS11", "^KQ11", "코스피", "코스닥"], errors="ignore")
 
-    return df_raw, name_map
+    return df_raw, name_map, kospi_series
+
+
+def _compute_rs_weekly_series(s_weekly: pd.Series, kospi_daily: pd.Series) -> pd.Series:
+    """
+    주봉(W-FRI) 기준 RS 계산:
+    RS = (해당 티커의 1주간 등락률) / (코스피의 1주간 등락률)
+    """
+    ticker_1w_ret = s_weekly.pct_change(1)
+    if kospi_daily is None or kospi_daily.empty:
+        return pd.Series(np.nan, index=s_weekly.index, dtype=float)
+
+    kospi_weekly = kospi_daily.resample("W-FRI").last().dropna()
+    kospi_weekly = kospi_weekly.reindex(s_weekly.index, method="ffill")
+    kospi_1w_ret = kospi_weekly.pct_change(1)
+
+    valid_denom = kospi_1w_ret.abs() >= 1e-6
+    rs = np.where(valid_denom, ticker_1w_ret / kospi_1w_ret, np.nan)
+    return pd.Series(rs, index=s_weekly.index, dtype=float)
 
 
 def _classify_weinstein_stage(weekly_close: pd.Series, ma30: pd.Series) -> tuple[str, int, str, float]:
@@ -325,14 +361,16 @@ def _prepare_weekly_stage_items(
     df_daily: pd.DataFrame,
     tickers: list[str],
     name_map: dict[str, str],
+    kospi_daily: pd.Series,
 ) -> list[dict]:
-    """각 ETF별 최근 2년 주봉 종가 및 30주 이동평균선, 섹터, 주식단계 데이터를 계산 후 단계 오름차순 정렬"""
+    """각 ETF별 최근 2년 주봉 종가, 30주 이동평균선, RS(1주 등락률 비율), 섹터, 주식단계 계산 후 정렬"""
     items: list[dict] = []
     if df_daily.empty:
         return items
 
     cutoff_date = df_daily.index.max() - pd.DateOffset(years=2)
     df_2y = df_daily.loc[df_daily.index >= cutoff_date].copy()
+    kospi_2y = kospi_daily.loc[kospi_daily.index >= cutoff_date].copy() if not kospi_daily.empty else pd.Series(dtype=float)
 
     for ticker in tickers:
         short_t = ticker.replace(".KS", "").replace(".KQ", "")
@@ -349,6 +387,7 @@ def _prepare_weekly_stage_items(
             continue
 
         ma30 = s_weekly.rolling(window=30, min_periods=10).mean()
+        rs_series = _compute_rs_weekly_series(s_weekly, kospi_2y)
 
         full_name = _clean_etf_name(
             name_map.get(ticker) or name_map.get(short_t),
@@ -360,6 +399,7 @@ def _prepare_weekly_stage_items(
 
         curr_price = float(s_weekly.iloc[-1])
         curr_ma30 = float(ma30.dropna().iloc[-1]) if not ma30.dropna().empty else np.nan
+        curr_rs = float(rs_series.dropna().iloc[-1]) if not rs_series.dropna().empty else np.nan
 
         items.append({
             "ticker": ticker,
@@ -372,9 +412,11 @@ def _prepare_weekly_stage_items(
             "stage_color": stage_color,
             "curr_price": curr_price,
             "curr_ma30": curr_ma30,
+            "curr_rs": curr_rs,
             "dist_pct": dist_pct,
             "weekly_close": s_weekly,
             "ma30": ma30,
+            "rs": rs_series,
             "holdings": _get_top_holdings_text(full_name),
         })
 
@@ -383,11 +425,12 @@ def _prepare_weekly_stage_items(
 
 
 def _build_plotly_weekly_chart(item: dict) -> go.Figure:
-    """개별 ETF의 2년 주봉 종가 + 30주 이동평균선 Plotly 차트 생성 (X축 날짜 숫자만 표기)"""
+    """개별 ETF의 2년 주봉 종가 + 30주 이동평균선 + 보조축 RS(1주 등락률 비율) Plotly 차트 생성"""
     s_weekly: pd.Series = item["weekly_close"]
     ma30: pd.Series = item["ma30"]
+    rs_series: pd.Series = item["rs"]
 
-    fig = go.Figure()
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
 
     fig.add_trace(
         go.Scatter(
@@ -397,7 +440,8 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             name="주봉 종가",
             line=dict(color="#38bdf8", width=2.2),
             hovertemplate="날짜: %{x|%Y-%m-%d}<br>주봉 종가: %{y:,.0f}원<extra></extra>",
-        )
+        ),
+        secondary_y=False,
     )
 
     fig.add_trace(
@@ -408,17 +452,33 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             name="30주 이동평균선",
             line=dict(color="#f97316", width=2.4),
             hovertemplate="날짜: %{x|%Y-%m-%d}<br>30주선: %{y:,.0f}원<extra></extra>",
-        )
+        ),
+        secondary_y=False,
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=rs_series.index,
+            y=rs_series.values,
+            mode="lines",
+            name="RS (종목/KOSPI 1주 등락률)",
+            line=dict(color="#eab308", width=1.7, dash="dot"),
+            opacity=0.9,
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>RS(1주): %{y:.2f}<extra></extra>",
+        ),
+        secondary_y=True,
     )
 
     ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item["curr_ma30"]) else "-"
+    rs_str = f"{item['curr_rs']:.2f}" if pd.notna(item["curr_rs"]) else "-"
+
     fig.update_layout(
         title=dict(
             text=(
                 f"<b>{item['name']}</b> ({item['code']})<br>"
                 f"<span style='font-size:12px; color:#94a3b8;'>"
                 f"섹터: {item['sector']} | 현재가: {item['curr_price']:,.0f}원 | "
-                f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%)"
+                f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | RS(1주): {rs_str}"
                 f"</span>"
             ),
             font=dict(size=15, color="#f8fafc"),
@@ -428,14 +488,14 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
         height=370,
-        margin=dict(l=45, r=20, t=68, b=42),
+        margin=dict(l=45, r=55, t=68, b=42),
         legend=dict(
             orientation="h",
             yanchor="bottom",
             y=1.01,
             xanchor="right",
             x=1.0,
-            font=dict(size=11, color="#e2e8f0"),
+            font=dict(size=10.5, color="#e2e8f0"),
         ),
         xaxis=dict(
             tickformat="%Y-%m-%d",
@@ -444,12 +504,24 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             gridcolor="#1e293b",
             tickfont=dict(color="#cbd5e1", size=11),
         ),
-        yaxis=dict(
-            showgrid=True,
-            gridcolor="#1e293b",
-            tickformat=",",
-            tickfont=dict(color="#cbd5e1", size=11),
-        ),
+    )
+
+    fig.update_yaxes(
+        title_text="가격 (원)",
+        title_font=dict(size=10.5, color="#94a3b8"),
+        showgrid=True,
+        gridcolor="#1e293b",
+        tickformat=",",
+        tickfont=dict(color="#cbd5e1", size=11),
+        secondary_y=False,
+    )
+    fig.update_yaxes(
+        title_text="RS",
+        title_font=dict(size=10.5, color="#facc15"),
+        showgrid=False,
+        tickformat=".2f",
+        tickfont=dict(color="#facc15", size=10.5),
+        secondary_y=True,
     )
     return fig
 
@@ -494,23 +566,6 @@ def _render_etf_title_with_bubble(item: dict) -> None:
       .etf-stage-header-wrap:hover .etf-stage-title-text {{
         color: #fbbf24;
         border-bottom-color: #fbbf24;
-      }}
-      .etf-stage-bubble {{
-        display: none;
-        position: fixed;
-        top: auto;
-        left: auto;
-        background-color: #020617;
-        color: #f8fafc;
-        border: 1px solid #38bdf8;
-        border-radius: 10px;
-        padding: 10px 14px;
-        font-size: 12.5px;
-        line-height: 1.5;
-        max-width: 360px;
-        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.7);
-        z-index: 99999;
-        pointer-events: none;
       }}
       .etf-stage-popup-card {{
         display: none;
@@ -629,7 +684,7 @@ def _find_or_install_korean_font_path() -> str | None:
 @st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> bytes:
     """
-    주식 단계 오름차순으로 정렬된 ETF들의 30주 이동평균선 차트를
+    주식 단계 오름차순으로 정렬된 ETF들의 30주 이동평균선 및 RS 보조축 차트를
     한 페이지당 2개(좌·우 1행 2열)씩 배치한 PDF 생성 (한글 폰트 내장)
     """
     font_path = _find_or_install_korean_font_path()
@@ -656,7 +711,7 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
             fig.patch.set_facecolor("#ffffff")
 
             title_text = (
-                f"섹터별 주식단계 리포트 (단계 오름차순 · 최근 2년 주봉 & 30주 이평선)  |  "
+                f"섹터별 주식단계 & RS 리포트 (단계 오름차순 · 최근 2년 주봉 & 30주 이평선)  |  "
                 f"기준일: {run_date_str}  ({page_idx + 1}/{total_pages})"
             )
             if kr_prop:
@@ -673,20 +728,35 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                 dates = pd.to_datetime(item["dates"])
                 closes = np.array(item["closes"], dtype=float)
                 ma30 = np.array(item["ma30"], dtype=float)
+                rs_vals = np.array(item.get("rs", [np.nan] * len(dates)), dtype=float)
 
-                ax.plot(dates, closes, color="#0284c7", linewidth=1.6, label="주봉 종가")
-                ax.plot(dates, ma30, color="#ea580c", linewidth=1.8, label="30주 이동평균선")
+                l1, = ax.plot(dates, closes, color="#0284c7", linewidth=1.6, label="주봉 종가")
+                l2, = ax.plot(dates, ma30, color="#ea580c", linewidth=1.8, label="30주 이동평균선")
+
+                ax_rs = ax.twinx()
+                l3, = ax_rs.plot(
+                    dates,
+                    rs_vals,
+                    color="#ca8a04",
+                    linewidth=1.2,
+                    linestyle="--",
+                    alpha=0.85,
+                    label="RS(1주)",
+                )
+                ax_rs.set_ylabel("RS", fontsize=8, color="#a16207")
+                ax_rs.tick_params(axis="y", labelsize=7.5, colors="#a16207")
 
                 ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item["curr_ma30"]) else "-"
+                rs_str = f"{item['curr_rs']:.2f}" if pd.notna(item.get("curr_rs", np.nan)) else "-"
                 sub_title = (
                     f"[{item['stage']}] {item['name']} ({item['code']})\n"
                     f"섹터: {item['sector']} | 현재가: {item['curr_price']:,.0f}원 | "
-                    f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%)"
+                    f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | RS: {rs_str}"
                 )
                 if kr_prop:
-                    ax.set_title(sub_title, fontsize=9.5, fontweight="bold", pad=8, fontproperties=kr_prop)
+                    ax.set_title(sub_title, fontsize=9.2, fontweight="bold", pad=8, fontproperties=kr_prop)
                 else:
-                    ax.set_title(sub_title, fontsize=9.5, fontweight="bold", pad=8)
+                    ax.set_title(sub_title, fontsize=9.2, fontweight="bold", pad=8)
 
                 ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
                 ax.xaxis.set_major_locator(mdates.MonthLocator(interval=4))
@@ -694,7 +764,7 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                 ax.tick_params(axis="y", labelsize=8)
                 ax.grid(True, linestyle="--", alpha=0.35)
 
-                leg = ax.legend(loc="upper left", fontsize=8, frameon=True)
+                leg = ax.legend([l1, l2, l3], ["주봉 종가", "30주 이동평균선", "RS(1주)"], loc="upper left", fontsize=7.5, frameon=True)
                 if kr_prop and leg:
                     for txt in leg.get_texts():
                         txt.set_fontproperties(kr_prop)
@@ -715,9 +785,9 @@ def render():
 
     col_head, col_refresh = st.columns([8, 2])
     with col_head:
-        st.markdown("## 📊 섹터별 주식단계 분석 (30주 이동평균선 기준)")
+        st.markdown("## 📊 섹터별 주식단계 분석 (30주 이동평균선 & RS 보조축)")
         st.caption(
-            f"주식 단계 오름차순(1단계 → 4단계) 정렬 | ETF 제목에 마우스를 올리면 주요 구성 기업 표시 | 조회 시각: {run_timestamp}"
+            f"주식 단계 오름차순(1단계 → 4단계) 정렬 | RS = (티커 1주 등락률 / 코스피 1주 등락률) | 조회 시각: {run_timestamp}"
         )
     with col_refresh:
         if st.button("🔄 데이터 새로고침", key="refresh_sector_price_stage"):
@@ -726,10 +796,10 @@ def render():
 
     normalized_tickers, pre_names = _normalize_tickers_and_names(etf_tickers, {})
 
-    with st.spinner("최근 2년치 ETF 주가 데이터를 불러와 30주 이동평균선을 계산하는 중입니다..."):
-        df_daily, mapped_names = _load_2y_etf_prices(normalized_tickers)
+    with st.spinner("최근 2년치 ETF 및 코스피 주가 데이터를 불러와 30주 이동평균선과 RS를 계산하는 중입니다..."):
+        df_daily, mapped_names, kospi_daily = _load_2y_etf_prices(normalized_tickers)
         _, merged_names = _normalize_tickers_and_names(etf_tickers, {**pre_names, **mapped_names})
-        all_items = _prepare_weekly_stage_items(df_daily, normalized_tickers, merged_names)
+        all_items = _prepare_weekly_stage_items(df_daily, normalized_tickers, merged_names, kospi_daily)
 
     if not all_items:
         st.warning("표시할 ETF 주가 데이터가 없습니다. 네트워크 상태 또는 종목 구성을 확인해 주세요.")
@@ -768,10 +838,12 @@ def render():
             "stage_order": it["stage_order"],
             "curr_price": it["curr_price"],
             "curr_ma30": it["curr_ma30"],
+            "curr_rs": it["curr_rs"],
             "dist_pct": it["dist_pct"],
             "dates": [d.strftime("%Y-%m-%d") for d in it["weekly_close"].index],
             "closes": it["weekly_close"].tolist(),
             "ma30": it["ma30"].tolist(),
+            "rs": [float(v) if pd.notna(v) else np.nan for v in it["rs"].tolist()],
         }
         for it in filtered_items
     ]
@@ -805,6 +877,7 @@ def render():
                 "현재가(원)": f"{it['curr_price']:,.0f}",
                 "30주 이동평균(원)": f"{it['curr_ma30']:,.0f}" if pd.notna(it["curr_ma30"]) else "-",
                 "30주선 대비(%)": f"{it['dist_pct']:+.2f}%",
+                "RS(1주)": f"{it['curr_rs']:.2f}" if pd.notna(it["curr_rs"]) else "-",
             }
             for it in filtered_items
         ])
