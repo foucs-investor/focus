@@ -68,7 +68,7 @@ FALLBACK_KR_STOCKS: list[dict[str, str]] = [
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def _load_krx_listing() -> pd.DataFrame:
-    """KRX 전체 상장종목(KOSPI/KOSDAQ/KONEX) 마스터 로드"""
+    """KRX 전체 상장종목(KOSPI/KOSDAQ/KOSDAQ GLOBAL 등) 마스터 로드"""
     try:
         import FinanceDataReader as fdr
 
@@ -92,6 +92,22 @@ def _load_krx_listing() -> pd.DataFrame:
     return pd.DataFrame(FALLBACK_KR_STOCKS)
 
 
+def _normalize_market_label(raw_market: str) -> str:
+    """시장 구분 문자열을 KOSDAQ / KOSPI / KRX 형태로 정규화"""
+    m = (raw_market or "").strip().upper()
+    if "KOSDAQ" in m or m in {"KQ", "KOSDAQ GLOBAL"}:
+        return "KOSDAQ GLOBAL" if "GLOBAL" in m else "KOSDAQ"
+    if "KOSPI" in m or m in {"KS", "STK", "유가증권"}:
+        return "KOSPI"
+    return raw_market.strip() if raw_market else "KRX"
+
+
+def _is_kosdaq_market(market: str) -> bool:
+    """KOSDAQ 또는 KOSDAQ GLOBAL 여부 판별"""
+    m = (market or "").strip().upper()
+    return "KOSDAQ" in m or m == "KQ"
+
+
 def _search_naver_stock_code(query: str) -> tuple[str, str, str] | None:
     """네이버 자동완성 API로 상장기업명/종목코드 검색"""
     q = (query or "").strip()
@@ -110,7 +126,7 @@ def _search_naver_stock_code(query: str) -> tuple[str, str, str] | None:
                 name = str(it.get("name", "")).strip()
                 mkt = str(it.get("typeCode", "") or it.get("market", "")).strip()
                 if len(code) == 6 and code.isalnum() and name:
-                    return code, name, mkt
+                    return code, name, _normalize_market_label(mkt)
     except Exception:
         pass
     return None
@@ -126,19 +142,19 @@ def _resolve_company(query: str, listing_df: pd.DataFrame) -> tuple[str, str, st
         exact_name = listing_df[listing_df["Name"] == q]
         if not exact_name.empty:
             row = exact_name.iloc[0]
-            return str(row["Code"]), str(row["Name"]), str(row["Market"])
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
 
         exact_code = listing_df[listing_df["Code"] == q.zfill(6)]
         if not exact_code.empty:
             row = exact_code.iloc[0]
-            return str(row["Code"]), str(row["Name"]), str(row["Market"])
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
 
         partial = listing_df[
             listing_df["Name"].str.contains(q, case=False, na=False, regex=False)
         ]
         if not partial.empty:
             row = partial.iloc[0]
-            return str(row["Code"]), str(row["Name"]), str(row["Market"])
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
 
     naver_found = _search_naver_stock_code(q)
     if naver_found:
@@ -165,24 +181,24 @@ def _parse_company_queries(raw_text: str) -> list[str]:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _fetch_kospi_2y() -> pd.Series:
-    """코스피(^KS11) 최근 2년 일봉 종가 조회"""
+def _fetch_index_2y(fdr_symbol: str, yf_symbol: str) -> pd.Series:
+    """지수(KOSPI/KOSDAQ) 최근 2년 일봉 종가 조회"""
     try:
         import FinanceDataReader as fdr
 
-        ks_df = fdr.DataReader("KS11")
-        if isinstance(ks_df, pd.DataFrame) and not ks_df.empty and "Close" in ks_df.columns:
-            ks_df.index = pd.to_datetime(ks_df.index)
-            ks_df = ks_df.loc[~ks_df.index.duplicated(keep="last")].sort_index()
-            cutoff = ks_df.index.max() - pd.DateOffset(years=2)
-            s = pd.to_numeric(ks_df.loc[ks_df.index >= cutoff, "Close"], errors="coerce").dropna()
+        idx_df = fdr.DataReader(fdr_symbol)
+        if isinstance(idx_df, pd.DataFrame) and not idx_df.empty and "Close" in idx_df.columns:
+            idx_df.index = pd.to_datetime(idx_df.index)
+            idx_df = idx_df.loc[~idx_df.index.duplicated(keep="last")].sort_index()
+            cutoff = idx_df.index.max() - pd.DateOffset(years=2)
+            s = pd.to_numeric(idx_df.loc[idx_df.index >= cutoff, "Close"], errors="coerce").dropna()
             if len(s) >= 30:
                 return s
     except Exception:
         pass
 
     try:
-        yf_df = yf.download("^KS11", period="2y", auto_adjust=True, progress=False)
+        yf_df = yf.download(yf_symbol, period="2y", auto_adjust=True, progress=False)
         if isinstance(yf_df, pd.DataFrame) and not yf_df.empty:
             if isinstance(yf_df.columns, pd.MultiIndex):
                 yf_df.columns = yf_df.columns.get_level_values(0)
@@ -196,6 +212,18 @@ def _fetch_kospi_2y() -> pd.Series:
         pass
 
     return pd.Series(dtype=float)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_kospi_2y() -> pd.Series:
+    """코스피(^KS11) 최근 2년 일봉 종가 조회"""
+    return _fetch_index_2y("KS11", "^KS11")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_kosdaq_2y() -> pd.Series:
+    """코스닥(^KQ11) 최근 2년 일봉 종가 조회"""
+    return _fetch_index_2y("KQ11", "^KQ11")
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -213,8 +241,7 @@ def _fetch_stock_close_2y(code: str, market: str) -> pd.Series:
 
     if df.empty:
         suffixes = [".KS", ".KQ"]
-        mkt_upper = (market or "").upper()
-        if "KQ" in mkt_upper or "KOSDAQ" in mkt_upper:
+        if _is_kosdaq_market(market):
             suffixes = [".KQ", ".KS"]
 
         for sfx in suffixes:
@@ -239,34 +266,33 @@ def _fetch_stock_close_2y(code: str, market: str) -> pd.Series:
     return s_close
 
 
-def _compute_rs_trend_series(s_weekly: pd.Series, kospi_daily: pd.Series) -> tuple[pd.Series, pd.Series]:
+def _compute_rs_trend_series(s_weekly: pd.Series, bench_daily: pd.Series) -> tuple[pd.Series, pd.Series]:
     """
-    주봉(W-FRI) 기준 상대강도(RS) 추세 및 1주 등락률 비율 계산:
-    1) rs_trend: 코스피 대비 상대강도 지수(종목 주봉 / 코스피 주봉)의 기간 내 누적 변화율(%)
-       -> 0선을 기준으로 코스피 대비 누적 강세/약세 추세 곡선 형성
-    2) rs_1w_ratio: (해당 티커 1주간 등락률) / (코스피 1주간 등락률)
+    주봉(W-FRI) 기준 상대강도(RS) 추세 및 1주 등락률 비율 계산 (벤치마크: KOSPI 또는 KOSDAQ):
+    1) rs_trend: 벤치마크 대비 상대강도 지수(종목 주봉 / 벤치마크 주봉)의 기간 내 누적 변화율(%)
+    2) rs_1w_ratio: (해당 티커 1주간 등락률) / (벤치마크 1주간 등락률)
     """
     s_clean = pd.to_numeric(s_weekly, errors="coerce").ffill().bfill()
-    if kospi_daily is None or kospi_daily.empty:
+    if bench_daily is None or bench_daily.empty:
         zeros = pd.Series(0.0, index=s_weekly.index, dtype=float)
         ones = pd.Series(1.0, index=s_weekly.index, dtype=float)
         return zeros, ones
 
-    k_clean = pd.to_numeric(kospi_daily, errors="coerce").ffill().bfill()
-    kospi_weekly = k_clean.resample("W-FRI").last().ffill().bfill()
-    kospi_weekly = kospi_weekly.reindex(s_weekly.index).ffill().bfill()
+    b_clean = pd.to_numeric(bench_daily, errors="coerce").ffill().bfill()
+    bench_weekly = b_clean.resample("W-FRI").last().ffill().bfill()
+    bench_weekly = bench_weekly.reindex(s_weekly.index).ffill().bfill()
 
     # 1) 상대강도 추세 (기간 초 대비 누적 상대강도 변화 %)
-    rel_ratio = s_clean / kospi_weekly.replace(0.0, np.nan)
+    rel_ratio = s_clean / bench_weekly.replace(0.0, np.nan)
     rel_ratio = rel_ratio.replace([np.inf, -np.inf], np.nan).ffill().bfill()
     base_val = float(rel_ratio.iloc[0]) if len(rel_ratio) > 0 and float(rel_ratio.iloc[0]) != 0.0 else 1.0
     rs_trend = ((rel_ratio / base_val) - 1.0) * 100.0
     rs_trend = rs_trend.interpolate(method="linear", limit_direction="both").fillna(0.0)
 
-    # 2) 1주간 등락률 비율 (티커 1주 등락률 / 코스피 1주 등락률)
+    # 2) 1주간 등락률 비율 (티커 1주 등락률 / 벤치마크 1주 등락률)
     t_1w = s_clean.pct_change(1)
-    k_1w = kospi_weekly.pct_change(1)
-    denom = np.where(k_1w.abs() >= 1e-5, k_1w, np.where(k_1w >= 0, 1e-5, -1e-5))
+    b_1w = bench_weekly.pct_change(1)
+    denom = np.where(b_1w.abs() >= 1e-5, b_1w, np.where(b_1w >= 0, 1e-5, -1e-5))
     rs_1w_ratio = pd.Series(t_1w.to_numpy(dtype=float) / denom, index=s_weekly.index, dtype=float)
     rs_1w_ratio = (
         rs_1w_ratio.replace([np.inf, -np.inf], np.nan)
@@ -310,8 +336,12 @@ def _prepare_company_item(
     market: str,
     s_daily: pd.Series,
     kospi_daily: pd.Series,
+    kosdaq_daily: pd.Series,
 ) -> dict | None:
-    """개별 기업의 주봉 종가, 30주 이동평균선, RS 추세, 와인스타인 단계 데이터 생성"""
+    """
+    개별 기업의 주봉 종가, 30주 이동평균선, 시장별(KOSDAQ/KOSDAQ GLOBAL -> KOSDAQ, KOSPI -> KOSPI) RS 추세,
+    와인스타인 단계 데이터 생성
+    """
     if s_daily.empty or len(s_daily) < 30:
         return None
 
@@ -319,8 +349,13 @@ def _prepare_company_item(
     if len(s_weekly) < 10:
         return None
 
+    norm_market = _normalize_market_label(market)
+    use_kosdaq = _is_kosdaq_market(norm_market)
+    bench_daily = kosdaq_daily if use_kosdaq else kospi_daily
+    bench_label = "KOSDAQ" if use_kosdaq else "KOSPI"
+
     ma30 = s_weekly.rolling(window=30, min_periods=10).mean()
-    rs_trend, rs_1w_ratio = _compute_rs_trend_series(s_weekly, kospi_daily)
+    rs_trend, rs_1w_ratio = _compute_rs_trend_series(s_weekly, bench_daily)
     stage_label, stage_order, stage_color, dist_pct = _classify_weinstein_stage(s_weekly, ma30)
 
     curr_price = float(s_weekly.iloc[-1])
@@ -331,7 +366,8 @@ def _prepare_company_item(
     return {
         "code": code,
         "name": name,
-        "market": market or "KRX",
+        "market": norm_market,
+        "benchmark": bench_label,
         "stage": stage_label,
         "stage_order": stage_order,
         "stage_color": stage_color,
@@ -351,6 +387,7 @@ def _render_company_header(item: dict) -> None:
     """개별 기업 카드 상단 헤더 배너 렌더링"""
     safe_name = item["name"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_mkt = item["market"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_bench = item["benchmark"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     stage_color = item["stage_color"]
 
@@ -366,7 +403,7 @@ def _render_company_header(item: dict) -> None:
       margin-bottom: 6px;
     ">
       <span style="color: #f8fafc; font-weight: 700; font-size: 14px;">
-        [{safe_mkt}] {safe_name} ({item['code']})
+        [{safe_mkt} · vs {safe_bench}] {safe_name} ({item['code']})
       </span>
       <span style="
         background-color: {stage_color};
@@ -386,12 +423,13 @@ def _render_company_header(item: dict) -> None:
 def _build_plotly_weekly_chart(item: dict) -> go.Figure:
     """
     상단: 2년 주봉 종가 + 30주 이동평균선
-    하단: RS 상대강도 추세 곡선 패널 (0 기준선 + 고점·저점 끊김 없이 전체 표시)
+    하단: RS 상대강도 추세 곡선 패널 (KOSPI/KOSDAQ 기준, 0 기준선 + 고점·저점 끊김 없이 전체 표시)
     """
     s_weekly: pd.Series = item["weekly_close"]
     ma30: pd.Series = item["ma30"]
     rs_trend: pd.Series = item["rs"]
     rs_1w: pd.Series = item.get("rs_1w", pd.Series(1.0, index=s_weekly.index))
+    bench_label: str = item.get("benchmark", "KOSPI")
 
     fig = make_subplots(
         rows=2,
@@ -466,13 +504,13 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             x=rs_trend.index,
             y=rs_trend.values,
             mode="lines",
-            name="RS 추세 (vs KOSPI)",
+            name=f"RS 추세 (vs {bench_label})",
             line=dict(color="#eab308", width=1.9),
             connectgaps=True,
             customdata=rs_1w.reindex(rs_trend.index).to_numpy(dtype=float),
             hovertemplate=(
                 "날짜: %{x|%Y-%m-%d}<br>"
-                "RS 추세: %{y:+.1f}<br>"
+                f"RS 추세 (vs {bench_label}): " + "%{y:+.1f}<br>"
                 "1주 등락률 비율: %{customdata:.2f}<extra></extra>"
             ),
         ),
@@ -488,7 +526,7 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             text=(
                 f"<b>{item['name']}</b> ({item['code']})<br>"
                 f"<span style='font-size:12px; color:#94a3b8;'>"
-                f"시장: {item['market']} | 현재가: {item['curr_price']:,.0f}원 | "
+                f"시장: {item['market']} (기준: {bench_label}) | 현재가: {item['curr_price']:,.0f}원 | "
                 f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | RS 추세: {rs_str}"
                 f"</span>"
             ),
@@ -628,7 +666,7 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
             gs = fig.add_gridspec(2, 2, height_ratios=[2.1, 1.0], hspace=0.22, wspace=0.20)
 
             title_text = (
-                f"기업별 주봉 30주 이평선 & RS 추세 리포트  |  "
+                f"기업별 주봉 30주 이평선 & RS 추세 리포트 (KOSPI / KOSDAQ 기준)  |  "
                 f"기준일: {run_date_str}  ({page_idx + 1}/{total_pages})"
             )
             if kr_prop:
@@ -658,8 +696,9 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
 
                 ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item["curr_ma30"]) else "-"
                 rs_str = f"{item['curr_rs']:+.1f}" if pd.notna(item.get("curr_rs", np.nan)) else "-"
+                bench_lbl = item.get("benchmark", "KOSPI")
                 sub_title = (
-                    f"[{item['stage']}] {item['name']} ({item['code']})\n"
+                    f"[{item['stage']}] {item['name']} ({item['code']}) · vs {bench_lbl}\n"
                     f"시장: {item['market']} | 현재가: {item['curr_price']:,.0f}원 | "
                     f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | RS 추세: {rs_str}"
                 )
@@ -678,7 +717,7 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                         txt.set_fontproperties(kr_prop)
 
                 ax_bot.axhline(0.0, color="#2563eb", linewidth=0.9, linestyle="-", alpha=0.8)
-                ax_bot.plot(dates, rs_vals, color="#b45309", linewidth=1.3, label="RS 추세")
+                ax_bot.plot(dates, rs_vals, color="#b45309", linewidth=1.3, label=f"RS 추세 (vs {bench_lbl})")
                 rs_finite = rs_vals[np.isfinite(rs_vals)]
                 if rs_finite.size > 0:
                     r_min, r_max = float(np.min(rs_finite)), float(np.max(rs_finite))
@@ -709,7 +748,7 @@ def render():
     with col_head:
         st.markdown("## 📈 기업별 RS 및 30주 이동평균선 분석")
         st.caption(
-            f"여러 기업명 동시 입력 가능 (쉼표 또는 줄바꿈 구분) | 최근 2년 주봉 · 30주선 · 코스피 대비 RS 추세 | 조회 시각: {run_timestamp}"
+            f"KOSDAQ / KOSDAQ GLOBAL → KOSDAQ 지수 기준, KOSPI → KOSPI 지수 기준 RS 산출 | 조회 시각: {run_timestamp}"
         )
     with col_refresh:
         if st.button("🔄 데이터 새로고침", use_container_width=True, key="refresh_company_rs"):
@@ -722,9 +761,9 @@ def render():
     with col_in:
         raw_companies = st.text_area(
             "기업명 (또는 6자리 종목코드) — 쉼표(,) 또는 줄바꿈으로 여러 종목 입력",
-            value="삼성전자, SK하이닉스, 한미반도체, 이수페타시스",
+            value="삼성전자, SK하이닉스, 알테오젠, 레인보우로보틱스",
             height=82,
-            placeholder="예: 삼성전자, SK하이닉스, 현대차, 한화에어로스페이스, 알테오젠",
+            placeholder="예: 삼성전자, SK하이닉스, 알테오젠, 레인보우로보틱스",
             key="company_rs_multi_input",
         )
     with col_sort:
@@ -765,14 +804,18 @@ def render():
     if not resolved_list:
         return
 
-    with st.spinner(f"총 {len(resolved_list)}개 기업 및 코스피 데이터를 불러와 주봉·30주선·RS 추세를 계산하는 중입니다..."):
-        kospi_daily = _fetch_kospi_2y()
+    needs_kosdaq = any(_is_kosdaq_market(mkt) for _, _, mkt in resolved_list)
+    needs_kospi = any(not _is_kosdaq_market(mkt) for _, _, mkt in resolved_list)
+
+    with st.spinner(f"총 {len(resolved_list)}개 기업 및 벤치마크(KOSPI/KOSDAQ) 데이터를 불러오는 중입니다..."):
+        kospi_daily = _fetch_kospi_2y() if needs_kospi else pd.Series(dtype=float)
+        kosdaq_daily = _fetch_kosdaq_2y() if needs_kosdaq else pd.Series(dtype=float)
         items: list[dict] = []
         failed_fetch: list[str] = []
 
         for code, name, market in resolved_list:
             s_daily = _fetch_stock_close_2y(code, market)
-            item = _prepare_company_item(code, name, market, s_daily, kospi_daily)
+            item = _prepare_company_item(code, name, market, s_daily, kospi_daily, kosdaq_daily)
             if item is not None:
                 items.append(item)
             else:
@@ -797,6 +840,7 @@ def render():
             "code": it["code"],
             "name": it["name"],
             "market": it["market"],
+            "benchmark": it["benchmark"],
             "stage": it["stage"],
             "stage_order": it["stage_order"],
             "curr_price": it["curr_price"],
@@ -830,7 +874,8 @@ def render():
         {
             "기업명": it["name"],
             "종목코드": it["code"],
-            "시장": it["market"],
+            "소속 시장": it["market"],
+            "RS 기준지수": it["benchmark"],
             "주식 단계": it["stage"],
             "현재가(원)": f"{it['curr_price']:,.0f}",
             "30주 이동평균(원)": f"{it['curr_ma30']:,.0f}" if pd.notna(it["curr_ma30"]) else "-",
