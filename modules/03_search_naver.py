@@ -190,10 +190,12 @@ def _title_contains_keyword(title: str, keyword: str) -> bool:
 def _try_yfinance_history(
     ticker: str, start_date: datetime, end_date: datetime
 ) -> pd.DataFrame:
-    """주어진 티커로 yfinance 일별 종가 데이터를 조회합니다."""
+    """주어진 티커로 yfinance 일별 종가 및 50일/200일 이동평균선 데이터를 조회합니다."""
     try:
+        # 200일 이동평균선을 조회 시작일부터 계산하기 위해 여유 기간 확보
+        lookback_start = start_date - timedelta(days=320)
         hist = yf.Ticker(ticker).history(
-            start=start_date.strftime("%Y-%m-%d"),
+            start=lookback_start.strftime("%Y-%m-%d"),
             end=(end_date + timedelta(days=1)).strftime("%Y-%m-%d"),
             auto_adjust=True,
         )
@@ -205,8 +207,17 @@ def _try_yfinance_history(
         df_stock["Date"] = pd.to_datetime(df_stock[date_col]).dt.strftime(
             "%Y-%m-%d"
         )
-        df_stock = df_stock.groupby("Date", as_index=False)["Close"].last()
-        return df_stock[["Date", "Close"]]
+        df_stock = df_stock.groupby("Date", as_index=False)["Close"].last().sort_values("Date")
+        df_stock["MA50"] = df_stock["Close"].rolling(window=50, min_periods=1).mean()
+        df_stock["MA200"] = df_stock["Close"].rolling(window=200, min_periods=1).mean()
+
+        start_str = start_date.strftime("%Y-%m-%d")
+        end_str = end_date.strftime("%Y-%m-%d")
+        df_stock = df_stock[
+            (df_stock["Date"] >= start_str) & (df_stock["Date"] <= end_str)
+        ].reset_index(drop=True)
+
+        return df_stock[["Date", "Close", "MA50", "MA200"]]
     except Exception:
         return pd.DataFrame()
 
@@ -301,7 +312,7 @@ def fetch_stock_history(
     end_date: datetime,
     manual_ticker: str = "",
 ) -> tuple[pd.DataFrame, str | None, str]:
-    """검색 기간에 해당하는 기업의 일별 주가(종가)를 가져옵니다."""
+    """검색 기간에 해당하는 기업의 일별 주가(종가 및 50일/200일 이동평균선)를 가져옵니다."""
     candidates, resolved_name = resolve_korean_ticker(
         company_name, manual_ticker=manual_ticker
     )
@@ -373,8 +384,13 @@ def build_price_and_blog_chart(
 
     has_stock = not df_stock.empty
     if has_stock:
-        merged = pd.merge(merged, df_stock, on="Date", how="left")
+        stock_cols = [c for c in ["Date", "Close", "MA50", "MA200"] if c in df_stock.columns]
+        merged = pd.merge(merged, df_stock[stock_cols], on="Date", how="left")
         merged["Close"] = merged["Close"].ffill().bfill()
+        if "MA50" in merged.columns:
+            merged["MA50"] = merged["MA50"].ffill().bfill()
+        if "MA200" in merged.columns:
+            merged["MA200"] = merged["MA200"].ffill().bfill()
 
     merged["DateNum"] = merged["Date"].str.replace("-", "", regex=False)
 
@@ -395,6 +411,30 @@ def build_price_and_blog_chart(
             ),
             secondary_y=False,
         )
+        if "MA50" in merged.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=merged["DateNum"],
+                    y=merged["MA50"],
+                    name="50일 이동평균선",
+                    mode="lines",
+                    line=dict(color="#f59e0b", width=1.8, dash="dot"),
+                    hovertemplate="날짜: %{x}<br>50일선: %{y:,.0f}원<extra></extra>",
+                ),
+                secondary_y=False,
+            )
+        if "MA200" in merged.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=merged["DateNum"],
+                    y=merged["MA200"],
+                    name="200일 이동평균선",
+                    mode="lines",
+                    line=dict(color="#a855f7", width=1.8, dash="dash"),
+                    hovertemplate="날짜: %{x}<br>200일선: %{y:,.0f}원<extra></extra>",
+                ),
+                secondary_y=False,
+            )
 
     fig.add_trace(
         go.Scatter(
@@ -410,7 +450,7 @@ def build_price_and_blog_chart(
     )
 
     title_suffix = (
-        f"주가 ({ticker}) vs 블로그 언급량"
+        f"주가 ({ticker}) & 50/200일선 vs 블로그 언급량"
         if has_stock
         else "블로그 언급량 (주가 데이터 미매칭)"
     )
@@ -465,7 +505,7 @@ def render():
     st.title("🔍 네이버 블로그 제목 키워드 검색기")
     st.markdown(
         "네이버 블로그에서 검색 키워드가 **제목에 포함된 글**만 필터링해 최근 작성일 순으로 확인하고, "
-        "**주가 추이와 블로그 언급량**을 함께 비교합니다."
+        "**주가 추이(50일·200일선)와 블로그 언급량**을 함께 비교합니다."
     )
 
     with st.expander("🔑 네이버 API 키 설정", expanded=False):
@@ -787,7 +827,7 @@ def render():
             else:
                 st.caption(
                     f"기준 종목: {resolved_name} ({ticker}) | 기간: {start_str} ~ {end_str} | "
-                    "기본축(좌): 주가(원) · 보조축(우): 블로그 글 건수(건)"
+                    "기본축(좌): 주가·50일선·200일선(원) · 보조축(우): 블로그 글 건수(건)"
                 )
 
             fig = build_price_and_blog_chart(
@@ -799,3 +839,6 @@ def render():
                 end_date=now_kst,
             )
             st.plotly_chart(fig, use_container_width=True)
+```[cite: 3]
+
+차트 범례나 이동평균선 색상·선스타일(점선/파선)을 다른 지표들과 구분하기 더 편한 쪽으로 조정할까요?
