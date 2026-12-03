@@ -60,7 +60,7 @@ def _configure_matplotlib_korean_font() -> None:
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def _load_krx_listing() -> pd.DataFrame:
-    """KRX 전체 상장종목 마스터 로드 (korea_industry_etfs 미사용)"""
+    """KRX 전체 상장종목 마스터 로드"""
     try:
         import FinanceDataReader as fdr
 
@@ -260,14 +260,17 @@ def _fetch_company_feature_df(code: str, market: str) -> pd.DataFrame:
 
 
 def _build_feature_figure(name: str, code: str, market: str, current_stage: str, df_chart: pd.DataFrame) -> plt.Figure:
-    """좌측(종가·200일선 + 거래량) / 우측(주가·30일선·30일 이격도) 종합 분석 차트 생성"""
+    """
+    좌측: [상단] 종가 & 200일선 / [하단] 거래량(20일 평균 2배 이상 강조)
+    우측: [상단] 주가 & 30일선 / [하단] 30일 이격도(좌측 거래량과 동일하게 분리된 패널)
+    """
     _configure_matplotlib_korean_font()
 
-    fig = plt.figure(figsize=(20, 7.2))
-    gs = fig.add_gridspec(1, 2, width_ratios=[1.15, 1.0], wspace=0.14)
-    left_gs = gs[0].subgridspec(2, 1, height_ratios=[3.2, 1.0], hspace=0.12)
+    fig = plt.figure(figsize=(20, 7.6))
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.12, 1.0], wspace=0.14)
 
-    # --- 왼쪽 상단: 종가 & 200일선 ---
+    # --- 좌측 2단 분리: 가격/200일선 + 거래량 ---
+    left_gs = gs[0].subgridspec(2, 1, height_ratios=[3.2, 1.0], hspace=0.12)
     ax_price = fig.add_subplot(left_gs[0])
     ax_price.plot(df_chart.index, df_chart["Close"], label="종가", color="#1f4e9c", linewidth=2.3)
     ax_price.plot(df_chart.index, df_chart["200MA"], label="200일선", color="#f97316", linestyle="--", linewidth=2.1)
@@ -283,7 +286,6 @@ def _build_feature_figure(name: str, code: str, market: str, current_stage: str,
     ax_price.tick_params(axis="x", labelbottom=False)
     ax_price.margins(x=0.02, y=0.15)
 
-    # --- 왼쪽 하단: 거래량 (전일 기준 20일 평균의 2배 이상 강조) ---
     ax_vol = fig.add_subplot(left_gs[1], sharex=ax_price)
     vol_colors = [
         "#ef4444" if (pd.notna(v) and pd.notna(a) and a > 0 and v >= a * 2.0) else "#64748b"
@@ -294,44 +296,56 @@ def _build_feature_figure(name: str, code: str, market: str, current_stage: str,
     ax_vol.grid(True, linestyle=":", alpha=0.4)
     ax_vol.tick_params(axis="x", rotation=20, labelsize=9.5)
 
-    # --- 오른쪽: 주가, 30일선, 30일 이격도 ---
-    ax2 = fig.add_subplot(gs[1])
+    # --- 우측 2단 분리: 주가/30일선 + 30일 이격도 패널 ---
+    right_gs = gs[1].subgridspec(2, 1, height_ratios=[3.2, 1.0], hspace=0.12)
+    ax_disp_price = fig.add_subplot(right_gs[0])
+
     last_close = float(df_chart["Close"].iloc[-1])
     last_ma30 = float(df_chart["MA30"].iloc[-1])
     last_disparity = float(df_chart["Disparity"].iloc[-1])
     last_date_str = df_chart.index[-1].strftime("%Y-%m-%d")
 
-    ax2.plot(df_chart.index, df_chart["Close"], color="black", linewidth=2.1, label=f"주가 ({last_close:,.0f})")
-    ax2.plot(
+    ax_disp_price.plot(df_chart.index, df_chart["Close"], color="black", linewidth=2.1, label=f"주가 ({last_close:,.0f})")
+    ax_disp_price.plot(
         df_chart.index,
         df_chart["MA30"],
         color="tab:orange",
         linestyle="--",
-        linewidth=1.6,
+        linewidth=1.7,
         label=f"30일선 ({last_ma30:,.0f})",
     )
-
-    ax3 = ax2.twinx()
-    dis_offset = df_chart["Disparity"] - 100.0
-    bar_colors = ["#ff7f0e" if v >= 0 else "#1f77b4" for v in dis_offset]
-
-    ax3.bar(df_chart.index, dis_offset, bottom=100.0, color=bar_colors, alpha=0.35, width=1.1)
-    ax3.plot(
-        df_chart.index,
-        df_chart["Disparity"],
-        color="darkgoldenrod",
-        linewidth=2.0,
-        label=f"이격도 ({last_disparity:.1f}%)",
+    ax_disp_price.set_ylabel("주가 (원)", fontsize=11)
+    ax_disp_price.grid(True, linestyle=":", alpha=0.5)
+    ax_disp_price.legend(loc="upper left", fontsize=10.5)
+    ax_disp_price.tick_params(axis="x", labelbottom=False)
+    ax_disp_price.margins(x=0.02, y=0.12)
+    ax_disp_price.set_title(
+        f"30일 이격도 분석 ({last_date_str}) | 현재 이격도: {last_disparity:.1f}%",
+        fontsize=13.5,
+        fontweight="bold",
+        pad=14,
     )
-    ax3.axhline(100.0, color="crimson", linestyle="-", alpha=0.7, linewidth=1.2)
 
-    ax2.set_ylabel("주가 (원)", fontsize=11)
-    ax3.set_ylabel("이격도 (%)", color="darkgoldenrod", fontsize=11)
-    ax2.grid(True, linestyle=":", alpha=0.5)
-    ax2.tick_params(axis="x", rotation=20, labelsize=9.5)
-    ax2.legend(loc="upper left", fontsize=10)
-    ax3.legend(loc="upper right", fontsize=10)
-    ax2.set_title(f"30일 이격도 분석 ({last_date_str})", fontsize=13, fontweight="bold", pad=14)
+    # 우측 하단: 분리된 30일 이격도 차트
+    ax_disp = fig.add_subplot(right_gs[1], sharex=ax_disp_price)
+    disp_series = pd.to_numeric(df_chart["Disparity"], errors="coerce").dropna()
+    dis_offset = disp_series - 100.0
+    bar_colors = ["#f97316" if v >= 0 else "#3b82f6" for v in dis_offset]
+
+    ax_disp.bar(disp_series.index, dis_offset, bottom=100.0, color=bar_colors, alpha=0.35, width=1.2)
+    ax_disp.plot(disp_series.index, disp_series.values, color="darkgoldenrod", linewidth=1.9, label="30일 이격도")
+    ax_disp.axhline(100.0, color="crimson", linestyle="-", alpha=0.8, linewidth=1.2)
+
+    if not disp_series.empty:
+        d_min = float(disp_series.min())
+        d_max = float(disp_series.max())
+        d_span = max(d_max - d_min, 6.0)
+        ax_disp.set_ylim(min(d_min - d_span * 0.15, 95.0), max(d_max + d_span * 0.15, 105.0))
+
+    ax_disp.set_ylabel("이격도 (%)", color="darkgoldenrod", fontsize=11)
+    ax_disp.grid(True, linestyle=":", alpha=0.4)
+    ax_disp.tick_params(axis="x", rotation=20, labelsize=9.5)
+    ax_disp.tick_params(axis="y", labelsize=9, colors="darkgoldenrod")
 
     fig.suptitle(f"{name} ({code}) 기업 특징 및 이격도 분석", fontsize=16, fontweight="bold", y=0.99)
     fig.tight_layout(rect=[0.01, 0.01, 0.99, 0.94])
