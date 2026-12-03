@@ -209,8 +209,8 @@ def _compute_disparity_stats(disp_series: pd.Series) -> dict[str, float]:
     - mean_disp: 평균 이격도(%)
     - prev_high: 이전 고점(현재 봉 직전까지의 최고 이격도, %)
     - prev_low: 이전 저점(현재 봉 직전까지의 최저 이격도, %)
-    - gap_from_high_pt: 이전 고점과의 차이(현재 - 이전고점, %p; 음수일수록 고점 아래, 0에 가까울수록 고점 근접·매도 영역)
-    - gap_from_low_pt: 이전 저점과의 차이(현재 - 이전저점, %p; 양수일수록 저점 위, 0에 가까울수록 저점 근접·매수 영역)
+    - gap_from_high_pt: 이전 고점과의 차이(현재 - 이전고점, %p)
+    - gap_from_low_pt: 이전 저점과의 차이(현재 - 이전저점, %p)
     - high_proximity_pct: 고점~저점 범위 대비 현재 위치(0%=저점, 100%=고점)
     """
     s = pd.to_numeric(disp_series, errors="coerce").dropna()
@@ -314,15 +314,15 @@ def _build_feature_figure(
 ) -> plt.Figure:
     """
     좌측: [상단] 종가 & 200일선 / [하단] 거래량(20일 평균 2배 이상 강조)
-    우측: [상단] 주가 & 30일선 / [하단] 분리된 30일 이격도 패널 (범례에 평균·이전 고점/저점 거리 표기)
+    우측: [상단] 주가 & 30일선 / [하단] 이격도 차트 -> 차트 아래 범례 -> 날짜 순 배치
     """
     _configure_matplotlib_korean_font()
 
-    fig = plt.figure(figsize=(20, 7.8))
+    fig = plt.figure(figsize=(20, 8.6))
     gs = fig.add_gridspec(1, 2, width_ratios=[1.10, 1.04], wspace=0.14)
 
     # --- 좌측 2단 분리: 가격/200일선 + 거래량 ---
-    left_gs = gs[0].subgridspec(2, 1, height_ratios=[3.1, 1.0], hspace=0.12)
+    left_gs = gs[0].subgridspec(2, 1, height_ratios=[3.2, 1.15], hspace=0.14)
     ax_price = fig.add_subplot(left_gs[0])
     ax_price.plot(df_chart.index, df_chart["Close"], label="종가", color="#1f4e9c", linewidth=2.3)
     ax_price.plot(df_chart.index, df_chart["200MA"], label="200일선", color="#f97316", linestyle="--", linewidth=2.1)
@@ -346,10 +346,11 @@ def _build_feature_figure(
     ax_vol.bar(df_chart.index, df_chart["Volume"], color=vol_colors, alpha=0.85, width=1.2)
     ax_vol.set_ylabel("거래량", fontsize=11)
     ax_vol.grid(True, linestyle=":", alpha=0.4)
-    ax_vol.tick_params(axis="x", rotation=20, labelsize=9.5)
+    ax_vol.xaxis.tick_bottom()
+    ax_vol.tick_params(axis="x", labelbottom=True, rotation=20, labelsize=9.5)
 
-    # --- 우측 2단 분리: 주가/30일선 + 분리된 30일 이격도 ---
-    right_gs = gs[1].subgridspec(2, 1, height_ratios=[2.7, 1.45], hspace=0.14)
+    # --- 우측 2단 분리: 주가/30일선 + [이격도 차트 -> 범례 -> 날짜] ---
+    right_gs = gs[1].subgridspec(2, 1, height_ratios=[2.85, 1.5], hspace=0.16)
     ax_disp_price = fig.add_subplot(right_gs[0])
 
     last_close = float(df_chart["Close"].iloc[-1])
@@ -377,7 +378,7 @@ def _build_feature_figure(
         pad=14,
     )
 
-    # 우측 하단: 분리된 30일 이격도 차트 + 범례(현재/평균/이전고점거리/이전저점거리)
+    # 우측 하단: 이격도 차트 본체
     ax_disp = fig.add_subplot(right_gs[1], sharex=ax_disp_price)
     disp_series = pd.to_numeric(df_chart["Disparity"], errors="coerce").dropna()
 
@@ -434,22 +435,26 @@ def _build_feature_figure(
         d_min = float(disp_series.min())
         d_max = float(disp_series.max())
         d_span = max(d_max - d_min, 6.0)
-        ax_disp.set_ylim(min(d_min - d_span * 0.16, 95.0), max(d_max + d_span * 0.18, 105.0))
+        ax_disp.set_ylim(min(d_min - d_span * 0.15, 95.0), max(d_max + d_span * 0.15, 105.0))
 
     ax_disp.set_ylabel("이격도 (%)", color="darkgoldenrod", fontsize=11)
     ax_disp.grid(True, linestyle=":", alpha=0.4)
-    ax_disp.tick_params(axis="x", rotation=20, labelsize=9.5)
     ax_disp.tick_params(axis="y", labelsize=9, colors="darkgoldenrod")
+
+    # 순서: [1] 이격도 차트 -> [2] 차트 아래 범례 -> [3] 범례 아래 날짜
     ax_disp.legend(
-        loc="upper left",
-        bbox_to_anchor=(0.0, 1.0),
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.14),
         ncol=2,
         fontsize=8.8,
-        framealpha=0.92,
+        frameon=True,
+        framealpha=0.95,
     )
+    ax_disp.xaxis.tick_bottom()
+    ax_disp.tick_params(axis="x", labelbottom=True, rotation=20, labelsize=9.5, pad=46)
 
-    fig.suptitle(f"{name} ({code}) 기업 특징 및 이격도 분석", fontsize=16, fontweight="bold", y=0.99)
-    fig.tight_layout(rect=[0.01, 0.01, 0.99, 0.94])
+    fig.suptitle(f"{name} ({code}) 기업 특징 및 이격도 분석", fontsize=16, fontweight="bold", y=0.985)
+    fig.subplots_adjust(left=0.05, right=0.97, top=0.91, bottom=0.14)
     return fig
 
 
