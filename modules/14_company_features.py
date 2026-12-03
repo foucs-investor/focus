@@ -315,7 +315,7 @@ def _build_feature_figure(
 ) -> plt.Figure:
     """
     좌측: [상단] 종가 & 200일선 / [하단] 거래량(20일 평균 2배 이상 강조) + 날짜
-    우측: [상단] 주가 & 30일선 / [하단] 이격도 차트 -> 범례 -> 날짜 순 배치
+    우측: [상단] 주가 & 30일선 / [하단] 이격도 차트 -> 범례(120% 상향 조정) -> 날짜 순 배치
     """
     _configure_matplotlib_korean_font()
 
@@ -398,7 +398,6 @@ def _build_feature_figure(
 
     ax_disp.bar(disp_series.index, dis_offset, bottom=100.0, color=bar_colors, alpha=0.25, width=1.2)
 
-    # 범례 순서가 첨부 이미지와 일치하도록(좌열: 현재/기준선/평균, 우열: 이전고점/이전저점) 핸들/라벨 조립
     line_curr, = ax_disp.plot(
         disp_series.index,
         disp_series.values,
@@ -425,7 +424,6 @@ def _build_feature_figure(
         pair_2_h.append(line_low)
         pair_2_l.append(f"이전 저점: {prev_low:.1f}% (차이 {gap_low:+.1f}%p · 매수관심)")
 
-    # matplotlib ncol=2는 행 우선으로 채우므로 (1행: 현재, 이전고점 / 2행: 기준선, 이전저점 / 3행: 평균) 순으로 배치
     for h, l in zip(pair_1_h, pair_1_l):
         legend_handles.append(h)
         legend_labels.append(l)
@@ -446,12 +444,12 @@ def _build_feature_figure(
     ax_disp.grid(True, linestyle=":", alpha=0.35)
     ax_disp.tick_params(axis="y", labelsize=9, colors="darkgoldenrod")
 
-    # [1] 이격도 차트 -> [2] 2열 범례 -> [3] 날짜
+    # 기존 -0.14에서 120% 위로 이동 -> bbox_to_anchor y=0.03
     ax_disp.legend(
         handles=legend_handles,
         labels=legend_labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.14),
+        bbox_to_anchor=(0.5, 0.03),
         ncol=2,
         fontsize=9.0,
         frameon=True,
@@ -462,10 +460,10 @@ def _build_feature_figure(
     ax_disp.xaxis.tick_bottom()
     ax_disp.xaxis.set_major_locator(mdates.MonthLocator(interval=3))
     ax_disp.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-    ax_disp.tick_params(axis="x", labelbottom=True, rotation=22, labelsize=9.5, pad=58)
+    ax_disp.tick_params(axis="x", labelbottom=True, rotation=22, labelsize=9.5, pad=56)
 
     fig.suptitle(f"{name} ({code}) 기업 특징 및 이격도 분석", fontsize=16, fontweight="bold", y=0.985)
-    fig.subplots_adjust(left=0.05, right=0.97, top=0.91, bottom=0.22)
+    fig.subplots_adjust(left=0.05, right=0.97, top=0.91, bottom=0.20)
     return fig
 
 
