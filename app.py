@@ -119,6 +119,3 @@ if module_load_errors:
 
 if selected_menu_name and selected_menu_name in modules_dict:
     modules_dict[selected_menu_name].render()
-```[cite: 3]
-
-앱을 실행했을 때 사이드바나 본문에 뜨는 오류 파일명(`file_name`)과 트레이스백을 확인하신 후, 문제가 있는 파일이 특정되면 바로 수정해 드리겠습니다.
