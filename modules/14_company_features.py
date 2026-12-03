@@ -315,11 +315,11 @@ def _build_feature_figure(
 ) -> plt.Figure:
     """
     좌측: [상단] 종가 & 200일선 / [하단] 거래량(20일 평균 2배 이상 강조) + 날짜
-    우측: [상단] 주가 & 30일선 / [하단] 이격도 차트 -> 범례(120% 상향 조정) -> 날짜 순 배치
+    우측: [상단] 주가 & 30일선 / [하단] 이격도 차트 -> 투명 범례(하향 조정) -> 날짜 순 배치
     """
     _configure_matplotlib_korean_font()
 
-    fig = plt.figure(figsize=(20, 9.2))
+    fig = plt.figure(figsize=(20, 9.4))
     gs = fig.add_gridspec(1, 2, width_ratios=[1.10, 1.04], wspace=0.14)
 
     # --- 좌측 2단 분리: 가격/200일선 + 거래량 ---
@@ -352,7 +352,7 @@ def _build_feature_figure(
     ax_vol.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
     ax_vol.tick_params(axis="x", labelbottom=True, rotation=22, labelsize=9.5, pad=6)
 
-    # --- 우측 2단 분리: 주가/30일선 + [이격도 차트 -> 범례 -> 날짜] ---
+    # --- 우측 2단 분리: 주가/30일선 + [이격도 차트 -> 투명 범례 -> 날짜] ---
     right_gs = gs[1].subgridspec(2, 1, height_ratios=[2.85, 1.45], hspace=0.16)
     ax_disp_price = fig.add_subplot(right_gs[0])
 
@@ -444,26 +444,25 @@ def _build_feature_figure(
     ax_disp.grid(True, linestyle=":", alpha=0.35)
     ax_disp.tick_params(axis="y", labelsize=9, colors="darkgoldenrod")
 
-    # 기존 -0.14에서 120% 위로 이동 -> bbox_to_anchor y=0.03
+    # 현재(0.03) 대비 약 105% 아래(-0.15)로 배치 + 테두리/배경 투명
     ax_disp.legend(
         handles=legend_handles,
         labels=legend_labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, 0.03),
+        bbox_to_anchor=(0.5, -0.15),
         ncol=2,
         fontsize=9.0,
         frameon=True,
-        facecolor="white",
-        edgecolor="#cbd5e1",
-        framealpha=0.98,
+        facecolor="none",
+        edgecolor="none",
     )
     ax_disp.xaxis.tick_bottom()
     ax_disp.xaxis.set_major_locator(mdates.MonthLocator(interval=3))
     ax_disp.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-    ax_disp.tick_params(axis="x", labelbottom=True, rotation=22, labelsize=9.5, pad=56)
+    ax_disp.tick_params(axis="x", labelbottom=True, rotation=22, labelsize=9.5, pad=64)
 
     fig.suptitle(f"{name} ({code}) 기업 특징 및 이격도 분석", fontsize=16, fontweight="bold", y=0.985)
-    fig.subplots_adjust(left=0.05, right=0.97, top=0.91, bottom=0.20)
+    fig.subplots_adjust(left=0.05, right=0.97, top=0.91, bottom=0.22)
     return fig
 
 
