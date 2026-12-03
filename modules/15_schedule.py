@@ -47,6 +47,31 @@ def _format_raw_month_value(val) -> str:
     return str(val).strip()
 
 
+def _extract_month_number(val: str) -> int | None:
+    """
+    '월' 또는 '월.일' 형태 문자열에서 '월' 숫자(1~12) 추출
+    예: '3' -> 3, '3월' -> 3, '3.15' -> 3, '03.05' -> 3, '3/20' -> 3
+    """
+    s = (val or "").strip()
+    if not s:
+        return None
+
+    # '2026-03-15' 같은 연-월-일 형식인 경우
+    ymd_match = re.match(r"^\d{4}[-./](\d{1,2})[-./]\d{1,2}$", s)
+    if ymd_match:
+        m_num = int(ymd_match.group(1))
+        return m_num if 1 <= m_num <= 12 else None
+
+    # '3.15', '3/15', '3-15', '3월 15일', '3월', '3' 등 선행 숫자 추출
+    m = re.match(r"^0?(\d{1,2})(?:\D|$)", s)
+    if m:
+        m_num = int(m.group(1))
+        if 1 <= m_num <= 12:
+            return m_num
+
+    return None
+
+
 def _normalize_schedule_df(raw_df: pd.DataFrame) -> pd.DataFrame:
     """
     1행 1열부터 ['년도', '월', '내용', '상세내용', '산업/기업', '근거'] 컬럼 구조로 정규화
@@ -113,36 +138,30 @@ def _load_schedule_sheets(file_bytes: bytes) -> dict[str, pd.DataFrame]:
     return result
 
 
-def _month_sort_key(val: str) -> tuple:
-    """월/월.일 문자열 정렬 키"""
-    s = (val or "").strip()
-    nums = [int(n) for n in re.findall(r"\d+", s)]
-    if nums:
-        return (0, nums, s)
-    return (1, [], s)
-
-
 def _get_month_options(df: pd.DataFrame) -> list[str]:
-    """시트 데이터에 존재하는 '월' 값을 엑셀 표기 그대로 수집"""
-    seen: list[str] = []
+    """시트 데이터에 포함된 월 목록을 '1월'~'12월' 형태로만 반환"""
+    present_months: set[int] = set()
     for val in df["월"].fillna("").astype(str):
-        v = val.strip()
-        if v and v not in seen:
-            seen.append(v)
+        m_num = _extract_month_number(val)
+        if m_num is not None:
+            present_months.add(m_num)
 
-    ordered = sorted(seen, key=_month_sort_key)
-    return ["전체"] + ordered
+    ordered_months = [f"{m}월" for m in sorted(present_months)]
+    return ["전체"] + ordered_months
 
 
 def _filter_schedule_df(df: pd.DataFrame, selected_month: str, search_query: str) -> pd.DataFrame:
-    """선택한 월 및 검색어 기준으로 일정 필터링"""
+    """선택한 월(해당 월의 모든 날짜 포함) 및 검색어 기준으로 일정 필터링"""
     if df.empty:
         return df
 
     filtered = df.copy()
 
     if selected_month and selected_month != "전체":
-        filtered = filtered[filtered["월"].astype(str).str.strip() == selected_month.strip()]
+        target_m = _extract_month_number(selected_month)
+        if target_m is not None:
+            mask_month = filtered["월"].apply(lambda v: _extract_month_number(str(v)) == target_m)
+            filtered = filtered[mask_month]
 
     q = (search_query or "").strip().lower()
     if q:
