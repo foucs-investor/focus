@@ -906,6 +906,3 @@ def render():
                 end_date=now_kst,
             )
             st.plotly_chart(fig, use_container_width=True)
-```[cite: 1]
-
-거래량을 주가 차트 아래 별도 3단 패널로 분리하는 것과 지금처럼 상단 주가 차트에 겹쳐 표시하는 것 중 어느 쪽이 보시기에 더 편하신가요?
