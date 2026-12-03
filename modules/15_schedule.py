@@ -13,6 +13,7 @@ KST = ZoneInfo("Asia/Seoul")
 
 TARGET_COLUMNS = ["년도", "월", "내용", "상세내용", "산업/기업", "근거"]
 URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
+SECTOR_SPLIT_PATTERN = re.compile(r"[,;/·|\n\r]+")
 
 
 def _extract_first_url(value) -> str | None:
@@ -56,13 +57,11 @@ def _extract_month_number(val: str) -> int | None:
     if not s:
         return None
 
-    # '2026-03-15' 같은 연-월-일 형식인 경우
     ymd_match = re.match(r"^\d{4}[-./](\d{1,2})[-./]\d{1,2}$", s)
     if ymd_match:
         m_num = int(ymd_match.group(1))
         return m_num if 1 <= m_num <= 12 else None
 
-    # '3.15', '3/15', '3-15', '3월 15일', '3월', '3' 등 선행 숫자 추출
     m = re.match(r"^0?(\d{1,2})(?:\D|$)", s)
     if m:
         m_num = int(m.group(1))
@@ -70,6 +69,15 @@ def _extract_month_number(val: str) -> int | None:
             return m_num
 
     return None
+
+
+def _format_month_label(val: str) -> str:
+    """통계표 표시용 '월' 라벨(예: '3월', '4월')"""
+    m_num = _extract_month_number(val)
+    if m_num is not None:
+        return f"{m_num}월"
+    cleaned = (val or "").strip()
+    return cleaned if cleaned else "미지정"
 
 
 def _normalize_schedule_df(raw_df: pd.DataFrame) -> pd.DataFrame:
@@ -172,6 +180,58 @@ def _filter_schedule_df(df: pd.DataFrame, selected_month: str, search_query: str
         filtered = filtered[mask]
 
     return filtered.reset_index(drop=True)
+
+
+def _split_sectors(raw_sector_text: str) -> list[str]:
+    """'산업/기업' 셀에서 핵심테마/섹터 항목들을 분리"""
+    text = (raw_sector_text or "").strip()
+    if not text:
+        return ["미지정"]
+
+    parts = [p.strip() for p in SECTOR_SPLIT_PATTERN.split(text) if p.strip()]
+    if not parts:
+        return ["미지정"]
+
+    unique_parts: list[str] = []
+    for p in parts:
+        if p not in unique_parts:
+            unique_parts.append(p)
+    return unique_parts
+
+
+def _build_monthly_sector_stats(df: pd.DataFrame) -> pd.DataFrame:
+    """월별·핵심테마/섹터별 관련일정수 통계표 생성"""
+    cols = ["월", "핵심테마/섹터", "관련일정수"]
+    if df is None or df.empty:
+        return pd.DataFrame(columns=cols)
+
+    records: list[dict] = []
+    for _, row in df.iterrows():
+        m_label = _format_month_label(str(row.get("월", "") or ""))
+        m_num = _extract_month_number(str(row.get("월", "") or ""))
+        sectors = _split_sectors(str(row.get("산업/기업", "") or ""))
+        for sec in sectors:
+            records.append({
+                "_month_num": m_num if m_num is not None else 99,
+                "월": m_label,
+                "핵심테마/섹터": sec,
+            })
+
+    if not records:
+        return pd.DataFrame(columns=cols)
+
+    rec_df = pd.DataFrame(records)
+    grouped = (
+        rec_df.groupby(["_month_num", "월", "핵심테마/섹터"], as_index=False)
+        .size()
+        .rename(columns={"size": "관련일정수"})
+    )
+    grouped = grouped.sort_values(
+        by=["_month_num", "관련일정수", "핵심테마/섹터"],
+        ascending=[True, False, True],
+    ).reset_index(drop=True)
+
+    return grouped[cols]
 
 
 def _build_hover_cell_html(raw_text: str) -> str:
@@ -449,3 +509,11 @@ def render():
         return
 
     _render_schedule_table_with_hover_popup(filtered_df)
+
+    st.markdown("---")
+    st.markdown("### 📊 월별 · 핵심테마/섹터별 이벤트 통계")
+    stats_df = _build_monthly_sector_stats(filtered_df)
+    if stats_df.empty:
+        st.info("집계할 통계 데이터가 없습니다.")
+    else:
+        st.dataframe(stats_df, use_container_width=True, hide_index=True)
