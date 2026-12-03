@@ -34,7 +34,7 @@ def search_naver_blog(query, client_id, client_secret, display=100, start=1):
 
     enc_text = urllib.parse.quote(query)
     url = (
-        f"[https://openapi.naver.com/v1/search/blog.json](https://openapi.naver.com/v1/search/blog.json)"
+        f"https://openapi.naver.com/v1/search/blog.json"
         f"?query={enc_text}&display={display}&start={start}&sort=date"
     )
 
@@ -190,7 +190,7 @@ def _try_yfinance_history(
 ) -> pd.DataFrame:
     """주어진 티커로 yfinance 일별 종가 및 50일/200일 이동평균선 데이터를 조회합니다."""
     try:
-        lookback_start = start_date - timedelta(days=320)
+        lookback_start = start_date - timedelta(days=340)
         hist = yf.Ticker(ticker).history(
             start=lookback_start.strftime("%Y-%m-%d"),
             end=(end_date + timedelta(days=1)).strftime("%Y-%m-%d"),
@@ -250,14 +250,14 @@ def resolve_korean_ticker(
     resolved_name = query
     try:
         ac_url = (
-            "[https://ac.stock.naver.com/ac](https://ac.stock.naver.com/ac)"
+            "https://ac.stock.naver.com/ac"
             f"?q={urllib.parse.quote(query)}&target=stock"
         )
         req = urllib.request.Request(
             ac_url,
             headers={
                 "User-Agent": "Mozilla/5.0",
-                "Referer": "[https://finance.naver.com/](https://finance.naver.com/)",
+                "Referer": "https://finance.naver.com/",
             },
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -283,7 +283,7 @@ def resolve_korean_ticker(
     if not candidates:
         try:
             yf_url = (
-                "[https://query2.finance.yahoo.com/v1/finance/search](https://query2.finance.yahoo.com/v1/finance/search)"
+                "https://query2.finance.yahoo.com/v1/finance/search"
                 f"?q={urllib.parse.quote(query)}&quotesCount=5&newsCount=0"
             )
             req = urllib.request.Request(
@@ -830,6 +830,3 @@ def render():
                 end_date=now_kst,
             )
             st.plotly_chart(fig, use_container_width=True)
-```[cite: 3]
-
-이 코드로 교체한 뒤에도 다른 모듈에서 비슷한 문법 에러가 나타나면 해당 파일명과 라인 번호를 알려주세요!
