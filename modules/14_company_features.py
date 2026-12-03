@@ -313,16 +313,16 @@ def _build_feature_figure(
     disp_stats: dict[str, float],
 ) -> plt.Figure:
     """
-    좌측: [상단] 종가 & 200일선 / [하단] 거래량(20일 평균 2배 이상 강조)
-    우측: [상단] 주가 & 30일선 / [하단] 이격도 차트 -> 차트 아래 범례 -> 날짜 순 배치
+    좌측: [상단] 종가 & 200일선 / [하단] 거래량(20일 평균 2배 이상 강조) + 날짜
+    우측: [상단] 주가 & 30일선 / [하단] 이격도 차트 -> 범례 -> 날짜 순 배치
     """
     _configure_matplotlib_korean_font()
 
-    fig = plt.figure(figsize=(20, 8.6))
+    fig = plt.figure(figsize=(20, 9.4))
     gs = fig.add_gridspec(1, 2, width_ratios=[1.10, 1.04], wspace=0.14)
 
     # --- 좌측 2단 분리: 가격/200일선 + 거래량 ---
-    left_gs = gs[0].subgridspec(2, 1, height_ratios=[3.2, 1.15], hspace=0.14)
+    left_gs = gs[0].subgridspec(2, 1, height_ratios=[3.2, 1.2], hspace=0.14)
     ax_price = fig.add_subplot(left_gs[0])
     ax_price.plot(df_chart.index, df_chart["Close"], label="종가", color="#1f4e9c", linewidth=2.3)
     ax_price.plot(df_chart.index, df_chart["200MA"], label="200일선", color="#f97316", linestyle="--", linewidth=2.1)
@@ -347,10 +347,10 @@ def _build_feature_figure(
     ax_vol.set_ylabel("거래량", fontsize=11)
     ax_vol.grid(True, linestyle=":", alpha=0.4)
     ax_vol.xaxis.tick_bottom()
-    ax_vol.tick_params(axis="x", labelbottom=True, rotation=20, labelsize=9.5)
+    ax_vol.tick_params(axis="x", labelbottom=True, rotation=20, labelsize=9.5, pad=6)
 
     # --- 우측 2단 분리: 주가/30일선 + [이격도 차트 -> 범례 -> 날짜] ---
-    right_gs = gs[1].subgridspec(2, 1, height_ratios=[2.85, 1.5], hspace=0.16)
+    right_gs = gs[1].subgridspec(2, 1, height_ratios=[2.85, 1.45], hspace=0.16)
     ax_disp_price = fig.add_subplot(right_gs[0])
 
     last_close = float(df_chart["Close"].iloc[-1])
@@ -444,17 +444,17 @@ def _build_feature_figure(
     # 순서: [1] 이격도 차트 -> [2] 차트 아래 범례 -> [3] 범례 아래 날짜
     ax_disp.legend(
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.14),
+        bbox_to_anchor=(0.5, -0.15),
         ncol=2,
         fontsize=8.8,
         frameon=True,
         framealpha=0.95,
     )
     ax_disp.xaxis.tick_bottom()
-    ax_disp.tick_params(axis="x", labelbottom=True, rotation=20, labelsize=9.5, pad=46)
+    ax_disp.tick_params(axis="x", labelbottom=True, rotation=20, labelsize=9.5, pad=64)
 
     fig.suptitle(f"{name} ({code}) 기업 특징 및 이격도 분석", fontsize=16, fontweight="bold", y=0.985)
-    fig.subplots_adjust(left=0.05, right=0.97, top=0.91, bottom=0.14)
+    fig.subplots_adjust(left=0.05, right=0.97, top=0.91, bottom=0.22)
     return fig
 
 
@@ -531,8 +531,6 @@ def render():
             disp_stats = _compute_disparity_stats(df_chart["Disparity"])
 
             last_close = float(df_chart["Close"].iloc[-1])
-            last_ma30 = float(df_chart["MA30"].iloc[-1])
-            last_ma200 = float(df_chart["200MA"].iloc[-1])
             last_vol = float(df_chart["Volume"].iloc[-1])
             last_vol_avg = float(df_chart["Vol_1M_Avg"].iloc[-1]) if pd.notna(df_chart["Vol_1M_Avg"].iloc[-1]) else np.nan
             vol_ratio = (last_vol / last_vol_avg) if (pd.notna(last_vol_avg) and last_vol_avg > 0) else np.nan
