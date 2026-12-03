@@ -94,7 +94,6 @@ def fetch_blog_items_across_months(
                 seen_keys.add(key)
                 collected.append(item)
 
-    # 1단계: 전체 기준 최신순 수집 (최대 max_fetch건, API 상한 1,000건)
     first_limit = min(max_fetch, 1000)
     first_pages = max(1, (first_limit + 99) // 100)
     for idx, start in enumerate(range(1, first_limit + 1, 100)):
@@ -112,7 +111,6 @@ def fetch_blog_items_across_months(
         if len(items) < page_display:
             break
 
-    # 2단계: 지정된 검색 기간의 각 월별 구간 수집 (과거 월 데이터 누락 보완)
     months = _month_windows(start_dt, end_dt)
     total_months = max(1, len(months))
     per_month_max = min(400, max(100, max_fetch // total_months + 100))
@@ -192,7 +190,6 @@ def _try_yfinance_history(
 ) -> pd.DataFrame:
     """주어진 티커로 yfinance 일별 종가 및 50일/200일 이동평균선 데이터를 조회합니다."""
     try:
-        # 200일 이동평균선을 조회 시작일부터 계산하기 위해 여유 기간 확보
         lookback_start = start_date - timedelta(days=320)
         hist = yf.Ticker(ticker).history(
             start=lookback_start.strftime("%Y-%m-%d"),
@@ -207,7 +204,11 @@ def _try_yfinance_history(
         df_stock["Date"] = pd.to_datetime(df_stock[date_col]).dt.strftime(
             "%Y-%m-%d"
         )
-        df_stock = df_stock.groupby("Date", as_index=False)["Close"].last().sort_values("Date")
+        df_stock = (
+            df_stock.groupby("Date", as_index=False)["Close"]
+            .last()
+            .sort_values("Date")
+        )
         df_stock["MA50"] = df_stock["Close"].rolling(window=50, min_periods=1).mean()
         df_stock["MA200"] = df_stock["Close"].rolling(window=200, min_periods=1).mean()
 
@@ -384,7 +385,9 @@ def build_price_and_blog_chart(
 
     has_stock = not df_stock.empty
     if has_stock:
-        stock_cols = [c for c in ["Date", "Close", "MA50", "MA200"] if c in df_stock.columns]
+        stock_cols = [
+            c for c in ["Date", "Close", "MA50", "MA200"] if c in df_stock.columns
+        ]
         merged = pd.merge(merged, df_stock[stock_cols], on="Date", how="left")
         merged["Close"] = merged["Close"].ffill().bfill()
         if "MA50" in merged.columns:
@@ -633,7 +636,6 @@ def render():
         start_str = cutoff_ts.strftime("%Y-%m-%d")
         end_str = now_kst.strftime("%Y-%m-%d")
 
-        # 검색 시작 시 조회 기간(시작일 ~ 종료일) 화면 표기
         st.info(
             f"📅 **조회 기간:** `{start_str}` ~ `{end_str}` (최근 {months_filter}개월, KST 기준)"
         )
@@ -663,11 +665,9 @@ def render():
 
         df = pd.DataFrame(blog_items)
 
-        # 중복 링크 제거
         if "link" in df.columns:
             df = df.drop_duplicates(subset=["link"], keep="first")
 
-        # postdate 파싱
         df["postDate"] = pd.to_datetime(
             df["postdate"], format="%Y%m%d", errors="coerce"
         )
@@ -677,7 +677,6 @@ def render():
             st.warning("날짜 파싱이 가능한 글이 없습니다.")
             return
 
-        # 지정된 검색 기간(시작일 ~ 종료일) 필터링
         end_cutoff_ts = pd.Timestamp(now_kst.strftime("%Y-%m-%d"))
         df = df[(df["postDate"] >= cutoff_ts) & (df["postDate"] <= end_cutoff_ts)]
 
@@ -687,18 +686,15 @@ def render():
             )
             return
 
-        # 제목 및 본문 요약 정제 (HTML 태그 및 엔티티 디코딩)
         df["clean_title"] = df["title"].apply(_clean_html_text)
         df["clean_desc"] = df.get(
             "description", pd.Series("", index=df.index)
         ).apply(_clean_html_text)
 
-        # 본문만 매칭된 글 제외: 제목에 검색 키워드가 포함된 글만 대상
         df = df[
             df["clean_title"].apply(lambda t: _title_contains_keyword(t, clean_kw))
         ]
 
-        # 포함 단어 필터링 (입력된 단어 중 하나라도 포함된 글만 유지)
         include_list = [
             w.strip() for w in include_words_input.split(",") if w.strip()
         ]
@@ -715,7 +711,6 @@ def render():
             else:
                 df = df[title_match]
 
-        # 제외 단어 필터링
         exclude_list = [
             w.strip() for w in exclude_words_input.split(",") if w.strip()
         ]
@@ -733,7 +728,6 @@ def render():
                     )
                 ]
 
-        # 선택적 복수 나열 패턴 필터링
         if only_single_mention:
             multi_list_pattern = re.compile(r"\s*[|]\s*")
             df = df[
@@ -746,13 +740,11 @@ def render():
             )
             return
 
-        # 최신순 정렬 후 동일 블로그 최신글 1건만 남김
         df = df.sort_values("postDate", ascending=False)
         if only_latest_per_blog:
             df["_blog_key"] = df.apply(_extract_blog_key, axis=1)
             df = df.drop_duplicates(subset=["_blog_key"], keep="first")
 
-        # 결과 정리
         result_df = df[["postDate", "clean_title", "link"]].copy()
         result_df["postDate"] = result_df["postDate"].dt.strftime("%Y-%m-%d")
         result_df.rename(
@@ -764,7 +756,6 @@ def render():
             inplace=True,
         )
 
-        # 기업 주가 데이터 조회
         with st.spinner(f"'{clean_kw}' 주가 데이터를 조회하는 중입니다..."):
             df_stock, ticker, resolved_name = fetch_stock_history(
                 clean_kw, cutoff_dt, now_kst, manual_ticker=manual_ticker
@@ -841,4 +832,4 @@ def render():
             st.plotly_chart(fig, use_container_width=True)
 ```[cite: 3]
 
-차트 범례나 이동평균선 색상·선스타일(점선/파선)을 다른 지표들과 구분하기 더 편한 쪽으로 조정할까요?
+만약 이 파일을 교체한 뒤에도 같은 라인(`app.py` 49번 줄)에서 에러가 이어진다면, 어느 페이지 파일에서 문법 오류가 났는지 바로 찍을 수 있도록 `app.py`의 `load_modules()` 부분을 공유해 주실 수 있나요?
