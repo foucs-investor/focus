@@ -1,5 +1,6 @@
 # 15_schedule.py
-from datetime import datetime, date
+from datetime import date, datetime
+import html
 from io import BytesIO
 import re
 from zoneinfo import ZoneInfo
@@ -39,7 +40,6 @@ def _format_raw_month_value(val) -> str:
         return str(val)
 
     if isinstance(val, float):
-        # 엑셀에서 3.15가 float로 읽히는 경우 소수점 유지, 정수 형태(3.0)만 정수 문자열로
         if val.is_integer():
             return str(int(val))
         return format(val, "g")
@@ -58,7 +58,6 @@ def _normalize_schedule_df(raw_df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame(columns=TARGET_COLUMNS)
 
-    # 현재 컬럼명이 이미 TARGET_COLUMNS에 해당하는지 확인
     current_cols = [str(c).strip() for c in df.columns]
     matched_count = sum(1 for c in current_cols if c in TARGET_COLUMNS)
 
@@ -69,7 +68,6 @@ def _normalize_schedule_df(raw_df: pd.DataFrame) -> pd.DataFrame:
             src_col = col_map.get(target_col)
             out[target_col] = df[src_col] if src_col is not None else ""
     else:
-        # 1행 1열부터 순서대로 6개 컬럼에 매핑 (행 0이 헤더처럼 들어온 경우 처리)
         first_row_vals = [str(v).strip() for v in df.iloc[0, : len(TARGET_COLUMNS)]]
         has_header_in_row0 = sum(1 for v in first_row_vals if v in TARGET_COLUMNS) >= 2
         data_df = df.iloc[1:].reset_index(drop=True) if has_header_in_row0 else df
@@ -81,23 +79,19 @@ def _normalize_schedule_df(raw_df: pd.DataFrame) -> pd.DataFrame:
             else:
                 out[target_col] = ""
 
-    # 완전히 비어 있는 일정 행 제거
     non_empty_mask = pd.Series(False, index=out.index)
     for col in TARGET_COLUMNS:
         s = out[col].fillna("").astype(str).str.strip()
         non_empty_mask = non_empty_mask | (s != "")
     out = out[non_empty_mask].reset_index(drop=True)
 
-    # '월'은 엑셀에 있는 그대로(월 또는 월.일 등) 표기
     out["월"] = out["월"].apply(_format_raw_month_value)
 
-    # 년도 및 텍스트 컬럼 정리
     for col in ["년도", "내용", "상세내용", "산업/기업"]:
         out[col] = out[col].fillna("").astype(str).str.strip()
         if col == "년도":
             out[col] = out[col].str.replace(r"\.0$", "", regex=True)
 
-    # '근거'는 URL이 있으면 클릭 가능한 링크 문자열로 정리
     def _clean_evidence(val) -> str:
         if val is None or pd.isna(val):
             return ""
@@ -161,13 +155,199 @@ def _filter_schedule_df(df: pd.DataFrame, selected_month: str, search_query: str
     return filtered.reset_index(drop=True)
 
 
+def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
+    """
+    '산업/기업' 컬럼에 마우스를 올리면 전체 내용이 말풍선 팝업으로 표시되는 테이블 렌더링
+    """
+    style_block = """
+    <style>
+      .schedule-table-wrap {
+        width: 100%;
+        overflow-x: auto;
+        overflow-y: visible;
+        border: 1px solid rgba(148, 163, 184, 0.35);
+        border-radius: 8px;
+        padding-bottom: 12px;
+      }
+      table.schedule-tbl {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.9rem;
+        line-height: 1.45;
+      }
+      table.schedule-tbl th {
+        position: sticky;
+        top: 0;
+        background-color: #1e293b;
+        color: #f8fafc;
+        text-align: left;
+        padding: 10px 12px;
+        border-bottom: 2px solid #334155;
+        white-space: nowrap;
+        z-index: 2;
+      }
+      table.schedule-tbl td {
+        padding: 9px 12px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+        vertical-align: top;
+      }
+      table.schedule-tbl tr:hover td {
+        background-color: rgba(148, 163, 184, 0.08);
+      }
+      .col-year, .col-month {
+        white-space: nowrap;
+        width: 72px;
+      }
+      .col-title {
+        min-width: 160px;
+        max-width: 260px;
+        word-break: break-word;
+      }
+      .col-detail {
+        min-width: 240px;
+        max-width: 460px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .col-industry {
+        min-width: 150px;
+        max-width: 220px;
+        position: relative;
+      }
+      .industry-hover-box {
+        position: relative;
+        display: inline-block;
+        max-width: 200px;
+        cursor: help;
+      }
+      .industry-preview {
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        color: inherit;
+      }
+      .industry-popup {
+        visibility: hidden;
+        opacity: 0;
+        position: fixed;
+        bottom: auto;
+        left: var(--popup-x, 50%);
+        top: var(--popup-y, 50%);
+        transform: translate(-50%, calc(-100% - 10px));
+        width: max-content;
+        max-width: min(460px, 85vw);
+        background-color: #0f172a;
+        color: #f8fafc;
+        border: 1px solid #38bdf8;
+        border-radius: 8px;
+        padding: 10px 14px;
+        font-size: 0.88rem;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        word-break: break-word;
+        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+        z-index: 99999;
+        pointer-events: none;
+        transition: opacity 0.12s ease;
+      }
+      .industry-hover-box:hover .industry-popup {
+        visibility: visible;
+        opacity: 1;
+      }
+      .col-link {
+        white-space: nowrap;
+        width: 105px;
+      }
+      .col-link a {
+        color: #38bdf8;
+        text-decoration: none;
+        font-weight: 600;
+      }
+      .col-link a:hover {
+        text-decoration: underline;
+      }
+    </style>
+    <script>
+      (function() {
+        if (window.__scheduleHoverBound) return;
+        window.__scheduleHoverBound = true;
+        document.addEventListener("mousemove", function(e) {
+          const box = e.target.closest(".industry-hover-box");
+          if (!box) return;
+          const popup = box.querySelector(".industry-popup");
+          if (!popup) return;
+          const rect = box.getBoundingClientRect();
+          const x = Math.min(Math.max(rect.left + rect.width / 2, 160), window.innerWidth - 160);
+          const y = Math.max(rect.top, 80);
+          box.style.setProperty("--popup-x", x + "px");
+          box.style.setProperty("--popup-y", y + "px");
+        }, { passive: true });
+      })();
+    </script>
+    """
+
+    headers_html = "".join(f"<th>{html.escape(col)}</th>" for col in TARGET_COLUMNS)
+    rows_html_list: list[str] = []
+
+    for _, row in df.iterrows():
+        yr = html.escape(str(row.get("년도", "") or ""))
+        mo = html.escape(str(row.get("월", "") or ""))
+        title = html.escape(str(row.get("내용", "") or ""))
+        detail = html.escape(str(row.get("상세내용", "") or ""))
+
+        raw_ind = str(row.get("산업/기업", "") or "").strip()
+        esc_ind = html.escape(raw_ind)
+        if raw_ind:
+            ind_cell_html = (
+                f'<div class="industry-hover-box" tabindex="0">'
+                f'<span class="industry-preview">{esc_ind}</span>'
+                f'<div class="industry-popup">{esc_ind}</div>'
+                f"</div>"
+            )
+        else:
+            ind_cell_html = ""
+
+        raw_ev = str(row.get("근거", "") or "").strip()
+        url = _extract_first_url(raw_ev)
+        if url:
+            safe_url = html.escape(url, quote=True)
+            ev_cell_html = f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer">링크 열기</a>'
+        else:
+            ev_cell_html = html.escape(raw_ev)
+
+        row_html = (
+            "<tr>"
+            f'<td class="col-year">{yr}</td>'
+            f'<td class="col-month">{mo}</td>'
+            f'<td class="col-title">{title}</td>'
+            f'<td class="col-detail">{detail}</td>'
+            f'<td class="col-industry">{ind_cell_html}</td>'
+            f'<td class="col-link">{ev_cell_html}</td>'
+            "</tr>"
+        )
+        rows_html_list.append(row_html)
+
+    table_html = (
+        f"{style_block}"
+        '<div class="schedule-table-wrap">'
+        '<table class="schedule-tbl">'
+        f"<thead><tr>{headers_html}</tr></thead>"
+        f"<tbody>{''.join(rows_html_list)}</tbody>"
+        "</table>"
+        "</div>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+
+
 def render():
     now = datetime.now(KST)
     run_timestamp = now.strftime("%Y-%m-%d %H:%M:%S (KST)")
 
     st.markdown("## 📅 주요 일정")
     st.caption(
-        f"컬럼: `년도` · `월` · `내용` · `상세내용` · `산업/기업` · `근거(링크)` | 조회 시각: {run_timestamp}"
+        f"컬럼: `년도` · `월` · `내용` · `상세내용` · `산업/기업(마우스 오버 팝업)` · `근거(링크)` | 조회 시각: {run_timestamp}"
     )
 
     uploaded_file = st.file_uploader(
@@ -239,16 +419,4 @@ def render():
         st.info("선택한 월 및 검색 조건에 일치하는 일정이 없습니다.")
         return
 
-    st.dataframe(
-        filtered_df,
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "년도": st.column_config.TextColumn("년도", width="small"),
-            "월": st.column_config.TextColumn("월", width="small"),
-            "내용": st.column_config.TextColumn("내용", width="medium"),
-            "상세내용": st.column_config.TextColumn("상세내용", width="large"),
-            "산업/기업": st.column_config.TextColumn("산업/기업", width="medium"),
-            "근거": st.column_config.LinkColumn("근거", display_text="링크 열기", width="medium"),
-        },
-    )
+    _render_schedule_table_with_hover_popup(filtered_df)
