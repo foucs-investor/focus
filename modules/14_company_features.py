@@ -315,7 +315,7 @@ def _build_feature_figure(
 ) -> plt.Figure:
     """
     좌측: [상단] 종가 & 200일선 / [하단] 거래량(20일 평균 2배 이상 강조) + 날짜
-    우측: [상단] 주가 & 30일선 / [하단] 이격도 차트 -> 투명 범례(하향 조정) -> 날짜 순 배치
+    우측: [상단] 주가 & 30일선 / [하단] 이격도 차트 -> 투명 범례(103% 상향 조정) -> 날짜 순 배치
     """
     _configure_matplotlib_korean_font()
 
@@ -444,12 +444,12 @@ def _build_feature_figure(
     ax_disp.grid(True, linestyle=":", alpha=0.35)
     ax_disp.tick_params(axis="y", labelsize=9, colors="darkgoldenrod")
 
-    # 현재(0.03) 대비 약 105% 아래(-0.15)로 배치 + 테두리/배경 투명
+    # 현재(-0.15) 대비 약 103% 위로 이동 -> bbox_to_anchor y=0.025
     ax_disp.legend(
         handles=legend_handles,
         labels=legend_labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.15),
+        bbox_to_anchor=(0.5, 0.025),
         ncol=2,
         fontsize=9.0,
         frameon=True,
@@ -459,10 +459,10 @@ def _build_feature_figure(
     ax_disp.xaxis.tick_bottom()
     ax_disp.xaxis.set_major_locator(mdates.MonthLocator(interval=3))
     ax_disp.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-    ax_disp.tick_params(axis="x", labelbottom=True, rotation=22, labelsize=9.5, pad=64)
+    ax_disp.tick_params(axis="x", labelbottom=True, rotation=22, labelsize=9.5, pad=56)
 
     fig.suptitle(f"{name} ({code}) 기업 특징 및 이격도 분석", fontsize=16, fontweight="bold", y=0.985)
-    fig.subplots_adjust(left=0.05, right=0.97, top=0.91, bottom=0.22)
+    fig.subplots_adjust(left=0.05, right=0.97, top=0.91, bottom=0.20)
     return fig
 
 
