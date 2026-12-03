@@ -155,27 +155,45 @@ def _filter_schedule_df(df: pd.DataFrame, selected_month: str, search_query: str
     return filtered.reset_index(drop=True)
 
 
+def _build_hover_cell_html(raw_text: str, max_width_px: int) -> str:
+    """일정 행 높이를 유지하면서 긴 텍스트를 생략하고 마우스 오버 시 팝업으로 전체 내용을 표시"""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return ""
+    esc = html.escape(cleaned)
+    return (
+        f'<div class="hover-popup-trigger" tabindex="0" style="max-width:{max_width_px}px;">'
+        f'<span class="hover-ellipsis">{esc}</span>'
+        f'<div class="hover-popup-box">{esc}</div>'
+        f"</div>"
+    )
+
+
 def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
     """
-    '산업/기업' 컬럼에 마우스를 올리면 전체 내용이 말풍선 팝업으로 표시되는 테이블 렌더링
+    모든 행의 높이를 일정하게 유지하고, '상세내용' 및 '산업/기업' 위에 마우스를 올리면
+    전체 내용이 팝업으로 표시되는 테이블 렌더링
     """
-    style_block = """
+    row_height = 44
+
+    style_block = f"""
     <style>
-      .schedule-table-wrap {
+      .schedule-table-wrap {{
         width: 100%;
         overflow-x: auto;
         overflow-y: visible;
         border: 1px solid rgba(148, 163, 184, 0.35);
         border-radius: 8px;
-        padding-bottom: 12px;
-      }
-      table.schedule-tbl {
+        padding-bottom: 10px;
+      }}
+      table.schedule-tbl {{
         width: 100%;
         border-collapse: collapse;
+        table-layout: fixed;
         font-size: 0.9rem;
-        line-height: 1.45;
-      }
-      table.schedule-tbl th {
+        line-height: 1.35;
+      }}
+      table.schedule-tbl th {{
         position: sticky;
         top: 0;
         background-color: #1e293b;
@@ -185,59 +203,78 @@ def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
         border-bottom: 2px solid #334155;
         white-space: nowrap;
         z-index: 2;
-      }
-      table.schedule-tbl td {
-        padding: 9px 12px;
+      }}
+      table.schedule-tbl tr.schedule-row {{
+        height: {row_height}px;
+      }}
+      table.schedule-tbl td {{
+        height: {row_height}px;
+        max-height: {row_height}px;
+        padding: 0 12px;
         border-bottom: 1px solid rgba(148, 163, 184, 0.22);
-        vertical-align: top;
-      }
-      table.schedule-tbl tr:hover td {
+        vertical-align: middle;
+        overflow: hidden;
+      }}
+      table.schedule-tbl tr.schedule-row:hover td {{
         background-color: rgba(148, 163, 184, 0.08);
-      }
-      .col-year, .col-month {
+      }}
+      th.col-year, td.col-year {{
+        width: 76px;
         white-space: nowrap;
-        width: 72px;
-      }
-      .col-title {
-        min-width: 160px;
-        max-width: 260px;
-        word-break: break-word;
-      }
-      .col-detail {
-        min-width: 240px;
-        max-width: 460px;
-        white-space: pre-wrap;
-        word-break: break-word;
-      }
-      .col-industry {
-        min-width: 150px;
-        max-width: 220px;
+      }}
+      th.col-month, td.col-month {{
+        width: 82px;
+        white-space: nowrap;
+      }}
+      th.col-title, td.col-title {{
+        width: 210px;
+      }}
+      th.col-detail, td.col-detail {{
+        width: 340px;
+      }}
+      th.col-industry, td.col-industry {{
+        width: 210px;
+      }}
+      th.col-link, td.col-link {{
+        width: 105px;
+        white-space: nowrap;
+      }}
+      .cell-single-ellipsis {{
+        display: block;
+        width: 100%;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }}
+      .hover-popup-trigger {{
         position: relative;
-      }
-      .industry-hover-box {
-        position: relative;
-        display: inline-block;
-        max-width: 200px;
+        display: flex;
+        align-items: center;
+        width: 100%;
+        height: 100%;
         cursor: help;
-      }
-      .industry-preview {
+      }}
+      .hover-ellipsis {{
         display: -webkit-box;
         -webkit-line-clamp: 2;
         -webkit-box-orient: vertical;
         overflow: hidden;
         text-overflow: ellipsis;
-        color: inherit;
-      }
-      .industry-popup {
+        word-break: break-word;
+        line-height: 1.3;
+        max-height: {row_height - 6}px;
+      }}
+      .hover-popup-box {{
         visibility: hidden;
         opacity: 0;
         position: fixed;
-        bottom: auto;
         left: var(--popup-x, 50%);
         top: var(--popup-y, 50%);
-        transform: translate(-50%, calc(-100% - 10px));
+        transform: translate(-50%, var(--popup-offset-y, calc(-100% - 10px)));
         width: max-content;
-        max-width: min(460px, 85vw);
+        max-width: min(520px, 85vw);
+        max-height: 60vh;
+        overflow-y: auto;
         background-color: #0f172a;
         color: #f8fafc;
         border: 1px solid #38bdf8;
@@ -251,63 +288,61 @@ def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
         z-index: 99999;
         pointer-events: none;
         transition: opacity 0.12s ease;
-      }
-      .industry-hover-box:hover .industry-popup {
+      }}
+      .hover-popup-trigger:hover .hover-popup-box {{
         visibility: visible;
         opacity: 1;
-      }
-      .col-link {
-        white-space: nowrap;
-        width: 105px;
-      }
-      .col-link a {
+      }}
+      .col-link a {{
         color: #38bdf8;
         text-decoration: none;
         font-weight: 600;
-      }
-      .col-link a:hover {
+      }}
+      .col-link a:hover {{
         text-decoration: underline;
-      }
+      }}
     </style>
     <script>
-      (function() {
-        if (window.__scheduleHoverBound) return;
-        window.__scheduleHoverBound = true;
-        document.addEventListener("mousemove", function(e) {
-          const box = e.target.closest(".industry-hover-box");
-          if (!box) return;
-          const popup = box.querySelector(".industry-popup");
+      (function() {{
+        if (window.__scheduleHoverPopupBound) return;
+        window.__scheduleHoverPopupBound = true;
+        document.addEventListener("mousemove", function(e) {{
+          const trigger = e.target.closest(".hover-popup-trigger");
+          if (!trigger) return;
+          const popup = trigger.querySelector(".hover-popup-box");
           if (!popup) return;
-          const rect = box.getBoundingClientRect();
-          const x = Math.min(Math.max(rect.left + rect.width / 2, 160), window.innerWidth - 160);
-          const y = Math.max(rect.top, 80);
-          box.style.setProperty("--popup-x", x + "px");
-          box.style.setProperty("--popup-y", y + "px");
-        }, { passive: true });
-      })();
+          const rect = trigger.getBoundingClientRect();
+          const x = Math.min(Math.max(rect.left + rect.width / 2, 180), window.innerWidth - 180);
+          const showBelow = rect.top < 140;
+          const y = showBelow ? rect.bottom : rect.top;
+          const offsetY = showBelow ? "10px" : "calc(-100% - 10px)";
+          trigger.style.setProperty("--popup-x", x + "px");
+          trigger.style.setProperty("--popup-y", y + "px");
+          trigger.style.setProperty("--popup-offset-y", offsetY);
+        }}, {{ passive: true }});
+      }})();
     </script>
     """
 
-    headers_html = "".join(f"<th>{html.escape(col)}</th>" for col in TARGET_COLUMNS)
+    headers_html = (
+        '<th class="col-year">년도</th>'
+        '<th class="col-month">월</th>'
+        '<th class="col-title">내용</th>'
+        '<th class="col-detail">상세내용</th>'
+        '<th class="col-industry">산업/기업</th>'
+        '<th class="col-link">근거</th>'
+    )
+
     rows_html_list: list[str] = []
 
     for _, row in df.iterrows():
         yr = html.escape(str(row.get("년도", "") or ""))
         mo = html.escape(str(row.get("월", "") or ""))
-        title = html.escape(str(row.get("내용", "") or ""))
-        detail = html.escape(str(row.get("상세내용", "") or ""))
+        raw_title = str(row.get("내용", "") or "").strip()
+        esc_title = html.escape(raw_title)
 
-        raw_ind = str(row.get("산업/기업", "") or "").strip()
-        esc_ind = html.escape(raw_ind)
-        if raw_ind:
-            ind_cell_html = (
-                f'<div class="industry-hover-box" tabindex="0">'
-                f'<span class="industry-preview">{esc_ind}</span>'
-                f'<div class="industry-popup">{esc_ind}</div>'
-                f"</div>"
-            )
-        else:
-            ind_cell_html = ""
+        detail_html = _build_hover_cell_html(str(row.get("상세내용", "") or ""), max_width_px=316)
+        industry_html = _build_hover_cell_html(str(row.get("산업/기업", "") or ""), max_width_px=186)
 
         raw_ev = str(row.get("근거", "") or "").strip()
         url = _extract_first_url(raw_ev)
@@ -315,15 +350,15 @@ def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
             safe_url = html.escape(url, quote=True)
             ev_cell_html = f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer">링크 열기</a>'
         else:
-            ev_cell_html = html.escape(raw_ev)
+            ev_cell_html = f'<span class="cell-single-ellipsis">{html.escape(raw_ev)}</span>'
 
         row_html = (
-            "<tr>"
-            f'<td class="col-year">{yr}</td>'
-            f'<td class="col-month">{mo}</td>'
-            f'<td class="col-title">{title}</td>'
-            f'<td class="col-detail">{detail}</td>'
-            f'<td class="col-industry">{ind_cell_html}</td>'
+            '<tr class="schedule-row">'
+            f'<td class="col-year"><span class="cell-single-ellipsis">{yr}</span></td>'
+            f'<td class="col-month"><span class="cell-single-ellipsis">{mo}</span></td>'
+            f'<td class="col-title"><span class="cell-single-ellipsis" title="{esc_title}">{esc_title}</span></td>'
+            f'<td class="col-detail">{detail_html}</td>'
+            f'<td class="col-industry">{industry_html}</td>'
             f'<td class="col-link">{ev_cell_html}</td>'
             "</tr>"
         )
@@ -347,7 +382,7 @@ def render():
 
     st.markdown("## 📅 주요 일정")
     st.caption(
-        f"컬럼: `년도` · `월` · `내용` · `상세내용` · `산업/기업(마우스 오버 팝업)` · `근거(링크)` | 조회 시각: {run_timestamp}"
+        f"컬럼: `년도` · `월` · `내용` · `상세내용(마우스 오버 팝업)` · `산업/기업(마우스 오버 팝업)` · `근거(링크)` | 조회 시각: {run_timestamp}"
     )
 
     uploaded_file = st.file_uploader(
