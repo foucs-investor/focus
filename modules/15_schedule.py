@@ -155,24 +155,24 @@ def _filter_schedule_df(df: pd.DataFrame, selected_month: str, search_query: str
     return filtered.reset_index(drop=True)
 
 
-def _build_hover_cell_html(raw_text: str, max_width_px: int) -> str:
-    """일정 행 높이를 유지하면서 긴 텍스트를 생략하고 마우스 오버 시 팝업으로 전체 내용을 표시"""
+def _build_hover_cell_html(raw_text: str) -> str:
+    """행 높이를 일정하게 유지하면서 긴 텍스트를 말줄임 처리하고, 마우스 오버 시 해당 글 바로 위에 팝업 표시"""
     cleaned = (raw_text or "").strip()
     if not cleaned:
         return ""
     esc = html.escape(cleaned)
     return (
-        f'<div class="hover-popup-trigger" tabindex="0" style="max-width:{max_width_px}px;">'
+        '<div class="hover-popup-trigger" tabindex="0">'
         f'<span class="hover-ellipsis">{esc}</span>'
         f'<div class="hover-popup-box">{esc}</div>'
-        f"</div>"
+        "</div>"
     )
 
 
 def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
     """
     모든 행의 높이를 일정하게 유지하고, '상세내용' 및 '산업/기업' 위에 마우스를 올리면
-    전체 내용이 팝업으로 표시되는 테이블 렌더링
+    해당 글 바로 위에 전체 내용이 팝업으로 표시되는 테이블 렌더링
     """
     row_height = 44
 
@@ -184,7 +184,8 @@ def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
         overflow-y: visible;
         border: 1px solid rgba(148, 163, 184, 0.35);
         border-radius: 8px;
-        padding-bottom: 10px;
+        padding-top: 12px;
+        padding-bottom: 12px;
       }}
       table.schedule-tbl {{
         width: 100%;
@@ -194,26 +195,22 @@ def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
         line-height: 1.35;
       }}
       table.schedule-tbl th {{
-        position: sticky;
-        top: 0;
         background-color: #1e293b;
         color: #f8fafc;
         text-align: left;
         padding: 10px 12px;
         border-bottom: 2px solid #334155;
         white-space: nowrap;
-        z-index: 2;
       }}
       table.schedule-tbl tr.schedule-row {{
         height: {row_height}px;
       }}
       table.schedule-tbl td {{
         height: {row_height}px;
-        max-height: {row_height}px;
         padding: 0 12px;
         border-bottom: 1px solid rgba(148, 163, 184, 0.22);
         vertical-align: middle;
-        overflow: hidden;
+        position: relative;
       }}
       table.schedule-tbl tr.schedule-row:hover td {{
         background-color: rgba(148, 163, 184, 0.08);
@@ -251,7 +248,7 @@ def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
         display: flex;
         align-items: center;
         width: 100%;
-        height: 100%;
+        height: {row_height}px;
         cursor: help;
       }}
       .hover-ellipsis {{
@@ -263,18 +260,17 @@ def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
         word-break: break-word;
         line-height: 1.3;
         max-height: {row_height - 6}px;
+        width: 100%;
       }}
       .hover-popup-box {{
-        visibility: hidden;
-        opacity: 0;
-        position: fixed;
-        left: var(--popup-x, 50%);
-        top: var(--popup-y, 50%);
-        transform: translate(-50%, var(--popup-offset-y, calc(-100% - 10px)));
+        display: none;
+        position: absolute;
+        bottom: calc(100% + 8px);
+        left: 50%;
+        transform: translateX(-50%);
         width: max-content;
-        max-width: min(520px, 85vw);
-        max-height: 60vh;
-        overflow-y: auto;
+        min-width: 220px;
+        max-width: 480px;
         background-color: #0f172a;
         color: #f8fafc;
         border: 1px solid #38bdf8;
@@ -284,14 +280,13 @@ def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
         line-height: 1.5;
         white-space: pre-wrap;
         word-break: break-word;
-        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
-        z-index: 99999;
+        box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
+        z-index: 9999;
         pointer-events: none;
-        transition: opacity 0.12s ease;
       }}
-      .hover-popup-trigger:hover .hover-popup-box {{
-        visibility: visible;
-        opacity: 1;
+      .hover-popup-trigger:hover .hover-popup-box,
+      .hover-popup-trigger:focus .hover-popup-box {{
+        display: block;
       }}
       .col-link a {{
         color: #38bdf8;
@@ -302,26 +297,6 @@ def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
         text-decoration: underline;
       }}
     </style>
-    <script>
-      (function() {{
-        if (window.__scheduleHoverPopupBound) return;
-        window.__scheduleHoverPopupBound = true;
-        document.addEventListener("mousemove", function(e) {{
-          const trigger = e.target.closest(".hover-popup-trigger");
-          if (!trigger) return;
-          const popup = trigger.querySelector(".hover-popup-box");
-          if (!popup) return;
-          const rect = trigger.getBoundingClientRect();
-          const x = Math.min(Math.max(rect.left + rect.width / 2, 180), window.innerWidth - 180);
-          const showBelow = rect.top < 140;
-          const y = showBelow ? rect.bottom : rect.top;
-          const offsetY = showBelow ? "10px" : "calc(-100% - 10px)";
-          trigger.style.setProperty("--popup-x", x + "px");
-          trigger.style.setProperty("--popup-y", y + "px");
-          trigger.style.setProperty("--popup-offset-y", offsetY);
-        }}, {{ passive: true }});
-      }})();
-    </script>
     """
 
     headers_html = (
@@ -341,8 +316,8 @@ def _render_schedule_table_with_hover_popup(df: pd.DataFrame) -> None:
         raw_title = str(row.get("내용", "") or "").strip()
         esc_title = html.escape(raw_title)
 
-        detail_html = _build_hover_cell_html(str(row.get("상세내용", "") or ""), max_width_px=316)
-        industry_html = _build_hover_cell_html(str(row.get("산업/기업", "") or ""), max_width_px=186)
+        detail_html = _build_hover_cell_html(str(row.get("상세내용", "") or ""))
+        industry_html = _build_hover_cell_html(str(row.get("산업/기업", "") or ""))
 
         raw_ev = str(row.get("근거", "") or "").strip()
         url = _extract_first_url(raw_ev)
