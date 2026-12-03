@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import re
 from zoneinfo import ZoneInfo
 
+import matplotlib.dates as mdates
 import matplotlib.font_manager as fm
 import matplotlib.pyplot as plt
 import numpy as np
@@ -318,7 +319,7 @@ def _build_feature_figure(
     """
     _configure_matplotlib_korean_font()
 
-    fig = plt.figure(figsize=(20, 9.4))
+    fig = plt.figure(figsize=(20, 9.2))
     gs = fig.add_gridspec(1, 2, width_ratios=[1.10, 1.04], wspace=0.14)
 
     # --- 좌측 2단 분리: 가격/200일선 + 거래량 ---
@@ -347,7 +348,9 @@ def _build_feature_figure(
     ax_vol.set_ylabel("거래량", fontsize=11)
     ax_vol.grid(True, linestyle=":", alpha=0.4)
     ax_vol.xaxis.tick_bottom()
-    ax_vol.tick_params(axis="x", labelbottom=True, rotation=20, labelsize=9.5, pad=6)
+    ax_vol.xaxis.set_major_locator(mdates.MonthLocator(interval=3))
+    ax_vol.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+    ax_vol.tick_params(axis="x", labelbottom=True, rotation=22, labelsize=9.5, pad=6)
 
     # --- 우측 2단 분리: 주가/30일선 + [이격도 차트 -> 범례 -> 날짜] ---
     right_gs = gs[1].subgridspec(2, 1, height_ratios=[2.85, 1.45], hspace=0.16)
@@ -394,64 +397,72 @@ def _build_feature_figure(
     bar_colors = ["#f97316" if v >= 0 else "#3b82f6" for v in dis_offset]
 
     ax_disp.bar(disp_series.index, dis_offset, bottom=100.0, color=bar_colors, alpha=0.25, width=1.2)
-    ax_disp.plot(
+
+    # 범례 순서가 첨부 이미지와 일치하도록(좌열: 현재/기준선/평균, 우열: 이전고점/이전저점) 핸들/라벨 조립
+    line_curr, = ax_disp.plot(
         disp_series.index,
         disp_series.values,
         color="darkgoldenrod",
-        linewidth=1.9,
-        label=f"현재 이격도: {curr_disp:.1f}% (고점위치 {prox_pct:.0f}%)",
+        linewidth=2.0,
     )
-    ax_disp.axhline(100.0, color="crimson", linestyle="-", alpha=0.65, linewidth=1.1, label="기준선 (100%)")
+    line_base = ax_disp.axhline(100.0, color="#ef4444", linestyle="-", alpha=0.75, linewidth=1.2)
+    line_mean = ax_disp.axhline(mean_disp, color="#0ea5e9", linestyle="--", linewidth=1.5, alpha=0.95) if pd.notna(mean_disp) else None
+    line_high = ax_disp.axhline(prev_high, color="#ef4444", linestyle=":", linewidth=1.4, alpha=0.9) if pd.notna(prev_high) else None
+    line_low = ax_disp.axhline(prev_low, color="#16a34a", linestyle=":", linewidth=1.4, alpha=0.9) if pd.notna(prev_low) else None
 
-    if pd.notna(mean_disp):
-        ax_disp.axhline(
-            mean_disp,
-            color="#0ea5e9",
-            linestyle="--",
-            linewidth=1.4,
-            alpha=0.9,
-            label=f"평균 이격도: {mean_disp:.1f}%",
-        )
-    if pd.notna(prev_high) and pd.notna(gap_high):
-        ax_disp.axhline(
-            prev_high,
-            color="#dc2626",
-            linestyle=":",
-            linewidth=1.3,
-            alpha=0.85,
-            label=f"이전 고점: {prev_high:.1f}% (차이 {gap_high:+.1f}%p · 매도주의)",
-        )
-    if pd.notna(prev_low) and pd.notna(gap_low):
-        ax_disp.axhline(
-            prev_low,
-            color="#16a34a",
-            linestyle=":",
-            linewidth=1.3,
-            alpha=0.85,
-            label=f"이전 저점: {prev_low:.1f}% (차이 {gap_low:+.1f}%p · 매수관심)",
-        )
+    legend_handles = []
+    legend_labels = []
+
+    pair_1_h = [line_curr]
+    pair_1_l = [f"현재 이격도: {curr_disp:.1f}% (고점위치 {prox_pct:.0f}%)"]
+    if line_high is not None and pd.notna(gap_high):
+        pair_1_h.append(line_high)
+        pair_1_l.append(f"이전 고점: {prev_high:.1f}% (차이 {gap_high:+.1f}%p · 매도주의)")
+
+    pair_2_h = [line_base]
+    pair_2_l = ["기준선 (100%)"]
+    if line_low is not None and pd.notna(gap_low):
+        pair_2_h.append(line_low)
+        pair_2_l.append(f"이전 저점: {prev_low:.1f}% (차이 {gap_low:+.1f}%p · 매수관심)")
+
+    # matplotlib ncol=2는 행 우선으로 채우므로 (1행: 현재, 이전고점 / 2행: 기준선, 이전저점 / 3행: 평균) 순으로 배치
+    for h, l in zip(pair_1_h, pair_1_l):
+        legend_handles.append(h)
+        legend_labels.append(l)
+    for h, l in zip(pair_2_h, pair_2_l):
+        legend_handles.append(h)
+        legend_labels.append(l)
+    if line_mean is not None and pd.notna(mean_disp):
+        legend_handles.append(line_mean)
+        legend_labels.append(f"평균 이격도: {mean_disp:.1f}%")
 
     if not disp_series.empty:
         d_min = float(disp_series.min())
         d_max = float(disp_series.max())
-        d_span = max(d_max - d_min, 6.0)
-        ax_disp.set_ylim(min(d_min - d_span * 0.15, 95.0), max(d_max + d_span * 0.15, 105.0))
+        d_span = max(d_max - d_min, 10.0)
+        ax_disp.set_ylim(d_min - d_span * 0.14, d_max + d_span * 0.12)
 
     ax_disp.set_ylabel("이격도 (%)", color="darkgoldenrod", fontsize=11)
-    ax_disp.grid(True, linestyle=":", alpha=0.4)
+    ax_disp.grid(True, linestyle=":", alpha=0.35)
     ax_disp.tick_params(axis="y", labelsize=9, colors="darkgoldenrod")
 
-    # 순서: [1] 이격도 차트 -> [2] 차트 아래 범례 -> [3] 범례 아래 날짜
+    # [1] 이격도 차트 -> [2] 2열 범례 -> [3] 날짜
     ax_disp.legend(
+        handles=legend_handles,
+        labels=legend_labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.15),
+        bbox_to_anchor=(0.5, -0.14),
         ncol=2,
-        fontsize=8.8,
+        fontsize=9.0,
         frameon=True,
-        framealpha=0.95,
+        facecolor="white",
+        edgecolor="#cbd5e1",
+        framealpha=0.98,
     )
     ax_disp.xaxis.tick_bottom()
-    ax_disp.tick_params(axis="x", labelbottom=True, rotation=20, labelsize=9.5, pad=64)
+    ax_disp.xaxis.set_major_locator(mdates.MonthLocator(interval=3))
+    ax_disp.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+    ax_disp.tick_params(axis="x", labelbottom=True, rotation=22, labelsize=9.5, pad=58)
 
     fig.suptitle(f"{name} ({code}) 기업 특징 및 이격도 분석", fontsize=16, fontweight="bold", y=0.985)
     fig.subplots_adjust(left=0.05, right=0.97, top=0.91, bottom=0.22)
