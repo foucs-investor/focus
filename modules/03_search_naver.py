@@ -188,7 +188,7 @@ def _title_contains_keyword(title: str, keyword: str) -> bool:
 def _try_yfinance_history(
     ticker: str, start_date: datetime, end_date: datetime
 ) -> pd.DataFrame:
-    """주어진 티커로 yfinance 일별 종가 및 50일/200일 이동평균선 데이터를 조회합니다."""
+    """주어진 티커로 yfinance 일별 종가, 거래량 및 50일/200일 이동평균선 데이터를 조회합니다."""
     try:
         one_year_start = end_date - timedelta(days=365)
         effective_start = min(start_date, one_year_start)
@@ -202,14 +202,23 @@ def _try_yfinance_history(
         if hist is None or hist.empty or "Close" not in hist.columns:
             return pd.DataFrame()
 
-        df_stock = hist[["Close"]].dropna().reset_index()
+        cols_to_use = ["Close"]
+        if "Volume" in hist.columns:
+            cols_to_use.append("Volume")
+
+        df_stock = hist[cols_to_use].dropna(subset=["Close"]).reset_index()
+        if "Volume" not in df_stock.columns:
+            df_stock["Volume"] = 0
+        else:
+            df_stock["Volume"] = df_stock["Volume"].fillna(0)
+
         date_col = df_stock.columns[0]
         df_stock["Date"] = pd.to_datetime(df_stock[date_col]).dt.strftime(
             "%Y-%m-%d"
         )
         df_stock = (
-            df_stock.groupby("Date", as_index=False)["Close"]
-            .last()
+            df_stock.groupby("Date", as_index=False)
+            .agg({"Close": "last", "Volume": "last"})
             .sort_values("Date")
         )
         df_stock["MA50"] = df_stock["Close"].rolling(window=50, min_periods=1).mean()
@@ -221,7 +230,7 @@ def _try_yfinance_history(
             (df_stock["Date"] >= start_str) & (df_stock["Date"] <= end_str)
         ].reset_index(drop=True)
 
-        return df_stock[["Date", "Close", "MA50", "MA200"]]
+        return df_stock[["Date", "Close", "Volume", "MA50", "MA200"]]
     except Exception:
         return pd.DataFrame()
 
@@ -316,7 +325,7 @@ def fetch_stock_history(
     end_date: datetime,
     manual_ticker: str = "",
 ) -> tuple[pd.DataFrame, str | None, str]:
-    """검색 기간 및 최근 1년 차트용 일별 주가(종가 및 50일/200일 이동평균선)를 가져옵니다."""
+    """검색 기간 및 최근 1년 차트용 일별 주가(종가, 거래량 및 50일/200일 이동평균선)를 가져옵니다."""
     candidates, resolved_name = resolve_korean_ticker(
         company_name, manual_ticker=manual_ticker
     )
@@ -360,7 +369,7 @@ def create_excel_with_hyperlinks(df, sheet_name="블로그글"):
 
 
 # ==============================================================================
-# 5. 주가(최근 1년, 상단) & 블로그 글 건수(하단) 2단 차트 생성
+# 5. 주가·거래량(최근 1년, 상단) & 블로그 글 건수(하단) 차트 생성
 # ==============================================================================
 def build_price_and_blog_chart(
     result_df: pd.DataFrame,
@@ -381,12 +390,14 @@ def build_price_and_blog_chart(
     has_stock = not df_stock.empty
     if has_stock:
         stock_cols = [
-            c for c in ["Date", "Close", "MA50", "MA200"] if c in df_stock.columns
+            c for c in ["Date", "Close", "Volume", "MA50", "MA200"] if c in df_stock.columns
         ]
         price_merged = pd.merge(
             price_base_df, df_stock[stock_cols], on="Date", how="left"
         )
         price_merged["Close"] = price_merged["Close"].ffill().bfill()
+        if "Volume" in price_merged.columns:
+            price_merged["Volume"] = price_merged["Volume"].fillna(0).astype(float)
         if "MA50" in price_merged.columns:
             price_merged["MA50"] = price_merged["MA50"].ffill().bfill()
         if "MA200" in price_merged.columns:
@@ -412,15 +423,30 @@ def build_price_and_blog_chart(
         shared_xaxes=True,
         vertical_spacing=0.10,
         row_heights=[0.68, 0.32],
+        specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
         subplot_titles=(
-            f"주가 추이 (최근 1년 · {ticker})"
+            f"주가·거래량 추이 (최근 1년 · {ticker})"
             if (has_stock and ticker)
-            else "주가 추이 (최근 1년)",
+            else "주가·거래량 추이 (최근 1년)",
             "블로그 글 건수 (건)",
         ),
     )
 
     if has_stock:
+        if "Volume" in price_merged.columns:
+            fig.add_trace(
+                go.Bar(
+                    x=price_merged["DateNum"],
+                    y=price_merged["Volume"],
+                    name="거래량",
+                    marker=dict(color="rgba(148, 163, 184, 0.35)"),
+                    hovertemplate="날짜: %{x}<br>거래량: %{y:,.0f}주<extra></extra>",
+                ),
+                row=1,
+                col=1,
+                secondary_y=True,
+            )
+
         label_name = f"{keyword} 주가 ({ticker})" if ticker else f"{keyword} 주가"
         fig.add_trace(
             go.Scatter(
@@ -428,11 +454,12 @@ def build_price_and_blog_chart(
                 y=price_merged["Close"],
                 name=label_name,
                 mode="lines",
-                line=dict(color="#ef4444", width=2.5),
+                line=dict(color="#ef4444", width=2.5, dash="solid"),
                 hovertemplate="날짜: %{x}<br>종가: %{y:,.0f}원<extra></extra>",
             ),
             row=1,
             col=1,
+            secondary_y=False,
         )
         if "MA50" in price_merged.columns:
             fig.add_trace(
@@ -441,11 +468,12 @@ def build_price_and_blog_chart(
                     y=price_merged["MA50"],
                     name="50일 이동평균선",
                     mode="lines",
-                    line=dict(color="#f59e0b", width=1.8, dash="dot"),
+                    line=dict(color="#f59e0b", width=1.8, dash="solid"),
                     hovertemplate="날짜: %{x}<br>50일선: %{y:,.0f}원<extra></extra>",
                 ),
                 row=1,
                 col=1,
+                secondary_y=False,
             )
         if "MA200" in price_merged.columns:
             fig.add_trace(
@@ -454,11 +482,12 @@ def build_price_and_blog_chart(
                     y=price_merged["MA200"],
                     name="200일 이동평균선",
                     mode="lines",
-                    line=dict(color="#a855f7", width=1.8, dash="dash"),
+                    line=dict(color="#a855f7", width=1.8, dash="solid"),
                     hovertemplate="날짜: %{x}<br>200일선: %{y:,.0f}원<extra></extra>",
                 ),
                 row=1,
                 col=1,
+                secondary_y=False,
             )
 
     fig.add_trace(
@@ -471,11 +500,12 @@ def build_price_and_blog_chart(
         ),
         row=2,
         col=1,
+        secondary_y=False,
     )
 
     fig.update_layout(
         title=dict(
-            text=f"<b>📈 {keyword} — 주가(최근 1년) & 블로그 언급량</b>",
+            text=f"<b>📈 {keyword} — 주가·거래량(최근 1년) & 블로그 언급량</b>",
             font=dict(size=17),
         ),
         height=640,
@@ -512,6 +542,22 @@ def build_price_and_blog_chart(
         showgrid=True,
         row=1,
         col=1,
+        secondary_y=False,
+    )
+
+    max_vol = (
+        float(price_merged["Volume"].max())
+        if (has_stock and "Volume" in price_merged.columns)
+        else 1.0
+    )
+    fig.update_yaxes(
+        title_text="거래량 (주)",
+        range=[0, max(max_vol, 1.0) * 4.0],
+        showgrid=False,
+        showticklabels=False,
+        row=1,
+        col=1,
+        secondary_y=True,
     )
 
     max_cnt = max(int(blog_merged["블로그건수"].max()), 1)
@@ -522,6 +568,7 @@ def build_price_and_blog_chart(
         showgrid=True,
         row=2,
         col=1,
+        secondary_y=False,
     )
 
     return fig
@@ -534,7 +581,7 @@ def render():
     st.title("🔍 네이버 블로그 제목 키워드 검색기")
     st.markdown(
         "네이버 블로그에서 검색 키워드가 **제목에 포함된 글**만 필터링해 최근 작성일 순으로 확인하고, "
-        "**최근 1년 주가 추이(50일·200일선)와 하단 블로그 언급량**을 함께 비교합니다."
+        "**최근 1년 주가·거래량 추이(50일·200일선 실선)와 하단 블로그 언급량**을 함께 비교합니다."
     )
 
     with st.expander("🔑 네이버 API 키 설정", expanded=False):
@@ -846,8 +893,8 @@ def render():
                     "%Y-%m-%d"
                 )
                 st.caption(
-                    f"기준 종목: {resolved_name} ({ticker}) | 주가 표시: 최근 1년({one_yr_start_str} ~ {end_str}) · "
-                    "50일/200일선 포함 | 하단: 블로그 글 건수(건)"
+                    f"기준 종목: {resolved_name} ({ticker}) | 주가·거래량: 최근 1년({one_yr_start_str} ~ {end_str}) · "
+                    "50일/200일선 실선 포함 | 하단: 블로그 글 건수(건)"
                 )
 
             fig = build_price_and_blog_chart(
@@ -859,3 +906,6 @@ def render():
                 end_date=now_kst,
             )
             st.plotly_chart(fig, use_container_width=True)
+```[cite: 1]
+
+거래량을 주가 차트 아래 별도 3단 패널로 분리하는 것과 지금처럼 상단 주가 차트에 겹쳐 표시하는 것 중 어느 쪽이 보시기에 더 편하신가요?
