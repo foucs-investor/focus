@@ -34,7 +34,7 @@ def search_naver_blog(query, client_id, client_secret, display=100, start=1):
 
     enc_text = urllib.parse.quote(query)
     url = (
-        f"https://openapi.naver.com/v1/search/blog.json"
+        f"[https://openapi.naver.com/v1/search/blog.json](https://openapi.naver.com/v1/search/blog.json)"
         f"?query={enc_text}&display={display}&start={start}&sort=date"
     )
 
@@ -250,14 +250,14 @@ def resolve_korean_ticker(
     resolved_name = query
     try:
         ac_url = (
-            "https://ac.stock.naver.com/ac"
+            "[https://ac.stock.naver.com/ac](https://ac.stock.naver.com/ac)"
             f"?q={urllib.parse.quote(query)}&target=stock"
         )
         req = urllib.request.Request(
             ac_url,
             headers={
                 "User-Agent": "Mozilla/5.0",
-                "Referer": "https://finance.naver.com/",
+                "Referer": "[https://finance.naver.com/](https://finance.naver.com/)",
             },
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -283,7 +283,7 @@ def resolve_korean_ticker(
     if not candidates:
         try:
             yf_url = (
-                "https://query2.finance.yahoo.com/v1/finance/search"
+                "[https://query2.finance.yahoo.com/v1/finance/search](https://query2.finance.yahoo.com/v1/finance/search)"
                 f"?q={urllib.parse.quote(query)}&quotesCount=5&newsCount=0"
             )
             req = urllib.request.Request(
@@ -832,4 +832,4 @@ def render():
             st.plotly_chart(fig, use_container_width=True)
 ```[cite: 3]
 
-만약 이 파일을 교체한 뒤에도 같은 라인(`app.py` 49번 줄)에서 에러가 이어진다면, 어느 페이지 파일에서 문법 오류가 났는지 바로 찍을 수 있도록 `app.py`의 `load_modules()` 부분을 공유해 주실 수 있나요?
+이 코드로 교체한 뒤에도 다른 모듈에서 비슷한 문법 에러가 나타나면 해당 파일명과 라인 번호를 알려주세요!
