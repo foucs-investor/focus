@@ -1,5 +1,6 @@
 # 15_schedule.py
-from datetime import datetime
+from datetime import datetime, date
+from io import BytesIO
 import re
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,26 @@ def _extract_first_url(value) -> str | None:
     if not match:
         return None
     return match.group(0).rstrip(".,);]")
+
+
+def _format_raw_month_value(val) -> str:
+    """엑셀에 입력된 '월' 값을 임의 가공 없이 원본 형태(월 또는 월.일 등)로 유지"""
+    if val is None or pd.isna(val):
+        return ""
+
+    if isinstance(val, (datetime, date, pd.Timestamp)):
+        return f"{val.month}.{val.day}"
+
+    if isinstance(val, int):
+        return str(val)
+
+    if isinstance(val, float):
+        # 엑셀에서 3.15가 float로 읽히는 경우 소수점 유지, 정수 형태(3.0)만 정수 문자열로
+        if val.is_integer():
+            return str(int(val))
+        return format(val, "g")
+
+    return str(val).strip()
 
 
 def _normalize_schedule_df(raw_df: pd.DataFrame) -> pd.DataFrame:
@@ -67,26 +88,14 @@ def _normalize_schedule_df(raw_df: pd.DataFrame) -> pd.DataFrame:
         non_empty_mask = non_empty_mask | (s != "")
     out = out[non_empty_mask].reset_index(drop=True)
 
-    # 년도 / 월 문자열 정리
-    for col in ["년도", "월", "내용", "상세내용", "산업/기업"]:
+    # '월'은 엑셀에 있는 그대로(월 또는 월.일 등) 표기
+    out["월"] = out["월"].apply(_format_raw_month_value)
+
+    # 년도 및 텍스트 컬럼 정리
+    for col in ["년도", "내용", "상세내용", "산업/기업"]:
         out[col] = out[col].fillna("").astype(str).str.strip()
         if col == "년도":
             out[col] = out[col].str.replace(r"\.0$", "", regex=True)
-
-    # '월' 값 정규화 (예: "1", "01", "1월" -> "1월")
-    def _clean_month(val: str) -> str:
-        v = (val or "").strip()
-        if not v:
-            return ""
-        v_clean = re.sub(r"\.0$", "", v)
-        m = re.search(r"(\d{1,2})", v_clean)
-        if m:
-            month_num = int(m.group(1))
-            if 1 <= month_num <= 12:
-                return f"{month_num}월"
-        return v_clean
-
-    out["월"] = out["월"].apply(_clean_month)
 
     # '근거'는 URL이 있으면 클릭 가능한 링크 문자열로 정리
     def _clean_evidence(val) -> str:
@@ -103,8 +112,6 @@ def _normalize_schedule_df(raw_df: pd.DataFrame) -> pd.DataFrame:
 @st.cache_data(show_spinner=False)
 def _load_schedule_sheets(file_bytes: bytes) -> dict[str, pd.DataFrame]:
     """업로드된 엑셀 바이트로부터 시트별 일정 DataFrame 로드"""
-    from io import BytesIO
-
     excel_dict = pd.read_excel(BytesIO(file_bytes), sheet_name=None)
     result: dict[str, pd.DataFrame] = {}
     for sheet_name, raw_df in excel_dict.items():
@@ -112,25 +119,24 @@ def _load_schedule_sheets(file_bytes: bytes) -> dict[str, pd.DataFrame]:
     return result
 
 
-def _get_month_options(df: pd.DataFrame) -> list[str]:
-    """시트 데이터에 존재하는 월 목록을 1월~12월 순으로 반환"""
-    months_present: set[int] = set()
-    extra_months: list[str] = []
+def _month_sort_key(val: str) -> tuple:
+    """월/월.일 문자열 정렬 키"""
+    s = (val or "").strip()
+    nums = [int(n) for n in re.findall(r"\d+", s)]
+    if nums:
+        return (0, nums, s)
+    return (1, [], s)
 
+
+def _get_month_options(df: pd.DataFrame) -> list[str]:
+    """시트 데이터에 존재하는 '월' 값을 엑셀 표기 그대로 수집"""
+    seen: list[str] = []
     for val in df["월"].fillna("").astype(str):
         v = val.strip()
-        if not v:
-            continue
-        m = re.search(r"(\d{1,2})", v)
-        if m:
-            num = int(m.group(1))
-            if 1 <= num <= 12:
-                months_present.add(num)
-                continue
-        if v not in extra_months:
-            extra_months.append(v)
+        if v and v not in seen:
+            seen.append(v)
 
-    ordered = [f"{n}월" for n in sorted(months_present)] + extra_months
+    ordered = sorted(seen, key=_month_sort_key)
     return ["전체"] + ordered
 
 
@@ -142,12 +148,7 @@ def _filter_schedule_df(df: pd.DataFrame, selected_month: str, search_query: str
     filtered = df.copy()
 
     if selected_month and selected_month != "전체":
-        sel_num_match = re.search(r"(\d{1,2})", selected_month)
-        if sel_num_match:
-            target_m = f"{int(sel_num_match.group(1))}월"
-            filtered = filtered[filtered["월"].astype(str).str.strip() == target_m]
-        else:
-            filtered = filtered[filtered["월"].astype(str).str.strip() == selected_month.strip()]
+        filtered = filtered[filtered["월"].astype(str).str.strip() == selected_month.strip()]
 
     q = (search_query or "").strip().lower()
     if q:
