@@ -190,7 +190,6 @@ def _try_yfinance_history(
 ) -> pd.DataFrame:
     """주어진 티커로 yfinance 일별 종가 및 50일/200일 이동평균선 데이터를 조회합니다."""
     try:
-        # 최근 1년(365일) 주가 차트 및 200일 이동평균선을 첫날부터 표시하기 위해 넉넉히 조회
         one_year_start = end_date - timedelta(days=365)
         effective_start = min(start_date, one_year_start)
         lookback_start = effective_start - timedelta(days=340)
@@ -371,7 +370,6 @@ def build_price_and_blog_chart(
     start_date: datetime,
     end_date: datetime,
 ) -> go.Figure:
-    # 주가 차트는 항상 최근 1년치 표시
     price_start_dt = end_date - timedelta(days=365)
     price_dates = pd.date_range(
         start=price_start_dt.strftime("%Y-%m-%d"),
@@ -398,7 +396,6 @@ def build_price_and_blog_chart(
 
     price_merged["DateNum"] = price_merged["Date"].str.replace("-", "", regex=False)
 
-    # 블로그 글 건수는 검색 기간 기준 일별 집계 후 최근 1년 X축에 맞춤
     blog_counts = (
         result_df.groupby("날짜")
         .size()
@@ -416,7 +413,9 @@ def build_price_and_blog_chart(
         vertical_spacing=0.10,
         row_heights=[0.68, 0.32],
         subplot_titles=(
-            f"주가 추이 (최근 1년 · {ticker})" if (has_stock and ticker) else "주가 추이 (최근 1년)",
+            f"주가 추이 (최근 1년 · {ticker})"
+            if (has_stock and ticker)
+            else "주가 추이 (최근 1년)",
             "블로그 글 건수 (건)",
         ),
     )
@@ -843,7 +842,9 @@ def render():
                     "상단 '종목코드 직접 지정'에 6자리 종목코드(예: 259960)를 입력해 다시 검색해 보세요."
                 )
             else:
-                one_yr_start_str = (now_kst - timedelta(days=365)).strftime("%Y-%m-%d")
+                one_yr_start_str = (now_kst - timedelta(days=365)).strftime(
+                    "%Y-%m-%d"
+                )
                 st.caption(
                     f"기준 종목: {resolved_name} ({ticker}) | 주가 표시: 최근 1년({one_yr_start_str} ~ {end_str}) · "
                     "50일/200일선 포함 | 하단: 블로그 글 건수(건)"
@@ -858,6 +859,3 @@ def render():
                 end_date=now_kst,
             )
             st.plotly_chart(fig, use_container_width=True)
-```[cite: 3]
-
-하단 블로그 글 건수 차트를 막대그래프(`Bar`) 대신 기존처럼 선+마커(`Scatter`) 형태로 유지하는 게 더 보시기 편한가요?
