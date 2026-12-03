@@ -1,0 +1,448 @@
+# 14_company_features.py
+from datetime import datetime, timedelta
+import re
+from zoneinfo import ZoneInfo
+
+import matplotlib.font_manager as fm
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+import yfinance as yf
+
+MENU_NAME = "기업별 특징"
+KST = ZoneInfo("Asia/Seoul")
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://m.stock.naver.com/",
+}
+
+FALLBACK_KR_STOCKS: list[dict[str, str]] = [
+    {"Code": "005930", "Name": "삼성전자", "Market": "KOSPI"},
+    {"Code": "000660", "Name": "SK하이닉스", "Market": "KOSPI"},
+    {"Code": "064850", "Name": "에프앤가이드", "Market": "KOSDAQ"},
+    {"Code": "282330", "Name": "BGF리테일", "Market": "KOSPI"},
+    {"Code": "060310", "Name": "3S", "Market": "KOSDAQ"},
+    {"Code": "042700", "Name": "한미반도체", "Market": "KOSPI"},
+    {"Code": "007660", "Name": "이수페타시스", "Market": "KOSPI"},
+    {"Code": "196170", "Name": "알테오젠", "Market": "KOSDAQ"},
+    {"Code": "277810", "Name": "레인보우로보틱스", "Market": "KOSDAQ"},
+]
+
+
+def _configure_matplotlib_korean_font() -> None:
+    """Matplotlib 한글 폰트 설정"""
+    kr_keywords = (
+        "nanumgothic",
+        "malgun gothic",
+        "nanum",
+        "malgun",
+        "applegothic",
+        "applesdgothic",
+        "noto sans cjk",
+    )
+    for f in fm.fontManager.ttflist:
+        low_name = (f.name or "").lower()
+        low_path = (f.fname or "").lower()
+        if any(k in low_name or k in low_path for k in kr_keywords):
+            plt.rc("font", family=f.name)
+            plt.rcParams["axes.unicode_minus"] = False
+            return
+
+    plt.rc("font", family="DejaVu Sans")
+    plt.rcParams["axes.unicode_minus"] = False
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _load_krx_listing() -> pd.DataFrame:
+    """KRX 전체 상장종목 마스터 로드 (korea_industry_etfs 미사용)"""
+    try:
+        import FinanceDataReader as fdr
+
+        df = fdr.StockListing("KRX")
+        if isinstance(df, pd.DataFrame) and not df.empty:
+            cols = {c.lower(): c for c in df.columns}
+            code_col = cols.get("code") or cols.get("symbol")
+            name_col = cols.get("name")
+            market_col = cols.get("market")
+            if code_col and name_col:
+                out = pd.DataFrame({
+                    "Code": df[code_col].astype(str).str.strip().str.zfill(6),
+                    "Name": df[name_col].astype(str).str.strip(),
+                    "Market": df[market_col].astype(str).str.strip() if market_col else "KRX",
+                })
+                out = out[out["Code"].str.len() == 6].drop_duplicates(subset=["Code"])
+                return out.reset_index(drop=True)
+    except Exception:
+        pass
+
+    return pd.DataFrame(FALLBACK_KR_STOCKS)
+
+
+def _normalize_market_label(raw_market: str) -> str:
+    """시장 구분 문자열 정규화"""
+    m = (raw_market or "").strip().upper()
+    if "KOSDAQ" in m or m in {"KQ", "KOSDAQ GLOBAL"}:
+        return "KOSDAQ GLOBAL" if "GLOBAL" in m else "KOSDAQ"
+    if "KOSPI" in m or m in {"KS", "STK", "유가증권"}:
+        return "KOSPI"
+    return raw_market.strip() if raw_market else "KRX"
+
+
+def _is_kosdaq_market(market: str) -> bool:
+    """KOSDAQ 또는 KOSDAQ GLOBAL 여부 판별"""
+    m = (market or "").strip().upper()
+    return "KOSDAQ" in m or m == "KQ"
+
+
+def _search_naver_stock_code(query: str) -> tuple[str, str, str] | None:
+    """네이버 자동완성 API로 기업명/종목코드 검색"""
+    q = (query or "").strip()
+    if not q:
+        return None
+    url = "https://ac.stock.naver.com/ac"
+    params = {"q": q, "target": "stock"}
+    try:
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=4)
+        resp.raise_for_status()
+        data = resp.json()
+        items = data.get("items") if isinstance(data, dict) else None
+        if isinstance(items, list) and items:
+            for it in items:
+                code = str(it.get("code", "")).strip().upper()
+                name = str(it.get("name", "")).strip()
+                mkt = str(it.get("typeCode", "") or it.get("market", "")).strip()
+                if len(code) == 6 and code.isalnum() and name:
+                    return code, name, _normalize_market_label(mkt)
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_company(query: str, listing_df: pd.DataFrame) -> tuple[str, str, str] | None:
+    """입력된 기업명 또는 6자리 종목코드로 (종목코드, 기업명, 시장구분) 반환"""
+    q = (query or "").strip()
+    if not q:
+        return None
+
+    if not listing_df.empty:
+        exact_name = listing_df[listing_df["Name"] == q]
+        if not exact_name.empty:
+            row = exact_name.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+        q_compact = q.replace(" ", "").lower()
+        compact_match = listing_df[
+            listing_df["Name"].astype(str).str.replace(" ", "", regex=False).str.lower() == q_compact
+        ]
+        if not compact_match.empty:
+            row = compact_match.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+        if q.isdigit() and len(q) <= 6:
+            exact_code = listing_df[listing_df["Code"] == q.zfill(6)]
+            if not exact_code.empty:
+                row = exact_code.iloc[0]
+                return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+        partial = listing_df[
+            listing_df["Name"].str.contains(q, case=False, na=False, regex=False)
+        ]
+        if not partial.empty:
+            row = partial.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+    naver_found = _search_naver_stock_code(q)
+    if naver_found:
+        return naver_found
+
+    cleaned = q.split(".")[0].strip().upper()
+    if len(cleaned) == 6 and cleaned.isalnum():
+        return cleaned, q, "KRX"
+
+    return None
+
+
+def _parse_company_queries(raw_text: str) -> list[str]:
+    """쉼표(,), 줄바꿈(\n), 세미콜론(;)으로 구분된 여러 기업 입력 파싱"""
+    if not raw_text:
+        return []
+    tokens = re.split(r"[,;\n\r]+", raw_text)
+    cleaned: list[str] = []
+    for tok in tokens:
+        t = tok.strip()
+        if t and t not in cleaned:
+            cleaned.append(t)
+    return cleaned
+
+
+def get_current_stage(df: pd.DataFrame) -> int:
+    """200일선 및 현재가 기준 Stage 판단 (1: 축적, 2: 상승, 3: 분산, 4: 하락)"""
+    if len(df) < 200:
+        return 0
+    try:
+        ma = float(df["200MA"].iloc[-1])
+        price = float(df["Close"].iloc[-1])
+        if pd.isna(ma) or pd.isna(price) or ma <= 0:
+            return 0
+        if price > ma * 1.08:
+            return 2
+        elif price > ma * 0.97:
+            return 3
+        elif price < ma * 0.92:
+            return 4
+        else:
+            return 1
+    except Exception:
+        return 0
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_company_feature_df(code: str, market: str) -> pd.DataFrame:
+    """개별 기업 일봉 OHLCV 및 기술지표(200MA, MA30, Disparity, Vol_1M_Avg) 조회"""
+    end_date = datetime.now(KST).replace(tzinfo=None)
+    start_date = end_date - timedelta(days=365 * 3 + 250)
+    chart_start = end_date - timedelta(days=int(365 * 2.5))
+
+    suffixes = [".KQ", ".KS"] if _is_kosdaq_market(market) else [".KS", ".KQ"]
+    df = pd.DataFrame()
+
+    for sfx in suffixes:
+        temp = yf.download(
+            f"{code}{sfx}",
+            start=start_date,
+            end=end_date + timedelta(days=1),
+            progress=False,
+            auto_adjust=True,
+        )
+        if isinstance(temp, pd.DataFrame) and not temp.empty and len(temp) >= 100:
+            df = temp.copy()
+            break
+
+    if df.empty or len(df) < 100:
+        return pd.DataFrame()
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    required_cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
+    if "Close" not in required_cols:
+        return pd.DataFrame()
+
+    df = df[required_cols].copy()
+    df.index = pd.to_datetime(df.index)
+    df = df.loc[~df.index.duplicated(keep="last")].sort_index()
+
+    for col in df.columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df["200MA"] = df["Close"].rolling(200).mean()
+    df["MA30"] = df["Close"].rolling(30).mean()
+    df["Disparity"] = (df["Close"] / df["MA30"].replace(0.0, np.nan)) * 100.0
+
+    if "Volume" in df.columns:
+        df["Vol_1M_Avg"] = df["Volume"].shift(1).rolling(window=20, min_periods=10).mean()
+    else:
+        df["Volume"] = 0.0
+        df["Vol_1M_Avg"] = np.nan
+
+    df_chart = df.loc[df.index >= chart_start].copy()
+    df_chart = df_chart.dropna(subset=["Close", "200MA", "MA30"])
+    if len(df_chart) < 30:
+        return pd.DataFrame()
+
+    return df_chart
+
+
+def _build_feature_figure(name: str, code: str, market: str, current_stage: str, df_chart: pd.DataFrame) -> plt.Figure:
+    """좌측(종가·200일선 + 거래량) / 우측(주가·30일선·30일 이격도) 종합 분석 차트 생성"""
+    _configure_matplotlib_korean_font()
+
+    fig = plt.figure(figsize=(20, 7.2))
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.15, 1.0], wspace=0.14)
+    left_gs = gs[0].subgridspec(2, 1, height_ratios=[3.2, 1.0], hspace=0.12)
+
+    # --- 왼쪽 상단: 종가 & 200일선 ---
+    ax_price = fig.add_subplot(left_gs[0])
+    ax_price.plot(df_chart.index, df_chart["Close"], label="종가", color="#1f4e9c", linewidth=2.3)
+    ax_price.plot(df_chart.index, df_chart["200MA"], label="200일선", color="#f97316", linestyle="--", linewidth=2.1)
+    ax_price.set_title(
+        f"{name} ({code}) | {market} | {current_stage}",
+        fontsize=14,
+        fontweight="bold",
+        pad=14,
+    )
+    ax_price.set_ylabel("주가 (원)", fontsize=11)
+    ax_price.grid(True, linestyle=":", alpha=0.5)
+    ax_price.legend(loc="upper left", fontsize=10.5)
+    ax_price.tick_params(axis="x", labelbottom=False)
+    ax_price.margins(x=0.02, y=0.15)
+
+    # --- 왼쪽 하단: 거래량 (전일 기준 20일 평균의 2배 이상 강조) ---
+    ax_vol = fig.add_subplot(left_gs[1], sharex=ax_price)
+    vol_colors = [
+        "#ef4444" if (pd.notna(v) and pd.notna(a) and a > 0 and v >= a * 2.0) else "#64748b"
+        for v, a in zip(df_chart["Volume"], df_chart["Vol_1M_Avg"])
+    ]
+    ax_vol.bar(df_chart.index, df_chart["Volume"], color=vol_colors, alpha=0.85, width=1.2)
+    ax_vol.set_ylabel("거래량", fontsize=11)
+    ax_vol.grid(True, linestyle=":", alpha=0.4)
+    ax_vol.tick_params(axis="x", rotation=20, labelsize=9.5)
+
+    # --- 오른쪽: 주가, 30일선, 30일 이격도 ---
+    ax2 = fig.add_subplot(gs[1])
+    last_close = float(df_chart["Close"].iloc[-1])
+    last_ma30 = float(df_chart["MA30"].iloc[-1])
+    last_disparity = float(df_chart["Disparity"].iloc[-1])
+    last_date_str = df_chart.index[-1].strftime("%Y-%m-%d")
+
+    ax2.plot(df_chart.index, df_chart["Close"], color="black", linewidth=2.1, label=f"주가 ({last_close:,.0f})")
+    ax2.plot(
+        df_chart.index,
+        df_chart["MA30"],
+        color="tab:orange",
+        linestyle="--",
+        linewidth=1.6,
+        label=f"30일선 ({last_ma30:,.0f})",
+    )
+
+    ax3 = ax2.twinx()
+    dis_offset = df_chart["Disparity"] - 100.0
+    bar_colors = ["#ff7f0e" if v >= 0 else "#1f77b4" for v in dis_offset]
+
+    ax3.bar(df_chart.index, dis_offset, bottom=100.0, color=bar_colors, alpha=0.35, width=1.1)
+    ax3.plot(
+        df_chart.index,
+        df_chart["Disparity"],
+        color="darkgoldenrod",
+        linewidth=2.0,
+        label=f"이격도 ({last_disparity:.1f}%)",
+    )
+    ax3.axhline(100.0, color="crimson", linestyle="-", alpha=0.7, linewidth=1.2)
+
+    ax2.set_ylabel("주가 (원)", fontsize=11)
+    ax3.set_ylabel("이격도 (%)", color="darkgoldenrod", fontsize=11)
+    ax2.grid(True, linestyle=":", alpha=0.5)
+    ax2.tick_params(axis="x", rotation=20, labelsize=9.5)
+    ax2.legend(loc="upper left", fontsize=10)
+    ax3.legend(loc="upper right", fontsize=10)
+    ax2.set_title(f"30일 이격도 분석 ({last_date_str})", fontsize=13, fontweight="bold", pad=14)
+
+    fig.suptitle(f"{name} ({code}) 기업 특징 및 이격도 분석", fontsize=16, fontweight="bold", y=0.99)
+    fig.tight_layout(rect=[0.01, 0.01, 0.99, 0.94])
+    return fig
+
+
+def render():
+    now = datetime.now(KST)
+    run_timestamp = now.strftime("%Y-%m-%d %H:%M:%S (KST)")
+
+    col_head, col_refresh = st.columns([8, 2])
+    with col_head:
+        st.markdown("## 📊 기업별 특징 및 30일 이격도 분석")
+        st.caption(
+            f"여러 기업명 또는 6자리 종목코드 동시 입력 가능 (쉼표·줄바꿈 구분) | 200일선 Stage · 거래량 급증 · 30일 이격도 | 조회 시각: {run_timestamp}"
+        )
+    with col_refresh:
+        if st.button("🔄 데이터 새로고침", use_container_width=True, key="refresh_company_features"):
+            st.cache_data.clear()
+            st.rerun()
+
+    listing_df = _load_krx_listing()
+
+    raw_companies = st.text_area(
+        "분석할 기업명 또는 6자리 종목코드 (쉼표(,) 또는 줄바꿈으로 여러 기업 입력)",
+        value="삼성전자, SK하이닉스, 에프앤가이드, BGF리테일",
+        height=84,
+        placeholder="예: 삼성전자, SK하이닉스, 에프앤가이드, BGF리테일",
+        key="company_features_multi_input",
+    )
+
+    queries = _parse_company_queries(raw_companies)
+    if not queries:
+        st.info("분석할 기업명 또는 종목코드를 입력해 주세요. (쉼표나 줄바꿈으로 여러 기업 입력 가능)")
+        return
+
+    resolved_list: list[tuple[str, str, str]] = []
+    seen_codes: set[str] = set()
+    not_found: list[str] = []
+
+    for q in queries:
+        res = _resolve_company(q, listing_df)
+        if res is None:
+            not_found.append(q)
+        else:
+            code, name, market = res
+            if code not in seen_codes:
+                seen_codes.add(code)
+                resolved_list.append((code, name, market))
+
+    if not_found:
+        st.warning(f"다음 입력값에 해당하는 기업을 찾지 못했습니다: {', '.join(not_found)}")
+
+    if not resolved_list:
+        return
+
+    stage_text_map = {
+        1: "Stage 1 (축적)",
+        2: "Stage 2 (상승)",
+        3: "Stage 3 (분산)",
+        4: "Stage 4 (하락)",
+    }
+
+    rows_summary: list[dict] = []
+    chart_payloads: list[tuple[str, str, str, str, pd.DataFrame]] = []
+    failed_fetch: list[str] = []
+
+    with st.spinner(f"총 {len(resolved_list)}개 기업의 주가·이동평균·이격도 데이터를 계산하는 중입니다..."):
+        for code, name, market in resolved_list:
+            df_chart = _fetch_company_feature_df(code, market)
+            if df_chart.empty:
+                failed_fetch.append(f"{name}({code})")
+                continue
+
+            stage_num = get_current_stage(df_chart)
+            current_stage = stage_text_map.get(stage_num, "판단불가")
+
+            last_close = float(df_chart["Close"].iloc[-1])
+            last_ma30 = float(df_chart["MA30"].iloc[-1])
+            last_ma200 = float(df_chart["200MA"].iloc[-1])
+            last_disparity = float(df_chart["Disparity"].iloc[-1])
+            last_vol = float(df_chart["Volume"].iloc[-1])
+            last_vol_avg = float(df_chart["Vol_1M_Avg"].iloc[-1]) if pd.notna(df_chart["Vol_1M_Avg"].iloc[-1]) else np.nan
+            vol_ratio = (last_vol / last_vol_avg) if (pd.notna(last_vol_avg) and last_vol_avg > 0) else np.nan
+
+            rows_summary.append({
+                "기업명": name,
+                "종목코드": code,
+                "시장": market,
+                "Stage": current_stage,
+                "현재가(원)": f"{last_close:,.0f}",
+                "30일선(원)": f"{last_ma30:,.0f}",
+                "30일 이격도(%)": f"{last_disparity:.1f}%",
+                "200일선(원)": f"{last_ma200:,.0f}",
+                "200일선 괴리율(%)": f"{((last_close - last_ma200) / last_ma200 * 100.0):+.2f}%",
+                "거래량 배수(vs 20일평균)": f"{vol_ratio:.2f}x" if pd.notna(vol_ratio) else "-",
+            })
+            chart_payloads.append((name, code, market, current_stage, df_chart))
+
+    if failed_fetch:
+        st.warning(f"주가 데이터가 부족하거나 조회되지 않은 종목: {', '.join(failed_fetch)}")
+
+    if not chart_payloads:
+        st.error("차트를 표시할 수 있는 유효한 기업 데이터가 없습니다.")
+        return
+
+    st.markdown(f"### 📋 기업별 특징 요약 (총 {len(chart_payloads)}개 기업)")
+    st.dataframe(pd.DataFrame(rows_summary), use_container_width=True, hide_index=True)
+    st.markdown("---")
+
+    for name, code, market, current_stage, df_chart in chart_payloads:
+        fig = _build_feature_figure(name, code, market, current_stage, df_chart)
+        st.pyplot(fig, use_container_width=True)
+        plt.close(fig)
