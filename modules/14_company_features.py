@@ -202,6 +202,51 @@ def get_current_stage(df: pd.DataFrame) -> int:
         return 0
 
 
+def _compute_disparity_stats(disp_series: pd.Series) -> dict[str, float]:
+    """
+    이격도 의사결정 통계 계산:
+    - curr_disp: 현재 이격도(%)
+    - mean_disp: 평균 이격도(%)
+    - prev_high: 이전 고점(현재 봉 직전까지의 최고 이격도, %)
+    - prev_low: 이전 저점(현재 봉 직전까지의 최저 이격도, %)
+    - gap_from_high_pt: 이전 고점과의 차이(현재 - 이전고점, %p; 음수일수록 고점 아래, 0에 가까울수록 고점 근접·매도 영역)
+    - gap_from_low_pt: 이전 저점과의 차이(현재 - 이전저점, %p; 양수일수록 저점 위, 0에 가까울수록 저점 근접·매수 영역)
+    - high_proximity_pct: 고점~저점 범위 대비 현재 위치(0%=저점, 100%=고점)
+    """
+    s = pd.to_numeric(disp_series, errors="coerce").dropna()
+    if s.empty:
+        return {
+            "curr_disp": np.nan,
+            "mean_disp": np.nan,
+            "prev_high": np.nan,
+            "prev_low": np.nan,
+            "gap_from_high_pt": np.nan,
+            "gap_from_low_pt": np.nan,
+            "high_proximity_pct": np.nan,
+        }
+
+    curr_disp = float(s.iloc[-1])
+    mean_disp = float(s.mean())
+    prior = s.iloc[:-1] if len(s) > 1 else s
+    prev_high = float(prior.max())
+    prev_low = float(prior.min())
+
+    gap_from_high_pt = curr_disp - prev_high
+    gap_from_low_pt = curr_disp - prev_low
+    span = prev_high - prev_low
+    high_proximity_pct = ((curr_disp - prev_low) / span * 100.0) if span > 1e-6 else 50.0
+
+    return {
+        "curr_disp": curr_disp,
+        "mean_disp": mean_disp,
+        "prev_high": prev_high,
+        "prev_low": prev_low,
+        "gap_from_high_pt": gap_from_high_pt,
+        "gap_from_low_pt": gap_from_low_pt,
+        "high_proximity_pct": high_proximity_pct,
+    }
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_company_feature_df(code: str, market: str) -> pd.DataFrame:
     """개별 기업 일봉 OHLCV 및 기술지표(200MA, MA30, Disparity, Vol_1M_Avg) 조회"""
@@ -259,18 +304,25 @@ def _fetch_company_feature_df(code: str, market: str) -> pd.DataFrame:
     return df_chart
 
 
-def _build_feature_figure(name: str, code: str, market: str, current_stage: str, df_chart: pd.DataFrame) -> plt.Figure:
+def _build_feature_figure(
+    name: str,
+    code: str,
+    market: str,
+    current_stage: str,
+    df_chart: pd.DataFrame,
+    disp_stats: dict[str, float],
+) -> plt.Figure:
     """
     좌측: [상단] 종가 & 200일선 / [하단] 거래량(20일 평균 2배 이상 강조)
-    우측: [상단] 주가 & 30일선 / [하단] 30일 이격도(좌측 거래량과 동일하게 분리된 패널)
+    우측: [상단] 주가 & 30일선 / [하단] 분리된 30일 이격도 패널 (범례에 평균·이전 고점/저점 거리 표기)
     """
     _configure_matplotlib_korean_font()
 
-    fig = plt.figure(figsize=(20, 7.6))
-    gs = fig.add_gridspec(1, 2, width_ratios=[1.12, 1.0], wspace=0.14)
+    fig = plt.figure(figsize=(20, 7.8))
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.10, 1.04], wspace=0.14)
 
     # --- 좌측 2단 분리: 가격/200일선 + 거래량 ---
-    left_gs = gs[0].subgridspec(2, 1, height_ratios=[3.2, 1.0], hspace=0.12)
+    left_gs = gs[0].subgridspec(2, 1, height_ratios=[3.1, 1.0], hspace=0.12)
     ax_price = fig.add_subplot(left_gs[0])
     ax_price.plot(df_chart.index, df_chart["Close"], label="종가", color="#1f4e9c", linewidth=2.3)
     ax_price.plot(df_chart.index, df_chart["200MA"], label="200일선", color="#f97316", linestyle="--", linewidth=2.1)
@@ -296,13 +348,12 @@ def _build_feature_figure(name: str, code: str, market: str, current_stage: str,
     ax_vol.grid(True, linestyle=":", alpha=0.4)
     ax_vol.tick_params(axis="x", rotation=20, labelsize=9.5)
 
-    # --- 우측 2단 분리: 주가/30일선 + 30일 이격도 패널 ---
-    right_gs = gs[1].subgridspec(2, 1, height_ratios=[3.2, 1.0], hspace=0.12)
+    # --- 우측 2단 분리: 주가/30일선 + 분리된 30일 이격도 ---
+    right_gs = gs[1].subgridspec(2, 1, height_ratios=[2.7, 1.45], hspace=0.14)
     ax_disp_price = fig.add_subplot(right_gs[0])
 
     last_close = float(df_chart["Close"].iloc[-1])
     last_ma30 = float(df_chart["MA30"].iloc[-1])
-    last_disparity = float(df_chart["Disparity"].iloc[-1])
     last_date_str = df_chart.index[-1].strftime("%Y-%m-%d")
 
     ax_disp_price.plot(df_chart.index, df_chart["Close"], color="black", linewidth=2.1, label=f"주가 ({last_close:,.0f})")
@@ -320,32 +371,82 @@ def _build_feature_figure(name: str, code: str, market: str, current_stage: str,
     ax_disp_price.tick_params(axis="x", labelbottom=False)
     ax_disp_price.margins(x=0.02, y=0.12)
     ax_disp_price.set_title(
-        f"30일 이격도 분석 ({last_date_str}) | 현재 이격도: {last_disparity:.1f}%",
+        f"30일 이격도 분석 ({last_date_str})",
         fontsize=13.5,
         fontweight="bold",
         pad=14,
     )
 
-    # 우측 하단: 분리된 30일 이격도 차트
+    # 우측 하단: 분리된 30일 이격도 차트 + 범례(현재/평균/이전고점거리/이전저점거리)
     ax_disp = fig.add_subplot(right_gs[1], sharex=ax_disp_price)
     disp_series = pd.to_numeric(df_chart["Disparity"], errors="coerce").dropna()
+
+    curr_disp = disp_stats["curr_disp"]
+    mean_disp = disp_stats["mean_disp"]
+    prev_high = disp_stats["prev_high"]
+    prev_low = disp_stats["prev_low"]
+    gap_high = disp_stats["gap_from_high_pt"]
+    gap_low = disp_stats["gap_from_low_pt"]
+    prox_pct = disp_stats["high_proximity_pct"]
+
     dis_offset = disp_series - 100.0
     bar_colors = ["#f97316" if v >= 0 else "#3b82f6" for v in dis_offset]
 
-    ax_disp.bar(disp_series.index, dis_offset, bottom=100.0, color=bar_colors, alpha=0.35, width=1.2)
-    ax_disp.plot(disp_series.index, disp_series.values, color="darkgoldenrod", linewidth=1.9, label="30일 이격도")
-    ax_disp.axhline(100.0, color="crimson", linestyle="-", alpha=0.8, linewidth=1.2)
+    ax_disp.bar(disp_series.index, dis_offset, bottom=100.0, color=bar_colors, alpha=0.25, width=1.2)
+    ax_disp.plot(
+        disp_series.index,
+        disp_series.values,
+        color="darkgoldenrod",
+        linewidth=1.9,
+        label=f"현재 이격도: {curr_disp:.1f}% (고점위치 {prox_pct:.0f}%)",
+    )
+    ax_disp.axhline(100.0, color="crimson", linestyle="-", alpha=0.65, linewidth=1.1, label="기준선 (100%)")
+
+    if pd.notna(mean_disp):
+        ax_disp.axhline(
+            mean_disp,
+            color="#0ea5e9",
+            linestyle="--",
+            linewidth=1.4,
+            alpha=0.9,
+            label=f"평균 이격도: {mean_disp:.1f}%",
+        )
+    if pd.notna(prev_high) and pd.notna(gap_high):
+        ax_disp.axhline(
+            prev_high,
+            color="#dc2626",
+            linestyle=":",
+            linewidth=1.3,
+            alpha=0.85,
+            label=f"이전 고점: {prev_high:.1f}% (차이 {gap_high:+.1f}%p · 매도주의)",
+        )
+    if pd.notna(prev_low) and pd.notna(gap_low):
+        ax_disp.axhline(
+            prev_low,
+            color="#16a34a",
+            linestyle=":",
+            linewidth=1.3,
+            alpha=0.85,
+            label=f"이전 저점: {prev_low:.1f}% (차이 {gap_low:+.1f}%p · 매수관심)",
+        )
 
     if not disp_series.empty:
         d_min = float(disp_series.min())
         d_max = float(disp_series.max())
         d_span = max(d_max - d_min, 6.0)
-        ax_disp.set_ylim(min(d_min - d_span * 0.15, 95.0), max(d_max + d_span * 0.15, 105.0))
+        ax_disp.set_ylim(min(d_min - d_span * 0.16, 95.0), max(d_max + d_span * 0.18, 105.0))
 
     ax_disp.set_ylabel("이격도 (%)", color="darkgoldenrod", fontsize=11)
     ax_disp.grid(True, linestyle=":", alpha=0.4)
     ax_disp.tick_params(axis="x", rotation=20, labelsize=9.5)
     ax_disp.tick_params(axis="y", labelsize=9, colors="darkgoldenrod")
+    ax_disp.legend(
+        loc="upper left",
+        bbox_to_anchor=(0.0, 1.0),
+        ncol=2,
+        fontsize=8.8,
+        framealpha=0.92,
+    )
 
     fig.suptitle(f"{name} ({code}) 기업 특징 및 이격도 분석", fontsize=16, fontweight="bold", y=0.99)
     fig.tight_layout(rect=[0.01, 0.01, 0.99, 0.94])
@@ -360,7 +461,7 @@ def render():
     with col_head:
         st.markdown("## 📊 기업별 특징 및 30일 이격도 분석")
         st.caption(
-            f"여러 기업명 또는 6자리 종목코드 동시 입력 가능 (쉼표·줄바꿈 구분) | 200일선 Stage · 거래량 급증 · 30일 이격도 | 조회 시각: {run_timestamp}"
+            f"여러 기업명 또는 6자리 종목코드 동시 입력 가능 (쉼표·줄바꿈 구분) | 200일선 Stage · 거래량 급증 · 30일 이격도 고점/저점/평균 | 조회 시각: {run_timestamp}"
         )
     with col_refresh:
         if st.button("🔄 데이터 새로고침", use_container_width=True, key="refresh_company_features"):
@@ -410,7 +511,7 @@ def render():
     }
 
     rows_summary: list[dict] = []
-    chart_payloads: list[tuple[str, str, str, str, pd.DataFrame]] = []
+    chart_payloads: list[tuple[str, str, str, str, pd.DataFrame, dict[str, float]]] = []
     failed_fetch: list[str] = []
 
     with st.spinner(f"총 {len(resolved_list)}개 기업의 주가·이동평균·이격도 데이터를 계산하는 중입니다..."):
@@ -422,11 +523,11 @@ def render():
 
             stage_num = get_current_stage(df_chart)
             current_stage = stage_text_map.get(stage_num, "판단불가")
+            disp_stats = _compute_disparity_stats(df_chart["Disparity"])
 
             last_close = float(df_chart["Close"].iloc[-1])
             last_ma30 = float(df_chart["MA30"].iloc[-1])
             last_ma200 = float(df_chart["200MA"].iloc[-1])
-            last_disparity = float(df_chart["Disparity"].iloc[-1])
             last_vol = float(df_chart["Volume"].iloc[-1])
             last_vol_avg = float(df_chart["Vol_1M_Avg"].iloc[-1]) if pd.notna(df_chart["Vol_1M_Avg"].iloc[-1]) else np.nan
             vol_ratio = (last_vol / last_vol_avg) if (pd.notna(last_vol_avg) and last_vol_avg > 0) else np.nan
@@ -437,13 +538,26 @@ def render():
                 "시장": market,
                 "Stage": current_stage,
                 "현재가(원)": f"{last_close:,.0f}",
-                "30일선(원)": f"{last_ma30:,.0f}",
-                "30일 이격도(%)": f"{last_disparity:.1f}%",
-                "200일선(원)": f"{last_ma200:,.0f}",
-                "200일선 괴리율(%)": f"{((last_close - last_ma200) / last_ma200 * 100.0):+.2f}%",
-                "거래량 배수(vs 20일평균)": f"{vol_ratio:.2f}x" if pd.notna(vol_ratio) else "-",
+                "30일 이격도(%)": f"{disp_stats['curr_disp']:.1f}%" if pd.notna(disp_stats["curr_disp"]) else "-",
+                "평균 이격도(%)": f"{disp_stats['mean_disp']:.1f}%" if pd.notna(disp_stats["mean_disp"]) else "-",
+                "이전 고점(차이)": (
+                    f"{disp_stats['prev_high']:.1f}% ({disp_stats['gap_from_high_pt']:+.1f}%p)"
+                    if pd.notna(disp_stats["prev_high"])
+                    else "-"
+                ),
+                "이전 저점(차이)": (
+                    f"{disp_stats['prev_low']:.1f}% ({disp_stats['gap_from_low_pt']:+.1f}%p)"
+                    if pd.notna(disp_stats["prev_low"])
+                    else "-"
+                ),
+                "고점 위치(%)": (
+                    f"{disp_stats['high_proximity_pct']:.0f}%"
+                    if pd.notna(disp_stats["high_proximity_pct"])
+                    else "-"
+                ),
+                "거래량 배수": f"{vol_ratio:.2f}x" if pd.notna(vol_ratio) else "-",
             })
-            chart_payloads.append((name, code, market, current_stage, df_chart))
+            chart_payloads.append((name, code, market, current_stage, df_chart, disp_stats))
 
     if failed_fetch:
         st.warning(f"주가 데이터가 부족하거나 조회되지 않은 종목: {', '.join(failed_fetch)}")
@@ -452,11 +566,11 @@ def render():
         st.error("차트를 표시할 수 있는 유효한 기업 데이터가 없습니다.")
         return
 
-    st.markdown(f"### 📋 기업별 특징 요약 (총 {len(chart_payloads)}개 기업)")
+    st.markdown(f"### 📋 기업별 특징 및 이격도 위치 요약 (총 {len(chart_payloads)}개 기업)")
     st.dataframe(pd.DataFrame(rows_summary), use_container_width=True, hide_index=True)
     st.markdown("---")
 
-    for name, code, market, current_stage, df_chart in chart_payloads:
-        fig = _build_feature_figure(name, code, market, current_stage, df_chart)
+    for name, code, market, current_stage, df_chart, disp_stats in chart_payloads:
+        fig = _build_feature_figure(name, code, market, current_stage, df_chart, disp_stats)
         st.pyplot(fig, use_container_width=True)
         plt.close(fig)
