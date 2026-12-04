@@ -23,6 +23,21 @@ HEADERS = {
     "Referer": "https://m.stock.naver.com/",
 }
 
+STAGE_TEXT_MAP: dict[int, str] = {
+    1: "Stage 1 (축적)",
+    2: "Stage 2 (상승)",
+    3: "Stage 3 (분산)",
+    4: "Stage 4 (하락)",
+}
+
+STAGE_VISUAL_STYLE: dict[int, dict[str, str]] = {
+    1: {"color": "#10b981", "short": "S1"},
+    2: {"color": "#22c55e", "short": "S2"},
+    3: {"color": "#f59e0b", "short": "S3"},
+    4: {"color": "#ef4444", "short": "S4"},
+    0: {"color": "#94a3b8", "short": "N/A"},
+}
+
 FALLBACK_KR_STOCKS: list[dict[str, str]] = [
     {"Code": "005930", "Name": "삼성전자", "Market": "KOSPI"},
     {"Code": "000660", "Name": "SK하이닉스", "Market": "KOSPI"},
@@ -182,25 +197,95 @@ def _parse_company_queries(raw_text: str) -> list[str]:
     return cleaned
 
 
+def _classify_daily_stage_sequence(close_series: pd.Series, ma200_series: pd.Series) -> pd.Series:
+    """
+    스탠 와인스타인 4단계 순환 논리에 따른 일봉(200일선) 시계열 단계 판별:
+    - 명확한 상승 추세(종가 >= 200일선 & 20거래일[4주] 이평선 기울기 > +0.15%) -> Stage 2 (상승)
+    - 명확한 하락 추세(종가 < 200일선 & 20거래일[4주] 이평선 기울기 < -0.15%) -> Stage 4 (하락)
+    - 200일선이 평평해지거나 주가·이평선이 교차하는 횡보 구간:
+      * 직전 추세가 Stage 2(상승)였으면 -> Stage 3 (분산)
+      * 직전 추세가 Stage 4(하락)였으면 -> Stage 1 (축적)
+    """
+    closes = pd.to_numeric(close_series, errors="coerce").to_numpy(dtype=float)
+    mas = pd.to_numeric(ma200_series, errors="coerce").to_numpy(dtype=float)
+    stages: list[int] = []
+    prev_trend: int | None = None  # 2 또는 4
+
+    for i in range(len(closes)):
+        c_val = closes[i]
+        m_val = mas[i]
+        prev_idx = max(0, i - 20)
+        prev_m = mas[prev_idx]
+
+        if not (np.isfinite(c_val) and np.isfinite(m_val) and np.isfinite(prev_m)) or m_val <= 0:
+            stages.append(0)
+            continue
+
+        ma_slope_pct = ((m_val - prev_m) / prev_m * 100.0) if prev_m > 0 else 0.0
+
+        if c_val >= m_val and ma_slope_pct > 0.15:
+            stage = 2
+            prev_trend = 2
+        elif c_val < m_val and ma_slope_pct < -0.15:
+            stage = 4
+            prev_trend = 4
+        else:
+            if prev_trend == 2:
+                stage = 3
+            elif prev_trend == 4:
+                stage = 1
+            else:
+                stage = 3 if c_val >= m_val else 1
+
+        stages.append(stage)
+
+    return pd.Series(stages, index=close_series.index, dtype=int)
+
+
 def get_current_stage(df: pd.DataFrame) -> int:
-    """200일선 및 현재가 기준 Stage 판단 (1: 축적, 2: 상승, 3: 분산, 4: 하락)"""
-    if len(df) < 200:
+    """200일선 추세 및 직전 추세 순환 기준 현재 Stage 반환 (1: 축적, 2: 상승, 3: 분산, 4: 하락)"""
+    if df.empty or "Close" not in df.columns or "200MA" not in df.columns:
         return 0
     try:
-        ma = float(df["200MA"].iloc[-1])
-        price = float(df["Close"].iloc[-1])
-        if pd.isna(ma) or pd.isna(price) or ma <= 0:
-            return 0
-        if price > ma * 1.08:
-            return 2
-        elif price > ma * 0.97:
-            return 3
-        elif price < ma * 0.92:
-            return 4
-        else:
-            return 1
+        if "Stage" in df.columns:
+            valid_stages = pd.to_numeric(df["Stage"], errors="coerce").dropna()
+            if not valid_stages.empty:
+                return int(valid_stages.iloc[-1])
+
+        stage_seq = _classify_daily_stage_sequence(df["Close"], df["200MA"])
+        return int(stage_seq.iloc[-1]) if not stage_seq.empty else 0
     except Exception:
         return 0
+
+
+def _build_stage_blocks(index: pd.DatetimeIndex, stages: list[int]) -> list[dict]:
+    """연속된 동일 Stage 구간(블록) 목록 생성"""
+    blocks: list[dict] = []
+    if len(index) == 0 or not stages:
+        return blocks
+
+    start_idx = 0
+    cur_stage = stages[0]
+    for i in range(1, len(stages)):
+        if stages[i] != cur_stage:
+            blocks.append({
+                "stage": cur_stage,
+                "start_idx": start_idx,
+                "end_idx": i - 1,
+                "start_date": index[start_idx],
+                "end_date": index[i - 1],
+            })
+            start_idx = i
+            cur_stage = stages[i]
+
+    blocks.append({
+        "stage": cur_stage,
+        "start_idx": start_idx,
+        "end_idx": len(stages) - 1,
+        "start_date": index[start_idx],
+        "end_date": index[len(stages) - 1],
+    })
+    return blocks
 
 
 def _compute_disparity_stats(disp_series: pd.Series) -> dict[str, float]:
@@ -250,7 +335,7 @@ def _compute_disparity_stats(disp_series: pd.Series) -> dict[str, float]:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_company_feature_df(code: str, market: str) -> pd.DataFrame:
-    """개별 기업 일봉 OHLCV 및 기술지표(200MA, MA30, Disparity, Vol_1M_Avg) 조회"""
+    """개별 기업 일봉 OHLCV 및 기술지표(200MA, Stage, MA30, Disparity, Vol_1M_Avg) 조회"""
     end_date = datetime.now(KST).replace(tzinfo=None)
     start_date = end_date - timedelta(days=365 * 3 + 250)
     chart_start = end_date - timedelta(days=int(365 * 2.5))
@@ -288,6 +373,8 @@ def _fetch_company_feature_df(code: str, market: str) -> pd.DataFrame:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
     df["200MA"] = df["Close"].rolling(200).mean()
+    # 전체 히스토리에서 먼저 순환 단계를 판별해 차트 시작 시점의 직전 추세(Stage 2 / Stage 4) 연속성 보장
+    df["Stage"] = _classify_daily_stage_sequence(df["Close"], df["200MA"])
     df["MA30"] = df["Close"].rolling(30).mean()
     df["Disparity"] = (df["Close"] / df["MA30"].replace(0.0, np.nan)) * 100.0
 
@@ -314,7 +401,7 @@ def _build_feature_figure(
     disp_stats: dict[str, float],
 ) -> plt.Figure:
     """
-    좌측: [상단] 종가 & 200일선 / [하단] 거래량(20일 평균 2배 이상 강조) + 날짜
+    좌측: [상단] 종가 & 200일선 (Stage 1~4 구간 음영·라벨) / [하단] 거래량(20일 평균 2배 이상 강조) + 날짜
     우측: [상단] 주가 & 30일선 / [하단] 이격도 차트 -> 투명 범례(103% 상향 조정) -> 날짜 순 배치
     """
     _configure_matplotlib_korean_font()
@@ -325,6 +412,31 @@ def _build_feature_figure(
     # --- 좌측 2단 분리: 가격/200일선 + 거래량 ---
     left_gs = gs[0].subgridspec(2, 1, height_ratios=[3.2, 1.2], hspace=0.14)
     ax_price = fig.add_subplot(left_gs[0])
+
+    # Stage 1~4 배경 구간 음영 및 상단 라벨
+    if "Stage" in df_chart.columns:
+        stage_list = pd.to_numeric(df_chart["Stage"], errors="coerce").fillna(0).astype(int).tolist()
+        blocks = _build_stage_blocks(df_chart.index, stage_list)
+        for blk in blocks:
+            st_num = blk["stage"]
+            style = STAGE_VISUAL_STYLE.get(st_num, STAGE_VISUAL_STYLE[0])
+            x0 = blk["start_date"]
+            x1 = blk["end_date"]
+            span_days = blk["end_idx"] - blk["start_idx"] + 1
+            ax_price.axvspan(x0, x1, color=style["color"], alpha=0.09, lw=0)
+            if span_days >= 15 and st_num in (1, 2, 3, 4):
+                mid_dt = x0 + (x1 - x0) / 2
+                ax_price.annotate(
+                    style["short"],
+                    xy=(mid_dt, 0.985),
+                    xycoords=("data", "axes fraction"),
+                    ha="center",
+                    va="top",
+                    fontsize=9,
+                    fontweight="bold",
+                    color=style["color"],
+                )
+
     ax_price.plot(df_chart.index, df_chart["Close"], label="종가", color="#1f4e9c", linewidth=2.3)
     ax_price.plot(df_chart.index, df_chart["200MA"], label="200일선", color="#f97316", linestyle="--", linewidth=2.1)
     ax_price.set_title(
@@ -516,13 +628,6 @@ def render():
     if not resolved_list:
         return
 
-    stage_text_map = {
-        1: "Stage 1 (축적)",
-        2: "Stage 2 (상승)",
-        3: "Stage 3 (분산)",
-        4: "Stage 4 (하락)",
-    }
-
     rows_summary: list[dict] = []
     chart_payloads: list[tuple[str, str, str, str, pd.DataFrame, dict[str, float]]] = []
     failed_fetch: list[str] = []
@@ -535,7 +640,7 @@ def render():
                 continue
 
             stage_num = get_current_stage(df_chart)
-            current_stage = stage_text_map.get(stage_num, "판단불가")
+            current_stage = STAGE_TEXT_MAP.get(stage_num, "판단불가")
             disp_stats = _compute_disparity_stats(df_chart["Disparity"])
 
             last_close = float(df_chart["Close"].iloc[-1])
