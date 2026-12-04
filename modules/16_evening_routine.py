@@ -380,7 +380,6 @@ def _analyze_single_stock(
     stage_series = stage_full.loc[mask_2y]
     stage_blocks = _build_stage_blocks(s_weekly, stage_series.tolist())
 
-    # 정규화 주봉 지수 (직전 주봉 대비 등락률 기반 섹터 지수 산출용)
     norm_weekly = (s_weekly / float(s_weekly.iloc[0])) * 100.0 if float(s_weekly.iloc[0]) > 0 else s_weekly.copy()
 
     curr_stage = str(stage_series.iloc[-1])
@@ -555,8 +554,12 @@ def _compute_sector_rrg_points(
     return rrg_list
 
 
-def _build_rrg_figure(rrg_items: list[dict], selected_sectors: list[str]) -> go.Figure:
-    """Stage2Stocks RRG 기준 4사분면(Leading/Weakening/Lagging/Improving) 및 주간 Trail 차트 생성"""
+def _build_rrg_figure(
+    rrg_items: list[dict],
+    selected_sectors: list[str],
+    trail_weeks: int,
+) -> go.Figure:
+    """Stage2Stocks RRG 기준 4사분면(Leading/Weakening/Lagging/Improving) 및 전체 섹터 동일 주수 Trail 차트"""
     active_items = [it for it in rrg_items if it["sector"] in selected_sectors] if selected_sectors else rrg_items
 
     all_x = [100.0]
@@ -572,7 +575,6 @@ def _build_rrg_figure(rrg_items: list[dict], selected_sectors: list[str]) -> go.
 
     fig = go.Figure()
 
-    # 4사분면 배경 음영 (시계방향: Improving -> Leading -> Weakening -> Lagging)
     fig.add_shape(type="rect", x0=100.0, x1=x_max, y0=100.0, y1=y_max, fillcolor="rgba(34, 197, 94, 0.09)", line_width=0, layer="below")
     fig.add_shape(type="rect", x0=100.0, x1=x_max, y0=y_min, y1=100.0, fillcolor="rgba(245, 158, 11, 0.09)", line_width=0, layer="below")
     fig.add_shape(type="rect", x0=x_min, x1=100.0, y0=y_min, y1=100.0, fillcolor="rgba(239, 68, 68, 0.09)", line_width=0, layer="below")
@@ -596,17 +598,17 @@ def _build_rrg_figure(rrg_items: list[dict], selected_sectors: list[str]) -> go.
         if len(tx) >= 2:
             fig.add_trace(
                 go.Scatter(
-                    x=tx[:-1],
-                    y=ty[:-1],
+                    x=tx,
+                    y=ty,
                     mode="lines+markers",
-                    name=f"{it['sector']} (궤적)",
+                    name=f"{it['sector']} ({trail_weeks}주 궤적)",
                     legendgroup=it["sector"],
                     showlegend=False,
                     line=dict(color=color, width=1.8),
                     marker=dict(size=5, color=color, opacity=0.65),
-                    customdata=tdates[:-1],
+                    customdata=tdates,
                     hovertemplate=(
-                        f"<b>{it['sector']}</b> (과거 주봉: %{{customdata}})<br>"
+                        f"<b>{it['sector']}</b> (주봉: %{{customdata}})<br>"
                         "RS-Ratio: %{x:.2f} | RS-Momentum: %{y:.2f}<extra></extra>"
                     ),
                 )
@@ -628,9 +630,9 @@ def _build_rrg_figure(rrg_items: list[dict], selected_sectors: list[str]) -> go.
                     color=color,
                     line=dict(color="#ffffff", width=1.5),
                 ),
-                customdata=[[tdates[-1], it["quadrant"], it["stage2_pct"], it["stock_count"]]],
+                customdata=[[tdates[-1], it["quadrant"], it["stage2_pct"], it["stock_count"], trail_weeks]],
                 hovertemplate=(
-                    f"<b>{it['sector']}</b> (기준: %{{customdata[0]}})<br>"
+                    f"<b>{it['sector']}</b> (기준: %{{customdata[0]}} · 궤적 %{{customdata[4]}}주)<br>"
                     "사분면: %{customdata[1]}<br>"
                     "RS-Ratio: %{x:.2f} | RS-Momentum: %{y:.2f}<br>"
                     "2단계 종목 비중: %{customdata[2]:.1f}% (%{customdata[3]}개)<extra></extra>"
@@ -641,7 +643,7 @@ def _build_rrg_figure(rrg_items: list[dict], selected_sectors: list[str]) -> go.
     fig.update_layout(
         title=dict(
             text=(
-                "<b>섹터 순환매 RRG 차트 (Relative Rotation Graph)</b><br>"
+                f"<b>섹터 순환매 RRG 차트 (전체 섹터 {trail_weeks}주 궤적 동일 적용)</b><br>"
                 "<span style='font-size:11.5px; color:#94a3b8;'>"
                 "가로축: RS-Ratio (100=시장 상대강도) | 세로축: RS-Momentum (100=상대강도 변화율) | 점 크기: 2단계 종목 비중"
                 "</span>"
@@ -1045,7 +1047,7 @@ def render():
         col_rrg1, col_rrg2 = st.columns([3, 7])
         with col_rrg1:
             trail_weeks = st.slider(
-                "궤적(Trail) 표시 주수",
+                "궤적(Trail) 표시 주수 (모든 섹터 동일 적용)",
                 min_value=4,
                 max_value=12,
                 value=8,
@@ -1056,15 +1058,15 @@ def render():
         all_rrg_sectors = [it["sector"] for it in rrg_items]
         with col_rrg2:
             selected_rrg_sectors = st.multiselect(
-                "RRG 차트에 표시할 섹터 선택 (비워두면 전체 섹터 표시)",
+                "RRG 차트에 표시할 섹터 선택 (전체 섹터가 기본 적용되며, 선택 시 해당 섹터만 표시)",
                 options=all_rrg_sectors,
-                default=all_rrg_sectors[: min(6, len(all_rrg_sectors))],
+                default=all_rrg_sectors,
                 key="routine_tab2_rrg_sectors",
             )
 
         if rrg_items:
             st.plotly_chart(
-                _build_rrg_figure(rrg_items, selected_rrg_sectors),
+                _build_rrg_figure(rrg_items, selected_rrg_sectors, trail_weeks=trail_weeks),
                 use_container_width=True,
                 key="routine_tab2_rrg_chart",
             )
