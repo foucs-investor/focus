@@ -687,7 +687,7 @@ def _prepare_company_item(
 
 
 def _render_company_header(item: dict, override_payload: dict | None = None) -> None:
-    """개별 기업 카드 상단 헤더 배너 렌더링"""
+    """개별 기업 카드 상단 헤더 배너 렌더링 (한 줄 HTML로 마크다운 파싱 오류 방지)"""
     safe_name = item["name"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_mkt = item["market"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_bench = item["benchmark"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -696,69 +696,37 @@ def _render_company_header(item: dict, override_payload: dict | None = None) -> 
         safe_stage = str(override_payload["stage"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         stage_color = override_payload["stage_color"]
         show_breakout = bool(override_payload.get("is_breakout", False))
-        tf_badge = """
-        <span style="
-          background-color: #0284c7;
-          color: #ffffff;
-          padding: 2px 7px;
-          border-radius: 10px;
-          font-size: 11px;
-          font-weight: 700;
-          flex-shrink: 0;
-          margin-left: 6px;
-        ">일봉 · 200일선</span>
-        """
+        tf_badge = (
+            '<span style="background-color: #0284c7; color: #ffffff; padding: 2px 7px; '
+            'border-radius: 10px; font-size: 11px; font-weight: 700; flex-shrink: 0; '
+            'margin-left: 6px;">일봉 · 200일선</span>'
+        )
     else:
         safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         stage_color = item["stage_color"]
         show_breakout = bool(item.get("is_breakout", False))
         tf_badge = ""
 
-    breakout_badge = ""
-    if show_breakout:
-        breakout_badge = """
-        <span style="
-          background-color: #f59e0b;
-          color: #0f172a;
-          padding: 2px 8px;
-          border-radius: 10px;
-          font-size: 11px;
-          font-weight: 800;
-          flex-shrink: 0;
-          margin-left: 8px;
-        ">돌파</span>
-        """
+    breakout_badge = (
+        '<span style="background-color: #f59e0b; color: #0f172a; padding: 2px 8px; '
+        'border-radius: 10px; font-size: 11px; font-weight: 800; flex-shrink: 0; '
+        'margin-left: 8px;">돌파</span>'
+        if show_breakout
+        else ""
+    )
 
-    html = f"""
-    <div style="
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      background-color: #1e293b;
-      border-left: 5px solid {stage_color};
-      padding: 9px 14px;
-      border-radius: 8px;
-      margin-bottom: 6px;
-    ">
-      <div style="display: flex; align-items: center; flex-wrap: wrap;">
-        <span style="color: #f8fafc; font-weight: 700; font-size: 14px;">
-          [{safe_mkt} · vs {safe_bench}] {safe_name} ({item['code']})
-        </span>
-        {tf_badge}
-        {breakout_badge}
-      </div>
-      <span style="
-        background-color: {stage_color};
-        color: #ffffff;
-        padding: 2px 10px;
-        border-radius: 12px;
-        font-size: 12px;
-        font-weight: 700;
-        flex-shrink: 0;
-        margin-left: 8px;
-      ">{safe_stage}</span>
-    </div>
-    """
+    html = (
+        f'<div style="display: flex; justify-content: space-between; align-items: center; '
+        f'background-color: #1e293b; border-left: 5px solid {stage_color}; padding: 9px 14px; '
+        f'border-radius: 8px; margin-bottom: 6px;">'
+        f'<div style="display: flex; align-items: center; flex-wrap: wrap;">'
+        f'<span style="color: #f8fafc; font-weight: 700; font-size: 14px;">'
+        f"[{safe_mkt} · vs {safe_bench}] {safe_name} ({item['code']})</span>"
+        f"{tf_badge}{breakout_badge}</div>"
+        f'<span style="background-color: {stage_color}; color: #ffffff; padding: 2px 10px; '
+        f'border-radius: 12px; font-size: 12px; font-weight: 700; flex-shrink: 0; '
+        f'margin-left: 8px;">{safe_stage}</span></div>'
+    )
     st.markdown(html, unsafe_allow_html=True)
 
 
@@ -1372,11 +1340,6 @@ def render():
             index=0,
             key="company_rs_sort_option",
         )
-        show_daily_chart = st.checkbox(
-            "일봉 차트 추가 표시 (200일선)",
-            value=False,
-            key="company_rs_daily_200ma_checkbox",
-        )
 
     queries = _parse_company_queries(raw_companies)
     if not queries:
@@ -1495,7 +1458,7 @@ def render():
 
     st.markdown("---")
 
-    # 한 행에 2개 기업 차트씩 나란히 배치 (체크 시 각 기업 주봉 차트 아래에 일봉 200일선 차트 추가)
+    # 한 행에 2개 기업 차트씩 나란히 배치 (각 기업 주봉 차트별 체크박스로 일봉 200일선 차트 추가 표시)
     for i in range(0, len(items), 2):
         cols = st.columns(2)
         for col_idx in range(2):
@@ -1509,7 +1472,13 @@ def render():
                 fig_weekly = _build_plotly_chart(item, daily_payload=None)
                 st.plotly_chart(fig_weekly, use_container_width=True, key=f"company_rs_chart_{item['code']}_{item_idx}")
 
-                if show_daily_chart:
+                show_item_daily = st.checkbox(
+                    f"{item['name']} 일봉 차트 추가 (200일선)",
+                    value=False,
+                    key=f"company_rs_daily_chk_{item['code']}_{item_idx}",
+                )
+
+                if show_item_daily:
                     daily_payload = item.get("daily_200ma")
                     if daily_payload is not None:
                         _render_company_header(item, override_payload=daily_payload)
