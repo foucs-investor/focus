@@ -61,6 +61,14 @@ RRG_PALETTE: list[str] = [
     "#4ade80",
 ]
 
+RRG_QUADRANT_OPTIONS: list[str] = [
+    "전체 사분면",
+    "Leading (주도)",
+    "Weakening (둔화)",
+    "Improving (개선)",
+    "Lagging (약세)",
+]
+
 
 def _normalize_market_label(raw_market: str) -> str:
     """시장 구분 문자열 정규화"""
@@ -369,6 +377,9 @@ def _analyze_single_stock(
     mrs_full = _compute_mansfield_rs(s_weekly_full, bench_daily)
     stage_full = pd.Series(_classify_stage_sequence(s_weekly_full, ma30_full), index=s_weekly_full.index, dtype=str)
 
+    # 주간 수익률 기반 섹터 지수 합성을 위한 시계열 보관
+    weekly_ret = s_weekly_full.pct_change().replace([np.inf, -np.inf], np.nan).fillna(0.0)
+
     chart_cutoff = s_weekly_full.index.max() - pd.DateOffset(years=2)
     mask_2y = s_weekly_full.index >= chart_cutoff
     if mask_2y.sum() < 8:
@@ -379,8 +390,6 @@ def _analyze_single_stock(
     mrs = mrs_full.loc[mask_2y]
     stage_series = stage_full.loc[mask_2y]
     stage_blocks = _build_stage_blocks(s_weekly, stage_series.tolist())
-
-    norm_weekly = (s_weekly / float(s_weekly.iloc[0])) * 100.0 if float(s_weekly.iloc[0]) > 0 else s_weekly.copy()
 
     curr_stage = str(stage_series.iloc[-1])
     prev_stage = str(stage_series.iloc[-2]) if len(stage_series) >= 2 else curr_stage
@@ -456,7 +465,7 @@ def _analyze_single_stock(
         "entered_stage2": entered_stage2,
         "exited_stage2_bad": exited_stage2_bad,
         "weekly_close": s_weekly,
-        "norm_weekly": norm_weekly,
+        "weekly_ret": weekly_ret,
         "ma30": ma30,
         "mrs": mrs,
         "stage_series": stage_series,
@@ -478,17 +487,17 @@ def _classify_rrg_quadrant(rs_ratio: float, rs_momentum: float) -> str:
 def _compute_sector_rrg_points(
     sector_groups: dict[str, list[dict]],
     kospi_daily: pd.Series,
+    kosdaq_daily: pd.Series,
     trail_weeks: int = 8,
 ) -> list[dict]:
     """
-    업로드 종목의 섹터별 주봉 지수 대비 벤치마크(KOSPI) 상대강도(RS-Ratio) 및
-    모멘텀(RS-Momentum) 시계열 계산 (100 = 기준선)
+    업로드 종목의 섹터별 주간 수익률 기반 섹터 지수를 구성하고,
+    벤치마크 대비 상대강도(RS-Ratio)와 상대강도 변화 모멘텀(RS-Momentum)을 100 기준으로 산출
     """
-    if kospi_daily is None or kospi_daily.empty:
-        return []
+    bench_k = pd.to_numeric(kospi_daily, errors="coerce").ffill().bfill().resample("W-FRI").last().dropna()
+    bench_q = pd.to_numeric(kosdaq_daily, errors="coerce").ffill().bfill().resample("W-FRI").last().dropna()
 
-    bench_weekly = pd.to_numeric(kospi_daily, errors="coerce").ffill().bfill().resample("W-FRI").last().dropna()
-    if len(bench_weekly) < 20:
+    if bench_k.empty and bench_q.empty:
         return []
 
     rrg_list: list[dict] = []
@@ -496,35 +505,50 @@ def _compute_sector_rrg_points(
         if not grp:
             continue
 
-        norm_df = pd.DataFrame({
-            f"{it['code']}_{idx}": it["norm_weekly"]
-            for idx, it in enumerate(grp)
-            if isinstance(it.get("norm_weekly"), pd.Series) and not it["norm_weekly"].empty
-        })
-        if norm_df.empty:
+        ret_series_map: dict[str, pd.Series] = {}
+        kosdaq_share = np.mean([1.0 if _is_kosdaq_market(it["market"]) else 0.0 for it in grp])
+
+        for idx, it in enumerate(grp):
+            wr = it.get("weekly_ret")
+            if isinstance(wr, pd.Series) and len(wr) >= 16:
+                ret_series_map[f"{it['code']}_{idx}"] = wr
+
+        if not ret_series_map:
             continue
 
-        sec_weekly = norm_df.ffill().mean(axis=1).dropna()
-        if len(sec_weekly) < 16:
-            continue
+        ret_df = pd.DataFrame(ret_series_map).fillna(0.0).sort_index()
+        sec_mean_ret = ret_df.mean(axis=1).clip(-0.35, 0.35)
+        sec_index = (1.0 + sec_mean_ret).cumprod() * 100.0
 
-        common_idx = sec_weekly.index.intersection(bench_weekly.index)
-        if len(common_idx) < 16:
-            common_idx = sec_weekly.index.union(bench_weekly.index).sort_values()
+        # 섹터 내 시장 구성에 따라 KOSPI/KOSDAQ 벤치마크 지수 조합
+        if not bench_k.empty and not bench_q.empty:
+            common_b = bench_k.index.union(bench_q.index).sort_values()
+            bk_re = bench_k.reindex(common_b).ffill().bfill()
+            bq_re = bench_q.reindex(common_b).ffill().bfill()
+            bk_norm = (bk_re / float(bk_re.iloc[0])) * 100.0
+            bq_norm = (bq_re / float(bq_re.iloc[0])) * 100.0
+            bench_series = (1.0 - kosdaq_share) * bk_norm + kosdaq_share * bq_norm
+        elif not bench_k.empty:
+            bench_series = (bench_k / float(bench_k.iloc[0])) * 100.0
+        else:
+            bench_series = (bench_q / float(bench_q.iloc[0])) * 100.0
 
-        s_aligned = sec_weekly.reindex(common_idx).ffill().bfill()
-        b_aligned = bench_weekly.reindex(common_idx).ffill().bfill()
+        common_idx = sec_index.index.intersection(bench_series.index)
+        if len(common_idx) < 20:
+            common_idx = sec_index.index.union(bench_series.index).sort_values()
 
-        raw_rs = (s_aligned / b_aligned.replace(0.0, np.nan)) * 100.0
-        raw_rs = raw_rs.replace([np.inf, -np.inf], np.nan).ffill().bfill()
+        s_sec = sec_index.reindex(common_idx).ffill().bfill()
+        s_bnch = bench_series.reindex(common_idx).ffill().bfill().replace(0.0, np.nan)
 
-        rs_smooth = raw_rs.ewm(span=8, adjust=False).mean()
-        rs_base = rs_smooth.rolling(window=24, min_periods=6).mean().replace(0.0, np.nan)
-        rs_ratio_series = ((rs_smooth / rs_base) * 100.0).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0)
+        # 상대강도(Relative Strength) 및 52주 기준선 대비 RS-Ratio (100 = 시장 수준)
+        rs_raw = (s_sec / s_bnch).replace([np.inf, -np.inf], np.nan).ffill().bfill()
+        rs_baseline = rs_raw.rolling(window=52, min_periods=12).mean().replace(0.0, np.nan)
+        rs_ratio_series = ((rs_raw / rs_baseline) * 100.0).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0)
 
-        mom_smooth = rs_ratio_series.ewm(span=4, adjust=False).mean()
-        mom_base = mom_smooth.rolling(window=12, min_periods=4).mean().replace(0.0, np.nan)
-        rs_mom_series = ((mom_smooth / mom_base) * 100.0).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0)
+        # RS-Ratio의 4주 변화율(ROC)을 100 중심으로 변환한 RS-Momentum
+        rs_mom_series = (
+            100.0 + ((rs_ratio_series / rs_ratio_series.shift(4).replace(0.0, np.nan)) - 1.0) * 100.0 * 1.5
+        ).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0)
 
         t_len = min(max(2, trail_weeks + 1), len(rs_ratio_series))
         trail_dates = rs_ratio_series.index[-t_len:]
@@ -558,20 +582,21 @@ def _build_rrg_figure(
     rrg_items: list[dict],
     selected_sectors: list[str],
     trail_weeks: int,
+    quadrant_filter: str,
 ) -> go.Figure:
     """Stage2Stocks RRG 기준 4사분면(Leading/Weakening/Lagging/Improving) 및 전체 섹터 동일 주수 Trail 차트"""
     active_items = [it for it in rrg_items if it["sector"] in selected_sectors] if selected_sectors else rrg_items
 
     all_x = [100.0]
     all_y = [100.0]
-    for it in active_items:
+    for it in rrg_items:
         all_x.extend(it["trail_x"])
         all_y.extend(it["trail_y"])
 
-    x_span = max(max(all_x) - 100.0, 100.0 - min(all_x), 2.5)
-    y_span = max(max(all_y) - 100.0, 100.0 - min(all_y), 2.5)
-    x_min, x_max = 100.0 - x_span * 1.2, 100.0 + x_span * 1.2
-    y_min, y_max = 100.0 - y_span * 1.2, 100.0 + y_span * 1.2
+    x_span = max(max(all_x) - 100.0, 100.0 - min(all_x), 2.0)
+    y_span = max(max(all_y) - 100.0, 100.0 - min(all_y), 2.0)
+    x_min, x_max = 100.0 - x_span * 1.18, 100.0 + x_span * 1.18
+    y_min, y_max = 100.0 - y_span * 1.18, 100.0 + y_span * 1.18
 
     fig = go.Figure()
 
@@ -583,10 +608,12 @@ def _build_rrg_figure(
     fig.add_vline(x=100.0, line=dict(color="#94a3b8", width=1.3, dash="dash"))
     fig.add_hline(y=100.0, line=dict(color="#94a3b8", width=1.3, dash="dash"))
 
-    fig.add_annotation(x=x_max - 0.15, y=y_max - 0.12, text="<b>LEADING (주도)</b>", showarrow=False, xanchor="right", yanchor="top", font=dict(size=11, color="#4ade80"))
-    fig.add_annotation(x=x_max - 0.15, y=y_min + 0.12, text="<b>WEAKENING (둔화)</b>", showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=11, color="#fbbf24"))
-    fig.add_annotation(x=x_min + 0.15, y=y_min + 0.12, text="<b>LAGGING (약세)</b>", showarrow=False, xanchor="left", yanchor="bottom", font=dict(size=11, color="#f87171"))
-    fig.add_annotation(x=x_min + 0.15, y=y_max - 0.12, text="<b>IMPROVING (개선)</b>", showarrow=False, xanchor="left", yanchor="top", font=dict(size=11, color="#38bdf8"))
+    x_pad = (x_max - x_min) * 0.02
+    y_pad = (y_max - y_min) * 0.025
+    fig.add_annotation(x=x_max - x_pad, y=y_max - y_pad, text="<b>LEADING (주도)</b>", showarrow=False, xanchor="right", yanchor="top", font=dict(size=11, color="#4ade80"))
+    fig.add_annotation(x=x_max - x_pad, y=y_min + y_pad, text="<b>WEAKENING (둔화)</b>", showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=11, color="#fbbf24"))
+    fig.add_annotation(x=x_min + x_pad, y=y_min + y_pad, text="<b>LAGGING (약세)</b>", showarrow=False, xanchor="left", yanchor="bottom", font=dict(size=11, color="#f87171"))
+    fig.add_annotation(x=x_min + x_pad, y=y_max - y_pad, text="<b>IMPROVING (개선)</b>", showarrow=False, xanchor="left", yanchor="top", font=dict(size=11, color="#38bdf8"))
 
     for idx, it in enumerate(active_items):
         color = RRG_PALETTE[idx % len(RRG_PALETTE)]
@@ -640,12 +667,13 @@ def _build_rrg_figure(
             )
         )
 
+    filter_label = f" · 조건: {quadrant_filter}" if quadrant_filter and quadrant_filter != "전체 사분면" else ""
     fig.update_layout(
         title=dict(
             text=(
-                f"<b>섹터 순환매 RRG 차트 (전체 섹터 {trail_weeks}주 궤적 동일 적용)</b><br>"
+                f"<b>섹터 순환매 RRG 차트 (전체 섹터 {trail_weeks}주 궤적 동일 적용{filter_label})</b><br>"
                 "<span style='font-size:11.5px; color:#94a3b8;'>"
-                "가로축: RS-Ratio (100=시장 상대강도) | 세로축: RS-Momentum (100=상대강도 변화율) | 점 크기: 2단계 종목 비중"
+                "가로축: RS-Ratio (100=52주 상대강도 기준) | 세로축: RS-Momentum (100=상대강도 변화 모멘텀) | 점 크기: 2단계 종목 비중"
                 "</span>"
             ),
             font=dict(size=15, color="#f8fafc"),
@@ -665,7 +693,7 @@ def _build_rrg_figure(
             font=dict(size=10, color="#e2e8f0"),
         ),
         xaxis=dict(
-            title=dict(text="RS-Ratio (상대강도 · 100 = 벤치마크)", font=dict(size=11, color="#cbd5e1")),
+            title=dict(text="RS-Ratio (상대강도 · 100 = 기준)", font=dict(size=11, color="#cbd5e1")),
             range=[x_min, x_max],
             showgrid=True,
             gridcolor="#1e293b",
@@ -1017,7 +1045,7 @@ def render():
 
     # --- 2단계: 섹터 확인 & RRG ---
     with tab2:
-        kospi_daily, _ = _fetch_benchmarks_daily()
+        kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
         sector_rows: list[dict] = []
         for sec_name, grp in sector_groups.items():
             cnt = len(grp)
@@ -1044,44 +1072,71 @@ def render():
 
         st.markdown("---")
         st.markdown("### 🔄 섹터 상대순환 그래프 (RRG · Relative Rotation Graph)")
-        col_rrg1, col_rrg2 = st.columns([3, 7])
+        col_rrg1, col_rrg2, col_rrg3 = st.columns([2.5, 3, 4.5])
         with col_rrg1:
             trail_weeks = st.slider(
-                "궤적(Trail) 표시 주수 (모든 섹터 동일 적용)",
+                "궤적(Trail) 표시 주수 (전체 섹터 동일 적용)",
                 min_value=4,
                 max_value=12,
                 value=8,
                 step=1,
                 key="routine_tab2_rrg_trail",
             )
-        rrg_items = _compute_sector_rrg_points(sector_groups, kospi_daily, trail_weeks=trail_weeks)
-        all_rrg_sectors = [it["sector"] for it in rrg_items]
         with col_rrg2:
+            quadrant_filter = st.selectbox(
+                "RRG 사분면 조건 검색",
+                options=RRG_QUADRANT_OPTIONS,
+                index=0,
+                key="routine_tab2_rrg_quadrant",
+            )
+
+        all_rrg_items = _compute_sector_rrg_points(sector_groups, kospi_daily, kosdaq_daily, trail_weeks=trail_weeks)
+        quad_matched_items = (
+            all_rrg_items
+            if quadrant_filter == "전체 사분면"
+            else [it for it in all_rrg_items if it["quadrant"] == quadrant_filter]
+        )
+        quad_sector_names = [it["sector"] for it in quad_matched_items]
+
+        with col_rrg3:
             selected_rrg_sectors = st.multiselect(
-                "RRG 차트에 표시할 섹터 선택 (전체 섹터가 기본 적용되며, 선택 시 해당 섹터만 표시)",
-                options=all_rrg_sectors,
-                default=all_rrg_sectors,
+                "표시할 섹터 선택 (선택한 사분면 기준 전체 섹터 적용)",
+                options=quad_sector_names,
+                default=quad_sector_names,
                 key="routine_tab2_rrg_sectors",
             )
 
-        if rrg_items:
-            st.plotly_chart(
-                _build_rrg_figure(rrg_items, selected_rrg_sectors, trail_weeks=trail_weeks),
-                use_container_width=True,
-                key="routine_tab2_rrg_chart",
-            )
-            rrg_summary_df = pd.DataFrame([
-                {
-                    "섹터": it["sector"],
-                    "RRG 사분면": it["quadrant"],
-                    "RS-Ratio": round(it["rs_ratio"], 2),
-                    "RS-Momentum": round(it["rs_momentum"], 2),
-                    "2단계 비중(%)": round(it["stage2_pct"], 1),
-                    "종목 수": it["stock_count"],
-                }
-                for it in rrg_items
-            ])
-            st.dataframe(rrg_summary_df, use_container_width=True, hide_index=True)
+        if all_rrg_items:
+            if not quad_matched_items:
+                st.info(f"현재 '{quadrant_filter}' 사분면에 해당하는 섹터가 없습니다.")
+            else:
+                st.plotly_chart(
+                    _build_rrg_figure(
+                        all_rrg_items,
+                        selected_rrg_sectors,
+                        trail_weeks=trail_weeks,
+                        quadrant_filter=quadrant_filter,
+                    ),
+                    use_container_width=True,
+                    key="routine_tab2_rrg_chart",
+                )
+                shown_items = (
+                    [it for it in quad_matched_items if it["sector"] in selected_rrg_sectors]
+                    if selected_rrg_sectors
+                    else quad_matched_items
+                )
+                rrg_summary_df = pd.DataFrame([
+                    {
+                        "섹터": it["sector"],
+                        "RRG 사분면": it["quadrant"],
+                        "RS-Ratio": round(it["rs_ratio"], 2),
+                        "RS-Momentum": round(it["rs_momentum"], 2),
+                        "2단계 비중(%)": round(it["stage2_pct"], 1),
+                        "종목 수": it["stock_count"],
+                    }
+                    for it in shown_items
+                ])
+                st.dataframe(rrg_summary_df, use_container_width=True, hide_index=True)
         else:
             st.caption("RRG 산출을 위한 벤치마크 또는 섹터 주봉 데이터가 충분하지 않습니다.")
 
