@@ -1,4 +1,5 @@
 # modules/15_evening_routine.py
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from io import BytesIO
 from zoneinfo import ZoneInfo
@@ -604,7 +605,7 @@ def render():
     with col_head:
         st.markdown("## 🌙 엑셀 기반 10분 저녁 루틴 점검 (보유종목 제외)")
         st.caption(
-            f"시장 → 섹터 → 관심 종목 → 장 마감 요약 순서 점검 (30주선 & 4단계 순환 & Mansfield RS) | 조회 시각: {run_timestamp}"
+            f"업로드한 전체 상장종목 일괄 점검: 시장 → 섹터 → 관심 종목 → 장 마감 요약 | 조회 시각: {run_timestamp}"
         )
     with col_refresh:
         if st.button("🔄 캐시 새로고침", use_container_width=True, key="refresh_evening_routine"):
@@ -619,7 +620,8 @@ def render():
 
     if uploaded_file is None:
         st.info(
-            "상장기업 목록 엑셀 파일을 업로드하면 **1. 시장 확인 → 2. 섹터 확인 → 3. 관심 종목 추리기 → 4. 장 마감 요약** 순서로 점검합니다. "
+            "상장기업 목록 엑셀 파일을 업로드하면 **업로드된 전체 종목**을 대상으로 "
+            "**1. 시장 확인 → 2. 섹터 확인 → 3. 관심 종목 추리기 → 4. 장 마감 요약** 순서로 점검합니다. "
             "(엑셀 컬럼 예시: `종목코드`, `종목명`, `시장구분`, `섹터`)"
         )
         return
@@ -629,46 +631,56 @@ def render():
         st.error(parse_err)
         return
 
-    st.success(f"엑셀에서 총 **{len(universe_df)}개** 종목을 불러왔습니다.")
+    total_n = len(universe_df)
+    st.success(f"엑셀에서 총 **{total_n:,}개** 상장종목을 불러왔습니다. 전체 종목 분석을 시작합니다.")
 
-    max_stocks = st.slider(
-        "이번 점검에서 분석할 최대 종목 수 (대량 리스트 조회 속도 조절)",
-        min_value=10,
-        max_value=min(500, max(10, len(universe_df))),
-        value=min(100, len(universe_df)),
-        step=10,
-        key="evening_routine_max_stocks",
-    )
-    target_df = universe_df.iloc[:max_stocks].copy()
-
-    progress_bar = st.progress(0, text="벤치마크 및 종목 시세 데이터를 불러오는 중입니다...")
+    progress_bar = st.progress(0, text=f"벤치마크 및 전체 {total_n:,}개 종목 시세를 조회하는 중입니다...")
     kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
 
     analyzed_items: list[dict] = []
     failed_codes: list[str] = []
-    total_n = len(target_df)
+    completed_cnt = 0
 
-    for idx, row in enumerate(target_df.itertuples(index=False), start=1):
-        s_daily = _fetch_stock_daily_close(row.code, row.market)
-        item = _analyze_single_stock(
-            code=row.code,
-            name=row.name,
-            market=row.market,
-            sector=row.sector,
+    rows_list = list(universe_df.itertuples(index=False))
+    max_workers = min(12, max(2, total_n))
+
+    def _process_row(r):
+        s_daily = _fetch_stock_daily_close(r.code, r.market)
+        return r, _analyze_single_stock(
+            code=r.code,
+            name=r.name,
+            market=r.market,
+            sector=r.sector,
             s_daily=s_daily,
             kospi_daily=kospi_daily,
             kosdaq_daily=kosdaq_daily,
         )
-        if item is not None:
-            analyzed_items.append(item)
-        else:
-            failed_codes.append(f"{row.name}({row.code})")
-        progress_bar.progress(idx / max(1, total_n), text=f"종목 분석 진행 중... ({idx}/{total_n})")
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(_process_row, r) for r in rows_list]
+        for fut in as_completed(futures):
+            completed_cnt += 1
+            try:
+                r, item = fut.result()
+                if item is not None:
+                    analyzed_items.append(item)
+                else:
+                    failed_codes.append(f"{r.name}({r.code})")
+            except Exception:
+                failed_codes.append("조회오류")
+
+            progress_bar.progress(
+                completed_cnt / max(1, total_n),
+                text=f"전체 상장종목 분석 진행 중... ({completed_cnt:,}/{total_n:,})",
+            )
 
     progress_bar.empty()
 
     if failed_codes:
-        st.warning(f"시세 데이터 부족으로 제외된 종목 ({len(failed_codes)}개): {', '.join(failed_codes[:10])}{' 외' if len(failed_codes) > 10 else ''}")
+        st.warning(
+            f"시세 데이터 부족 또는 조회 실패로 제외된 종목 ({len(failed_codes):,}개): "
+            f"{', '.join(failed_codes[:10])}{' 외' if len(failed_codes) > 10 else ''}"
+        )
 
     if not analyzed_items:
         st.error("분석 가능한 주가 데이터가 있는 종목이 없습니다.")
@@ -676,7 +688,7 @@ def render():
 
     excel_out_bytes = _build_excel_report_bytes(analyzed_items, run_date_str)
     st.download_button(
-        label=f"📥 점검 결과 엑셀 다운로드 (10분루틴_점검_{file_date_str}.xlsx)",
+        label=f"📥 전 종목 점검 결과 엑셀 다운로드 (10분루틴_점검_{file_date_str}.xlsx)",
         data=excel_out_bytes,
         file_name=f"10분루틴_점검_{file_date_str}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -711,11 +723,11 @@ def render():
 
         st.markdown(f"### 시장 폭(Breadth) 진단: **{regime_msg}**")
         m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("분석 대상 종목", f"{total_valid}개")
-        m2.metric("2단계(상승) 비중", f"{stage2_ratio:.1f}%", f"{s2_count}개")
-        m3.metric("30주선 상회 비중", f"{above_ma30_ratio:.1f}%", f"{above_ma30_count}개")
-        m4.metric("1단계 / 3단계", f"{s1_count}개 / {s3_count}개")
-        m5.metric("4단계(하락) 종목", f"{s4_count}개")
+        m1.metric("분석 완료 종목", f"{total_valid:,}개")
+        m2.metric("2단계(상승) 비중", f"{stage2_ratio:.1f}%", f"{s2_count:,}개")
+        m3.metric("30주선 상회 비중", f"{above_ma30_ratio:.1f}%", f"{above_ma30_count:,}개")
+        m4.metric("1단계 / 3단계", f"{s1_count:,}개 / {s3_count:,}개")
+        m5.metric("4단계(하락) 종목", f"{s4_count:,}개")
 
         stage_dist_df = pd.DataFrame([
             {"국면": STAGE_1, "종목 수": s1_count, "비중(%)": f"{s1_count / total_valid * 100:.1f}%"},
@@ -776,7 +788,7 @@ def render():
         ]
         cand_items.sort(key=lambda x: (-int(x["is_early_stage2"]), -x["curr_mrs"], -x["dist_ma30_pct"]))
 
-        st.markdown(f"### 관심 종목 후보 ({len(cand_items)}개)")
+        st.markdown(f"### 관심 종목 후보 ({len(cand_items):,}개)")
         if not cand_items:
             st.info("현재 필터 조건에 해당하는 2단계 진입/관찰 후보가 없습니다. 체크박스를 해제해 전체 종목을 확인해 보세요.")
         else:
@@ -815,7 +827,7 @@ def render():
         st.markdown("### 오늘의 주요 변화 요약")
         c_left, c_right = st.columns(2)
         with c_left:
-            st.markdown(f"#### 🟢 2단계(상승) 신규 편입 ({len(entered_s2)}개)")
+            st.markdown(f"#### 🟢 2단계(상승) 신규 편입 ({len(entered_s2):,}개)")
             if entered_s2:
                 st.dataframe(
                     pd.DataFrame([
@@ -836,7 +848,7 @@ def render():
                 st.caption("신규 2단계 진입 종목이 없습니다.")
 
         with c_right:
-            st.markdown(f"#### 🟠 2단계 → 3·4단계 국면 전환 ({len(exited_s2)}개)")
+            st.markdown(f"#### 🟠 2단계 → 3·4단계 국면 전환 ({len(exited_s2):,}개)")
             if exited_s2:
                 st.dataframe(
                     pd.DataFrame([
