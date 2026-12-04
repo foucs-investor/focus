@@ -519,8 +519,9 @@ def _scan_recent_daily_breakouts(
     s_daily: pd.Series, ma200: pd.Series, d_vol: pd.Series, window_days: int = 5, vol_lookback: int = 20
 ) -> dict:
     """
-    최근 1주일(기본 5영업일) 동안 하루라도 일봉 돌파 기준을 충족했는지 검사하고
-    충족 일자 및 돌파 시기를 반환합니다.
+    최근 1주일(기본 5영업일) 동안 하루라도 일봉 돌파 기준을 충족했는지 검사합니다.
+    - 정석 상향 돌파: 직전일 종가 <= 직전일 200일선 이고 당일 종가 >= 당일 200일선 + 거래량 2배 이상
+    - 추세/급등 돌파: 당일 종가 >= 당일 200일선(상승추세 위 위치)이고 거래량 2배 이상 + 당일 상승 마감(종가 >= 직전일 종가)
     """
     n = len(s_daily)
     if n < 2 or d_vol.empty:
@@ -528,7 +529,9 @@ def _scan_recent_daily_breakouts(
             "is_breakout": False,
             "breakout_dates": [],
             "latest_breakout_date": None,
+            "latest_breakout_date_str": None,
             "latest_breakout_price": None,
+            "latest_breakout_type": None,
             "max_vol_ratio": 0.0,
             "latest_vol_ratio": 0.0,
         }
@@ -548,6 +551,11 @@ def _scan_recent_daily_breakouts(
             and prev_close <= prev_ma
             and curr_close >= curr_ma
         )
+        above_ma_surge = bool(
+            np.isfinite(curr_ma)
+            and curr_close >= curr_ma
+            and curr_close >= prev_close
+        )
 
         curr_vol = float(d_vol.iloc[pos])
         prior_start = max(0, pos - vol_lookback)
@@ -556,13 +564,15 @@ def _scan_recent_daily_breakouts(
         vol_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
         vol_2x = bool(vol_ratio >= 2.0)
 
-        if crossed_ma and vol_2x:
+        if vol_2x and (crossed_ma or above_ma_surge):
             dt_obj = pd.Timestamp(s_daily.index[pos])
+            brk_type = "상향돌파" if crossed_ma else "200일선위 대량돌파"
             hits.append({
                 "date": dt_obj,
                 "date_str": dt_obj.strftime("%Y-%m-%d"),
                 "price": curr_close,
                 "vol_ratio": float(vol_ratio),
+                "brk_type": brk_type,
             })
 
     if not hits:
@@ -574,7 +584,9 @@ def _scan_recent_daily_breakouts(
             "is_breakout": False,
             "breakout_dates": [],
             "latest_breakout_date": None,
+            "latest_breakout_date_str": None,
             "latest_breakout_price": None,
+            "latest_breakout_type": None,
             "max_vol_ratio": 0.0,
             "latest_vol_ratio": float(latest_ratio),
         }
@@ -587,6 +599,7 @@ def _scan_recent_daily_breakouts(
         "latest_breakout_date": latest_hit["date"],
         "latest_breakout_date_str": latest_hit["date_str"],
         "latest_breakout_price": latest_hit["price"],
+        "latest_breakout_type": latest_hit["brk_type"],
         "max_vol_ratio": float(max_ratio),
         "latest_vol_ratio": float(latest_hit["vol_ratio"]),
     }
@@ -656,6 +669,7 @@ def _prepare_daily_200ma_payload(
         "latest_breakout_date": brk_info["latest_breakout_date"],
         "latest_breakout_date_str": brk_info.get("latest_breakout_date_str"),
         "latest_breakout_price": brk_info["latest_breakout_price"],
+        "latest_breakout_type": brk_info.get("latest_breakout_type"),
         "vol_ratio": vol_ratio_20d,
         "close": s_daily,
         "vol": d_vol,
@@ -826,6 +840,7 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
     brk_dt_marker = None
     brk_px_marker = None
     brk_date_str = ""
+    brk_type_str = ""
 
     if is_daily:
         s_close: pd.Series = daily_payload["close"]
@@ -842,6 +857,7 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
         brk_date_str = str(daily_payload.get("latest_breakout_date_str") or "")
         brk_dt_marker = daily_payload.get("latest_breakout_date")
         brk_px_marker = daily_payload.get("latest_breakout_price")
+        brk_type_str = str(daily_payload.get("latest_breakout_type") or "")
         ma_name = daily_payload["ma_label"]
         ma_short = daily_payload["ma_short_label"]
         vol_ma_name = daily_payload["vol_ma_label"]
@@ -974,6 +990,7 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
     if is_breakout and brk_dt_marker is not None and brk_px_marker is not None:
         marker_name = f"돌파 ({brk_date_str})" if brk_date_str else "돌파 (Breakout)"
         box_label = f"<b>돌파 · {brk_date_str}</b>" if (is_daily and brk_date_str) else "<b>돌파</b>"
+        type_line = f"구분: {brk_type_str}<br>" if brk_type_str else ""
         fig.add_trace(
             go.Scatter(
                 x=[brk_dt_marker],
@@ -983,8 +1000,9 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
                 marker=dict(symbol="triangle-up", size=13, color="#facc15", line=dict(color="#0f172a", width=1.2)),
                 hovertemplate=(
                     "돌파 시기: %{x|%Y-%m-%d}<br>"
-                    "돌파 종가: %{y:,.0f}원<br>"
-                    f"평균 거래량 대비: {vol_ratio:.2f}배 ({ma_short} 돌파)<extra></extra>"
+                    + type_line
+                    + "돌파 종가: %{y:,.0f}원<br>"
+                    f"평균 거래량 대비: {vol_ratio:.2f}배 ({ma_short} 기준)<extra></extra>"
                 ),
             ),
             row=1,
@@ -1098,7 +1116,8 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
     brk_summary_part = ""
     if is_daily:
         if is_breakout and brk_dates_list:
-            brk_summary_part = f" | 최근 1주 돌파: {', '.join(brk_dates_list)}"
+            type_suffix = f" [{brk_type_str}]" if brk_type_str else ""
+            brk_summary_part = f" | 최근 1주 돌파: {', '.join(brk_dates_list)}{type_suffix}"
         else:
             brk_summary_part = " | 최근 1주 돌파: 없음"
 
