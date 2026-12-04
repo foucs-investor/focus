@@ -733,7 +733,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             row=1,
             col=1,
         )
-        # 차트 좌측 상단 '돌파' 표시
         fig.add_annotation(
             x=0.015,
             y=0.96,
@@ -750,7 +749,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             font=dict(size=12, color="#0f172a"),
         )
 
-    # 중단: 주봉 거래량 및 직전 4주 평균 거래량
     vol_arr = w_vol.to_numpy(dtype=float)
     close_arr = s_weekly.to_numpy(dtype=float)
     prev_close_arr = np.roll(close_arr, 1)
@@ -784,7 +782,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
         col=1,
     )
 
-    # 하단: Mansfield RS
     mrs_arr = mrs_trend.to_numpy(dtype=float)
     mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
     if mrs_finite.size > 0:
@@ -985,7 +982,10 @@ def _find_or_install_korean_font_path() -> str | None:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> bytes:
-    """선택된 기업들의 단계별 주봉 30주 이평선 차트(상단)와 Mansfield RS 차트(하단) PDF 생성"""
+    """
+    PDF 각 종목에 상단(주봉 종가 & 30주선), 중단(거래량 & 4주 평균 거래량),
+    하단(Mansfield RS) 3단 차트와 겹치지 않는 크기의 제목 및 '돌파' 표시를 렌더링
+    """
     font_path = _find_or_install_korean_font_path()
     kr_prop = fm.FontProperties(fname=font_path) if font_path else None
 
@@ -1006,25 +1006,28 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
 
         for page_idx in range(total_pages):
             batch = items_serializable[page_idx * per_page : (page_idx + 1) * per_page]
-            fig = plt.figure(figsize=(11.69, 6.6))
+            fig = plt.figure(figsize=(11.69, 6.8))
             fig.patch.set_facecolor("#ffffff")
-            gs = fig.add_gridspec(2, 2, height_ratios=[2.1, 1.0], hspace=0.22, wspace=0.20)
+            outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.87, bottom=0.10)
 
             title_text = (
-                f"기업별 주봉 4단계 & Mansfield RS 리포트 (KOSPI / KOSDAQ 기준)  |  "
+                f"기업별 주봉 4단계 · 거래량 & Mansfield RS 리포트  |  "
                 f"기준일: {run_date_str}  ({page_idx + 1}/{total_pages})"
             )
             if kr_prop:
-                fig.suptitle(title_text, fontsize=12, fontweight="bold", y=0.97, fontproperties=kr_prop)
+                fig.suptitle(title_text, fontsize=11, fontweight="bold", y=0.96, fontproperties=kr_prop)
             else:
-                fig.suptitle(title_text, fontsize=12, fontweight="bold", y=0.97)
+                fig.suptitle(title_text, fontsize=11, fontweight="bold", y=0.96)
 
             for idx in range(2):
-                ax_top = fig.add_subplot(gs[0, idx])
-                ax_bot = fig.add_subplot(gs[1, idx], sharex=ax_top)
+                sub_gs = outer_gs[0, idx].subgridspec(3, 1, height_ratios=[2.2, 0.9, 1.1], hspace=0.14)
+                ax_top = fig.add_subplot(sub_gs[0, 0])
+                ax_vol = fig.add_subplot(sub_gs[1, 0], sharex=ax_top)
+                ax_bot = fig.add_subplot(sub_gs[2, 0], sharex=ax_top)
 
                 if idx >= len(batch):
                     ax_top.axis("off")
+                    ax_vol.axis("off")
                     ax_bot.axis("off")
                     continue
 
@@ -1032,6 +1035,8 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                 bench_label = str(item.get("benchmark", "KOSPI"))
                 dates = pd.to_datetime(item["dates"])
                 closes = np.array(item["closes"], dtype=float)
+                vols = np.array(item.get("vols", [0.0] * len(dates)), dtype=float)
+                vol_ma4 = np.array(item.get("vol_ma4", [0.0] * len(dates)), dtype=float)
                 ma30 = np.array(item["ma30"], dtype=float)
                 stages = item.get("stages", ["데이터 부족"] * len(dates))
                 mrs_vals = (
@@ -1048,47 +1053,90 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                         dates[i : i + 2],
                         closes[i : i + 2],
                         color=style["pdf_fill"],
-                        linewidth=1.7,
+                        linewidth=1.5,
                     )
 
-                ax_top.plot(dates, ma30, color="#ea580c", linewidth=1.6, linestyle="--", label="30주 이동평균선")
+                ax_top.plot(dates, ma30, color="#ea580c", linewidth=1.4, linestyle="--", label="30주선")
+
+                if item.get("is_breakout") and len(dates) > 0:
+                    ax_top.scatter([dates[-1]], [closes[-1]], color="#f59e0b", edgecolor="#111827", s=36, zorder=5)
+                    brk_box = ax_top.text(
+                        0.03,
+                        0.84,
+                        "돌파",
+                        transform=ax_top.transAxes,
+                        fontsize=8,
+                        fontweight="bold",
+                        color="#111827",
+                        bbox=dict(boxstyle="round,pad=0.22", facecolor="#fbbf24", edgecolor="#b45309", lw=0.8),
+                    )
+                    if kr_prop and brk_box:
+                        brk_box.set_fontproperties(kr_prop)
 
                 ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item.get("curr_ma30", np.nan)) else "-"
                 mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item.get("curr_rs", np.nan)) else "-"
-                brk_prefix = "[돌파] " if item.get("is_breakout") else ""
+                short_name = str(item["name"])[:14]
                 sub_title = (
-                    f"{brk_prefix}[{item['stage']}] {item['name']} ({item['code']}) · vs {bench_label}\n"
-                    f"시장: {item['market']} | 현재가: {item['curr_price']:,.0f}원 | "
-                    f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | Mansfield RS: {mrs_str}"
+                    f"{short_name}({item['code']}) [{item['stage'][:4]}] "
+                    f"{item['curr_price']:,.0f}원 | 30주 {item['dist_pct']:+.1f}% | RS {mrs_str}"
                 )
                 if kr_prop:
-                    ax_top.set_title(sub_title, fontsize=9.2, fontweight="bold", pad=6, fontproperties=kr_prop)
+                    ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left", fontproperties=kr_prop)
                 else:
-                    ax_top.set_title(sub_title, fontsize=9.2, fontweight="bold", pad=6)
+                    ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left")
 
                 ax_top.tick_params(axis="x", labelbottom=False)
-                ax_top.tick_params(axis="y", labelsize=8)
-                ax_top.grid(True, linestyle="--", alpha=0.35)
+                ax_top.tick_params(axis="y", labelsize=7)
+                ax_top.grid(True, linestyle="--", alpha=0.3)
 
-                leg = ax_top.legend(loc="upper left", fontsize=7.5, frameon=True)
+                leg = ax_top.legend(loc="upper right", fontsize=6.5, frameon=True)
                 if kr_prop and leg:
                     for txt in leg.get_texts():
                         txt.set_fontproperties(kr_prop)
 
-                ax_bot.axhline(0.0, color="#2563eb", linewidth=0.9, linestyle="-", alpha=0.8)
-                ax_bot.plot(dates, mrs_vals, color="#b45309", linewidth=1.3, label=f"Mansfield RS (vs {bench_label})")
+                # 중단: 거래량 & 4주 평균 거래량
+                prev_c = np.roll(closes, 1)
+                prev_c[0] = closes[0] if len(closes) > 0 else 0.0
+                bar_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(closes, prev_c)]
+                ax_vol.bar(dates, vols, width=4.2, color=bar_colors, alpha=0.68)
+                ax_vol.plot(dates, vol_ma4, color="#0284c7", linewidth=1.0, linestyle=":")
+                vol_lbl = ax_vol.set_ylabel("거래량", fontsize=7, color="#334155")
+                if kr_prop and vol_lbl:
+                    vol_lbl.set_fontproperties(kr_prop)
+                ax_vol.tick_params(axis="x", labelbottom=False)
+                ax_vol.tick_params(axis="y", labelsize=6.5)
+                ax_vol.grid(True, linestyle="--", alpha=0.25)
+
+                # 하단: Mansfield RS
+                ax_bot.axhline(0.0, color="#2563eb", linewidth=0.8, linestyle="-", alpha=0.8)
+                ax_bot.plot(dates, mrs_vals, color="#b45309", linewidth=1.2, label=f"RS vs {bench_label}")
                 mrs_finite = mrs_vals[np.isfinite(mrs_vals)]
                 if mrs_finite.size > 0:
                     abs_b = max(abs(float(np.min(mrs_finite))), abs(float(np.max(mrs_finite))), 5.0)
                     ax_bot.set_ylim(-abs_b * 1.15, abs_b * 1.15)
-                ax_bot.set_ylabel("Mansfield RS (%)", fontsize=7.5, color="#92400e")
-                ax_bot.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
-                ax_bot.xaxis.set_major_locator(mdates.MonthLocator(interval=4))
-                ax_bot.tick_params(axis="x", labelsize=7.5, rotation=25)
-                ax_bot.tick_params(axis="y", labelsize=7.5)
-                ax_bot.grid(True, linestyle="--", alpha=0.3)
+                ax_bot.set_ylabel("RS (%)", fontsize=7, color="#92400e")
+                ax_bot.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+                ax_bot.xaxis.set_major_locator(mdates.MonthLocator(interval=5))
+                ax_bot.tick_params(axis="x", labelsize=7, rotation=20)
+                ax_bot.tick_params(axis="y", labelsize=6.5)
+                ax_bot.grid(True, linestyle="--", alpha=0.25)
 
-            plt.tight_layout(rect=[0.01, 0.02, 0.99, 0.91])
+                # X축 날짜 아래 요약 문구
+                foot_txt = (
+                    f"{item['market']}(vs {bench_label}) | 30주선 {ma30_str}원 | "
+                    f"거래량 {item.get('vol_ratio_4w', 0.0):.1f}배"
+                )
+                foot_obj = ax_bot.text(
+                    0.0,
+                    -0.46,
+                    foot_txt,
+                    transform=ax_bot.transAxes,
+                    fontsize=6.8,
+                    color="#475569",
+                )
+                if kr_prop and foot_obj:
+                    foot_obj.set_fontproperties(kr_prop)
+
             pdf.savefig(fig, dpi=150)
             plt.close(fig)
 
@@ -1206,8 +1254,11 @@ def render():
             "curr_rs": it["curr_rs"],
             "dist_pct": it["dist_pct"],
             "is_breakout": it["is_breakout"],
+            "vol_ratio_4w": it["vol_ratio_4w"],
             "dates": [d.strftime("%Y-%m-%d") for d in it["weekly_close"].index],
             "closes": it["weekly_close"].tolist(),
+            "vols": it["weekly_vol"].tolist(),
+            "vol_ma4": [float(v) if pd.notna(v) else 0.0 for v in it["weekly_vol_ma4"].tolist()],
             "ma30": it["ma30"].tolist(),
             "stages": it["stage_series"].tolist(),
             "rs": [float(v) if pd.notna(v) else 0.0 for v in it["rs"].tolist()],
