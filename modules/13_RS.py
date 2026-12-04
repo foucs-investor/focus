@@ -261,8 +261,8 @@ def _fetch_kosdaq_2y() -> pd.Series:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _fetch_stock_close_2y(code: str, market: str) -> pd.Series:
-    """개별 한국 상장종목 최근 3년 일봉 종가 조회"""
+def _fetch_stock_ohlcv_2y(code: str, market: str) -> pd.DataFrame:
+    """개별 한국 상장종목 최근 3년 일봉 종가 및 거래량 조회"""
     df = pd.DataFrame()
     try:
         import FinanceDataReader as fdr
@@ -291,13 +291,21 @@ def _fetch_stock_close_2y(code: str, market: str) -> pd.Series:
                 continue
 
     if df.empty or "Close" not in df.columns:
-        return pd.Series(dtype=float)
+        return pd.DataFrame(columns=["Close", "Volume"])
 
     df.index = pd.to_datetime(df.index)
     df = df.loc[~df.index.duplicated(keep="last")].sort_index()
     cutoff = df.index.max() - pd.DateOffset(years=3, months=2)
-    s_close = pd.to_numeric(df.loc[df.index >= cutoff, "Close"], errors="coerce").dropna()
-    return s_close
+    sub = df.loc[df.index >= cutoff].copy()
+
+    close_s = pd.to_numeric(sub["Close"], errors="coerce")
+    vol_s = (
+        pd.to_numeric(sub["Volume"], errors="coerce").fillna(0.0)
+        if "Volume" in sub.columns
+        else pd.Series(0.0, index=sub.index)
+    )
+    out = pd.DataFrame({"Close": close_s, "Volume": vol_s}).dropna(subset=["Close"])
+    return out
 
 
 def _compute_mansfield_rs(s_weekly: pd.Series, bench_daily: pd.Series) -> tuple[pd.Series, pd.Series]:
@@ -352,7 +360,7 @@ def _classify_stage_sequence(weekly_close: pd.Series, ma30: pd.Series) -> list[s
     stages: list[str] = []
     closes = weekly_close.to_numpy(dtype=float)
     mas = ma30.to_numpy(dtype=float)
-    prev_trend: str | None = None  # "2단계" 또는 "4단계"
+    prev_trend: str | None = None
 
     for i in range(len(weekly_close)):
         c_val = closes[i]
@@ -425,21 +433,67 @@ def _compute_stage_series_and_blocks(
     return stage_series, blocks
 
 
+def _evaluate_latest_breakout(
+    s_weekly: pd.Series, ma30: pd.Series, w_vol: pd.Series
+) -> tuple[bool, float, bool]:
+    """
+    가장 최근 주봉 기준 Breakout(돌파) 조건 판별:
+    1) 최근 거래량이 직전 4주 평균 거래량의 2배 이상
+    2) 30주 이동평균선을 상향 돌파(직전 주봉 종가 <= 직전 30주선 & 최근 주봉 종가 >= 최근 30주선)
+    반환: (is_breakout, vol_ratio_vs_4w, crossed_ma30)
+    """
+    if len(s_weekly) < 2 or w_vol.empty:
+        return False, 0.0, False
+
+    curr_close = float(s_weekly.iloc[-1])
+    prev_close = float(s_weekly.iloc[-2])
+
+    curr_ma = float(ma30.iloc[-1]) if pd.notna(ma30.iloc[-1]) else np.nan
+    prev_ma = float(ma30.iloc[-2]) if pd.notna(ma30.iloc[-2]) else np.nan
+    crossed_ma30 = bool(
+        np.isfinite(curr_ma)
+        and np.isfinite(prev_ma)
+        and prev_close <= prev_ma
+        and curr_close >= curr_ma
+    )
+
+    curr_vol = float(w_vol.iloc[-1])
+    prior_4w_vol = w_vol.iloc[-5:-1] if len(w_vol) >= 5 else w_vol.iloc[:-1]
+    avg_4w_vol = float(prior_4w_vol.mean()) if not prior_4w_vol.empty else 0.0
+    vol_ratio = (curr_vol / avg_4w_vol) if avg_4w_vol > 0 else 0.0
+    vol_2x = bool(vol_ratio >= 2.0)
+
+    return bool(vol_2x and crossed_ma30), float(vol_ratio), crossed_ma30
+
+
 def _prepare_company_item(
     code: str,
     name: str,
     market: str,
-    s_daily: pd.Series,
+    ohlcv_df: pd.DataFrame,
     kospi_daily: pd.Series,
     kosdaq_daily: pd.Series,
 ) -> dict | None:
-    """개별 기업의 주봉 종가, 30주 이동평균선, 단계 구간 데이터, Mansfield RS 데이터 생성"""
-    if s_daily.empty or len(s_daily) < 30:
+    """개별 기업의 주봉 종가/거래량, 30주 이동평균선, 단계 구간 데이터, Mansfield RS, Breakout 판별 생성"""
+    if ohlcv_df.empty or len(ohlcv_df) < 30 or "Close" not in ohlcv_df.columns:
         return None
+
+    s_daily = pd.to_numeric(ohlcv_df["Close"], errors="coerce").dropna()
+    if len(s_daily) < 30:
+        return None
+
+    v_daily = (
+        pd.to_numeric(ohlcv_df["Volume"], errors="coerce").reindex(s_daily.index).fillna(0.0)
+        if "Volume" in ohlcv_df.columns
+        else pd.Series(0.0, index=s_daily.index)
+    )
 
     s_weekly_full = s_daily.resample("W-FRI").last().dropna()
     if len(s_weekly_full) < 10:
         return None
+
+    w_vol_full = v_daily.resample("W-FRI").sum().reindex(s_weekly_full.index).fillna(0.0)
+    w_vol_ma4_full = w_vol_full.shift(1).rolling(window=4, min_periods=1).mean()
 
     norm_market = _normalize_market_label(market)
     use_kosdaq = _is_kosdaq_market(norm_market)
@@ -448,7 +502,6 @@ def _prepare_company_item(
 
     ma30_full = s_weekly_full.rolling(window=30, min_periods=10).mean()
     mrs_full, rs_1w_full = _compute_mansfield_rs(s_weekly_full, bench_daily)
-    # 전체 히스토리에서 먼저 순환 단계를 판별해야 2년 차트 시작 시점의 직전 추세(2단계/4단계)도 정확히 유지됨
     stage_full, _ = _compute_stage_series_and_blocks(s_weekly_full, ma30_full)
 
     chart_cutoff = s_weekly_full.index.max() - pd.DateOffset(years=2)
@@ -457,6 +510,8 @@ def _prepare_company_item(
         mask_2y = pd.Series(True, index=s_weekly_full.index)
 
     s_weekly = s_weekly_full.loc[mask_2y]
+    w_vol = w_vol_full.loc[mask_2y]
+    w_vol_ma4 = w_vol_ma4_full.loc[mask_2y]
     ma30 = ma30_full.loc[mask_2y]
     mrs = mrs_full.loc[mask_2y]
     rs_1w = rs_1w_full.loc[mask_2y]
@@ -468,10 +523,13 @@ def _prepare_company_item(
     stage_color = STAGE_VISUAL_STYLE.get(curr_stage, STAGE_VISUAL_STYLE["데이터 부족"])["line"]
 
     curr_price = float(s_weekly.iloc[-1])
+    curr_vol = float(w_vol.iloc[-1]) if not w_vol.empty else 0.0
     curr_ma30 = float(ma30.dropna().iloc[-1]) if not ma30.dropna().empty else np.nan
     curr_mrs = float(mrs.iloc[-1]) if not mrs.empty else np.nan
     curr_rs_1w = float(rs_1w.iloc[-1]) if not rs_1w.empty else np.nan
     dist_pct = ((curr_price - curr_ma30) / curr_ma30 * 100.0) if (np.isfinite(curr_ma30) and curr_ma30 > 0) else 0.0
+
+    is_breakout, vol_ratio_4w, crossed_ma30 = _evaluate_latest_breakout(s_weekly, ma30, w_vol)
 
     return {
         "code": code,
@@ -482,11 +540,17 @@ def _prepare_company_item(
         "stage_order": stage_order,
         "stage_color": stage_color,
         "curr_price": curr_price,
+        "curr_vol": curr_vol,
         "curr_ma30": curr_ma30,
         "curr_rs": curr_mrs,
         "curr_rs_1w": curr_rs_1w,
         "dist_pct": dist_pct,
+        "is_breakout": is_breakout,
+        "vol_ratio_4w": vol_ratio_4w,
+        "crossed_ma30": crossed_ma30,
         "weekly_close": s_weekly,
+        "weekly_vol": w_vol,
+        "weekly_vol_ma4": w_vol_ma4,
         "ma30": ma30,
         "rs": mrs,
         "rs_1w": rs_1w,
@@ -503,6 +567,21 @@ def _render_company_header(item: dict) -> None:
     safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     stage_color = item["stage_color"]
 
+    breakout_badge = ""
+    if item.get("is_breakout"):
+        breakout_badge = """
+        <span style="
+          background-color: #f59e0b;
+          color: #0f172a;
+          padding: 2px 8px;
+          border-radius: 10px;
+          font-size: 11px;
+          font-weight: 800;
+          flex-shrink: 0;
+          margin-left: 8px;
+        ">돌파</span>
+        """
+
     html = f"""
     <div style="
       display: flex;
@@ -514,9 +593,12 @@ def _render_company_header(item: dict) -> None:
       border-radius: 8px;
       margin-bottom: 6px;
     ">
-      <span style="color: #f8fafc; font-weight: 700; font-size: 14px;">
-        [{safe_mkt} · vs {safe_bench}] {safe_name} ({item['code']})
-      </span>
+      <div style="display: flex; align-items: center; flex-wrap: wrap;">
+        <span style="color: #f8fafc; font-weight: 700; font-size: 14px;">
+          [{safe_mkt} · vs {safe_bench}] {safe_name} ({item['code']})
+        </span>
+        {breakout_badge}
+      </div>
       <span style="
         background-color: {stage_color};
         color: #ffffff;
@@ -534,23 +616,27 @@ def _render_company_header(item: dict) -> None:
 
 def _build_plotly_weekly_chart(item: dict) -> go.Figure:
     """
-    상단: 2년 주봉 종가(단계별 색상 & 구간 음영·라벨) + 30주 이동평균선
-    하단: Mansfield Relative Strength (52주 이동평균 대비 상대강도 %) 추세 패널
+    상단: 2년 주봉 종가(단계별 색상 & 구간 음영·라벨) + 30주 이동평균선 + 최근 Breakout '돌파' 표시
+    중단: 주봉 거래량 + 직전 4주 평균 거래량
+    하단: Mansfield Relative Strength (52주 이동평균 대비 상대강도 %) 추세 패널 + X축 날짜 하단 요약 문구
     """
     s_weekly: pd.Series = item["weekly_close"]
+    w_vol: pd.Series = item.get("weekly_vol", pd.Series(0.0, index=s_weekly.index))
+    w_vol_ma4: pd.Series = item.get("weekly_vol_ma4", pd.Series(0.0, index=s_weekly.index))
     ma30: pd.Series = item["ma30"]
     mrs_trend: pd.Series = item["rs"]
     rs_1w: pd.Series = item.get("rs_1w", pd.Series(1.0, index=s_weekly.index))
     bench_label: str = str(item.get("benchmark", "KOSPI"))
     stage_series: pd.Series = item.get("stage_series", pd.Series("데이터 부족", index=s_weekly.index))
     stage_blocks: list[dict] = item.get("stage_blocks", [])
+    is_breakout: bool = bool(item.get("is_breakout", False))
 
     fig = make_subplots(
-        rows=2,
+        rows=3,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.07,
-        row_heights=[0.66, 0.34],
+        vertical_spacing=0.055,
+        row_heights=[0.54, 0.20, 0.26],
     )
 
     for blk in stage_blocks:
@@ -628,6 +714,77 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
         col=1,
     )
 
+    if is_breakout and len(s_weekly) > 0:
+        last_dt = s_weekly.index[-1]
+        last_px = float(s_weekly.iloc[-1])
+        fig.add_trace(
+            go.Scatter(
+                x=[last_dt],
+                y=[last_px],
+                mode="markers",
+                name="돌파 (Breakout)",
+                marker=dict(symbol="triangle-up", size=13, color="#facc15", line=dict(color="#0f172a", width=1.2)),
+                hovertemplate=(
+                    "날짜: %{x|%Y-%m-%d}<br>"
+                    "종가: %{y:,.0f}원<br>"
+                    f"4주 평균 거래량 대비: {item.get('vol_ratio_4w', 0.0):.2f}배 (30주선 돌파)<extra></extra>"
+                ),
+            ),
+            row=1,
+            col=1,
+        )
+        # 차트 좌측 상단 '돌파' 표시
+        fig.add_annotation(
+            x=0.015,
+            y=0.96,
+            xref="x domain",
+            yref="y domain",
+            text="<b>돌파</b>",
+            showarrow=False,
+            xanchor="left",
+            yanchor="top",
+            bgcolor="#f59e0b",
+            bordercolor="#fef08a",
+            borderwidth=1.2,
+            borderpad=4,
+            font=dict(size=12, color="#0f172a"),
+        )
+
+    # 중단: 주봉 거래량 및 직전 4주 평균 거래량
+    vol_arr = w_vol.to_numpy(dtype=float)
+    close_arr = s_weekly.to_numpy(dtype=float)
+    prev_close_arr = np.roll(close_arr, 1)
+    prev_close_arr[0] = close_arr[0] if len(close_arr) > 0 else 0.0
+    vol_colors = [
+        "#22c55e" if c >= p else "#ef4444"
+        for c, p in zip(close_arr, prev_close_arr)
+    ]
+
+    fig.add_trace(
+        go.Bar(
+            x=w_vol.index,
+            y=vol_arr,
+            name="주봉 거래량",
+            marker=dict(color=vol_colors, opacity=0.75),
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>거래량: %{y:,.0f}주<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=w_vol_ma4.index,
+            y=w_vol_ma4.to_numpy(dtype=float),
+            mode="lines",
+            name="4주 평균 거래량",
+            line=dict(color="#38bdf8", width=1.5, dash="dot"),
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>4주 평균 거래량: %{y:,.0f}주<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+
+    # 하단: Mansfield RS
     mrs_arr = mrs_trend.to_numpy(dtype=float)
     mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
     if mrs_finite.size > 0:
@@ -642,7 +799,7 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             y1=mrs_y_max,
             fillcolor="rgba(16, 185, 129, 0.08)",
             line_width=0,
-            row=2,
+            row=3,
             col=1,
         )
         fig.add_hrect(
@@ -650,13 +807,13 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             y1=0.0,
             fillcolor="rgba(239, 68, 68, 0.08)",
             line_width=0,
-            row=2,
+            row=3,
             col=1,
         )
         fig.add_hline(
             y=0.0,
             line=dict(color="#38bdf8", width=1.2, dash="solid"),
-            row=2,
+            row=3,
             col=1,
         )
     else:
@@ -677,34 +834,46 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
                 "1주 등락률 비율: %{customdata:.2f}<extra></extra>"
             ),
         ),
-        row=2,
+        row=3,
         col=1,
     )
 
     ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item["curr_ma30"]) else "-"
     mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item["curr_rs"]) else "-"
+    vol_ratio_str = f"{item.get('vol_ratio_4w', 0.0):.2f}배"
+    footer_summary = (
+        f"시장: {item['market']} (기준: {bench_label}) | 현재가: {item['curr_price']:,.0f}원 | "
+        f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | 거래량(4주평균비): {vol_ratio_str} | "
+        f"Mansfield RS: {mrs_str}"
+    )
+
+    fig.add_annotation(
+        x=0.0,
+        y=-0.28,
+        xref="paper",
+        yref="paper",
+        text=footer_summary,
+        showarrow=False,
+        xanchor="left",
+        yanchor="top",
+        font=dict(size=11, color="#94a3b8"),
+    )
 
     fig.update_layout(
         title=dict(
-            text=(
-                f"<b>{item['name']}</b> ({item['code']})<br>"
-                f"<span style='font-size:12px; color:#94a3b8;'>"
-                f"시장: {item['market']} (기준: {bench_label}) | 현재가: {item['curr_price']:,.0f}원 | "
-                f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | Mansfield RS: {mrs_str}"
-                f"</span>"
-            ),
+            text=f"<b>{item['name']}</b> ({item['code']})",
             font=dict(size=15, color="#f8fafc"),
             x=0.02,
-            y=0.96,
+            y=0.97,
         ),
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
-        height=450,
-        margin=dict(l=52, r=20, t=78, b=42),
+        height=550,
+        margin=dict(l=55, r=20, t=68, b=86),
         legend=dict(
             orientation="h",
             yanchor="bottom",
-            y=1.02,
+            y=1.01,
             xanchor="right",
             x=1.0,
             font=dict(size=10, color="#e2e8f0"),
@@ -712,23 +881,35 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
         xaxis=dict(
             showgrid=True,
             gridcolor="#1e293b",
-            tickfont=dict(color="#cbd5e1", size=10.5),
+            tickfont=dict(color="#cbd5e1", size=10),
         ),
         xaxis2=dict(
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickfont=dict(color="#cbd5e1", size=10),
+        ),
+        xaxis3=dict(
             tickformat="%Y-%m-%d",
             tickangle=-30,
             showgrid=True,
             gridcolor="#1e293b",
-            tickfont=dict(color="#cbd5e1", size=10.5),
+            tickfont=dict(color="#cbd5e1", size=10),
         ),
         yaxis=dict(
             title=dict(text="가격 (원)", font=dict(size=10, color="#94a3b8")),
             showgrid=True,
             gridcolor="#1e293b",
             tickformat=",",
-            tickfont=dict(color="#cbd5e1", size=10.5),
+            tickfont=dict(color="#cbd5e1", size=10),
         ),
         yaxis2=dict(
+            title=dict(text="거래량", font=dict(size=10, color="#94a3b8")),
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickformat=",",
+            tickfont=dict(color="#cbd5e1", size=9.5),
+        ),
+        yaxis3=dict(
             title=dict(text="Mansfield RS (%)", font=dict(size=10, color="#facc15")),
             showgrid=True,
             gridcolor="#1e293b",
@@ -736,7 +917,7 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             tickformat=".1f",
             autorange=False,
             range=[mrs_y_min, mrs_y_max],
-            tickfont=dict(color="#facc15", size=10),
+            tickfont=dict(color="#facc15", size=9.5),
         ),
     )
     return fig
@@ -874,8 +1055,9 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
 
                 ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item.get("curr_ma30", np.nan)) else "-"
                 mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item.get("curr_rs", np.nan)) else "-"
+                brk_prefix = "[돌파] " if item.get("is_breakout") else ""
                 sub_title = (
-                    f"[{item['stage']}] {item['name']} ({item['code']}) · vs {bench_label}\n"
+                    f"{brk_prefix}[{item['stage']}] {item['name']} ({item['code']}) · vs {bench_label}\n"
                     f"시장: {item['market']} | 현재가: {item['curr_price']:,.0f}원 | "
                     f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | Mansfield RS: {mrs_str}"
                 )
@@ -990,8 +1172,8 @@ def render():
         failed_fetch: list[str] = []
 
         for code, name, market in resolved_list:
-            s_daily = _fetch_stock_close_2y(code, market)
-            item = _prepare_company_item(code, name, market, s_daily, kospi_daily, kosdaq_daily)
+            ohlcv_df = _fetch_stock_ohlcv_2y(code, market)
+            item = _prepare_company_item(code, name, market, ohlcv_df, kospi_daily, kosdaq_daily)
             if item is not None:
                 items.append(item)
             else:
@@ -1023,6 +1205,7 @@ def render():
             "curr_ma30": it["curr_ma30"],
             "curr_rs": it["curr_rs"],
             "dist_pct": it["dist_pct"],
+            "is_breakout": it["is_breakout"],
             "dates": [d.strftime("%Y-%m-%d") for d in it["weekly_close"].index],
             "closes": it["weekly_close"].tolist(),
             "ma30": it["ma30"].tolist(),
@@ -1054,9 +1237,11 @@ def render():
             "소속 시장": it["market"],
             "RS 기준지수": it["benchmark"],
             "주식 단계": it["stage"],
+            "돌파 여부": "돌파" if it.get("is_breakout") else "-",
             "현재가(원)": f"{it['curr_price']:,.0f}",
             "30주 이동평균(원)": f"{it['curr_ma30']:,.0f}" if pd.notna(it["curr_ma30"]) else "-",
             "30주선 대비(%)": f"{it['dist_pct']:+.2f}%",
+            "거래량(4주평균비)": f"{it.get('vol_ratio_4w', 0.0):.2f}배",
             "Mansfield RS(%)": f"{it['curr_rs']:+.2f}%" if pd.notna(it["curr_rs"]) else "-",
             "1주 등락률 비율": f"{it['curr_rs_1w']:.2f}" if pd.notna(it["curr_rs_1w"]) else "-",
         }
