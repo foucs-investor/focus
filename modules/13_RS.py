@@ -515,31 +515,31 @@ def _evaluate_latest_breakout(
     return bool(vol_2x and crossed_ma), float(vol_ratio), crossed_ma
 
 
-def _scan_recent_daily_breakouts(
-    s_daily: pd.Series, ma200: pd.Series, d_vol: pd.Series, window_days: int = 5, vol_lookback: int = 20
+def _find_most_recent_daily_breakout(
+    s_daily: pd.Series, ma200: pd.Series, d_vol: pd.Series, vol_lookback: int = 20
 ) -> dict:
     """
-    최근 1주일(기본 5영업일) 동안 하루라도 일봉 돌파 기준을 충족했는지 검사합니다.
-    - 정석 상향 돌파: 직전일 종가 <= 직전일 200일선 이고 당일 종가 >= 당일 200일선 + 거래량 2배 이상
-    - 추세/급등 돌파: 당일 종가 >= 당일 200일선(상승추세 위 위치)이고 거래량 2배 이상 + 당일 상승 마감(종가 >= 직전일 종가)
+    일봉 전체 구간에서 가장 최근에 돌파 기준을 충족한 날을 역순으로 탐색합니다.
+    돌파 기준:
+    - 직전일 종가 <= 직전일 200일선 이고 당일 종가 >= 당일 200일선 (200일선 상향 돌파)
+    - 당일 거래량 >= 직전 20일 평균 거래량의 2.0배 이상
     """
     n = len(s_daily)
+    curr_vol_last = float(d_vol.iloc[-1]) if n > 0 and not d_vol.empty else 0.0
+    prior_vol_last = d_vol.iloc[-(vol_lookback + 1) : -1] if n >= (vol_lookback + 1) else d_vol.iloc[:-1]
+    avg_prior_last = float(prior_vol_last.mean()) if not prior_vol_last.empty else 0.0
+    last_ratio = (curr_vol_last / avg_prior_last) if avg_prior_last > 0 else 0.0
+
     if n < 2 or d_vol.empty:
         return {
-            "is_breakout": False,
-            "breakout_dates": [],
+            "has_recent_breakout": False,
             "latest_breakout_date": None,
             "latest_breakout_date_str": None,
             "latest_breakout_price": None,
-            "latest_breakout_type": None,
-            "max_vol_ratio": 0.0,
-            "latest_vol_ratio": 0.0,
+            "latest_breakout_vol_ratio": float(last_ratio),
         }
 
-    start_pos = max(1, n - window_days)
-    hits: list[dict] = []
-
-    for pos in range(start_pos, n):
+    for pos in range(n - 1, 0, -1):
         curr_close = float(s_daily.iloc[pos])
         prev_close = float(s_daily.iloc[pos - 1])
         curr_ma = float(ma200.iloc[pos]) if pd.notna(ma200.iloc[pos]) else np.nan
@@ -551,57 +551,31 @@ def _scan_recent_daily_breakouts(
             and prev_close <= prev_ma
             and curr_close >= curr_ma
         )
-        above_ma_surge = bool(
-            np.isfinite(curr_ma)
-            and curr_close >= curr_ma
-            and curr_close >= prev_close
-        )
+        if not crossed_ma:
+            continue
 
         curr_vol = float(d_vol.iloc[pos])
         prior_start = max(0, pos - vol_lookback)
         prior_vol = d_vol.iloc[prior_start:pos]
         avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
         vol_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
-        vol_2x = bool(vol_ratio >= 2.0)
 
-        if vol_2x and (crossed_ma or above_ma_surge):
+        if vol_ratio >= 2.0:
             dt_obj = pd.Timestamp(s_daily.index[pos])
-            brk_type = "상향돌파" if crossed_ma else "200일선위 대량돌파"
-            hits.append({
-                "date": dt_obj,
-                "date_str": dt_obj.strftime("%Y-%m-%d"),
-                "price": curr_close,
-                "vol_ratio": float(vol_ratio),
-                "brk_type": brk_type,
-            })
+            return {
+                "has_recent_breakout": True,
+                "latest_breakout_date": dt_obj,
+                "latest_breakout_date_str": dt_obj.strftime("%Y-%m-%d"),
+                "latest_breakout_price": curr_close,
+                "latest_breakout_vol_ratio": float(vol_ratio),
+            }
 
-    if not hits:
-        curr_vol = float(d_vol.iloc[-1])
-        prior_vol = d_vol.iloc[-(vol_lookback + 1) : -1] if n >= (vol_lookback + 1) else d_vol.iloc[:-1]
-        avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
-        latest_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
-        return {
-            "is_breakout": False,
-            "breakout_dates": [],
-            "latest_breakout_date": None,
-            "latest_breakout_date_str": None,
-            "latest_breakout_price": None,
-            "latest_breakout_type": None,
-            "max_vol_ratio": 0.0,
-            "latest_vol_ratio": float(latest_ratio),
-        }
-
-    latest_hit = hits[-1]
-    max_ratio = max(h["vol_ratio"] for h in hits)
     return {
-        "is_breakout": True,
-        "breakout_dates": [h["date_str"] for h in hits],
-        "latest_breakout_date": latest_hit["date"],
-        "latest_breakout_date_str": latest_hit["date_str"],
-        "latest_breakout_price": latest_hit["price"],
-        "latest_breakout_type": latest_hit["brk_type"],
-        "max_vol_ratio": float(max_ratio),
-        "latest_vol_ratio": float(latest_hit["vol_ratio"]),
+        "has_recent_breakout": False,
+        "latest_breakout_date": None,
+        "latest_breakout_date_str": None,
+        "latest_breakout_price": None,
+        "latest_breakout_vol_ratio": float(last_ratio),
     }
 
 
@@ -611,7 +585,7 @@ def _prepare_daily_200ma_payload(
     bench_daily_full: pd.Series,
     bench_label: str,
 ) -> dict | None:
-    """일봉 200일 이동평균선 기준 차트 페이로드 생성 (최근 1주일 내 돌파 시 시기 표기)"""
+    """일봉 200일 이동평균선 기준 차트 페이로드 생성 (가장 최근 돌파 시점 표기)"""
     if len(s_daily_full) < 20:
         return None
 
@@ -644,9 +618,13 @@ def _prepare_daily_200ma_payload(
     curr_rs_1d = float(rs_1d.iloc[-1]) if not rs_1d.empty else np.nan
     dist_pct = ((curr_price - curr_ma200) / curr_ma200 * 100.0) if (np.isfinite(curr_ma200) and curr_ma200 > 0) else 0.0
 
-    brk_info = _scan_recent_daily_breakouts(s_daily, ma200, d_vol, window_days=5, vol_lookback=20)
-    is_breakout = bool(brk_info["is_breakout"])
-    vol_ratio_20d = float(brk_info["max_vol_ratio"]) if is_breakout else float(brk_info["latest_vol_ratio"])
+    recent_brk = _find_most_recent_daily_breakout(s_daily, ma200, d_vol, vol_lookback=20)
+    has_recent_brk = bool(recent_brk["has_recent_breakout"])
+    vol_ratio_20d = (
+        float(recent_brk["latest_breakout_vol_ratio"])
+        if has_recent_brk
+        else float(recent_brk["latest_breakout_vol_ratio"])
+    )
 
     return {
         "timeframe": "daily",
@@ -664,12 +642,10 @@ def _prepare_daily_200ma_payload(
         "curr_rs": curr_mrs,
         "curr_rs_1p": curr_rs_1d,
         "dist_pct": dist_pct,
-        "is_breakout": is_breakout,
-        "breakout_dates": brk_info["breakout_dates"],
-        "latest_breakout_date": brk_info["latest_breakout_date"],
-        "latest_breakout_date_str": brk_info.get("latest_breakout_date_str"),
-        "latest_breakout_price": brk_info["latest_breakout_price"],
-        "latest_breakout_type": brk_info.get("latest_breakout_type"),
+        "is_breakout": has_recent_brk,
+        "latest_breakout_date": recent_brk["latest_breakout_date"],
+        "latest_breakout_date_str": recent_brk.get("latest_breakout_date_str"),
+        "latest_breakout_price": recent_brk["latest_breakout_price"],
         "vol_ratio": vol_ratio_20d,
         "close": s_daily,
         "vol": d_vol,
@@ -794,7 +770,7 @@ def _render_company_header(item: dict, override_payload: dict | None = None) -> 
         stage_color = override_payload["stage_color"]
         show_breakout = bool(override_payload.get("is_breakout", False))
         brk_date_str = str(override_payload.get("latest_breakout_date_str") or "").strip()
-        brk_text = f"돌파 ({brk_date_str})" if brk_date_str else "돌파"
+        brk_text = f"최근돌파: {brk_date_str}" if brk_date_str else "돌파"
         tf_badge = (
             '<span style="background-color: #0284c7; color: #ffffff; padding: 2px 7px; '
             'border-radius: 10px; font-size: 11px; font-weight: 700; flex-shrink: 0; '
@@ -833,14 +809,12 @@ def _render_company_header(item: dict, override_payload: dict | None = None) -> 
 def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Figure:
     """
     daily_payload가 None이면 주봉(30주선) 차트,
-    daily_payload가 주어지면 일봉(200일선, 최근 1주일 내 돌파 시 시기 표기) 차트를 생성합니다.
+    daily_payload가 주어지면 일봉(200일선, 가장 최근 돌파 시점 표기) 차트를 생성합니다.
     """
     is_daily = daily_payload is not None
-    brk_dates_list: list[str] = []
     brk_dt_marker = None
     brk_px_marker = None
     brk_date_str = ""
-    brk_type_str = ""
 
     if is_daily:
         s_close: pd.Series = daily_payload["close"]
@@ -853,11 +827,9 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
         stage_series: pd.Series = daily_payload["stage_series"]
         stage_blocks: list[dict] = daily_payload["stage_blocks"]
         is_breakout: bool = bool(daily_payload.get("is_breakout", False))
-        brk_dates_list = list(daily_payload.get("breakout_dates") or [])
         brk_date_str = str(daily_payload.get("latest_breakout_date_str") or "")
         brk_dt_marker = daily_payload.get("latest_breakout_date")
         brk_px_marker = daily_payload.get("latest_breakout_price")
-        brk_type_str = str(daily_payload.get("latest_breakout_type") or "")
         ma_name = daily_payload["ma_label"]
         ma_short = daily_payload["ma_short_label"]
         vol_ma_name = daily_payload["vol_ma_label"]
@@ -988,23 +960,28 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
     )
 
     if is_breakout and brk_dt_marker is not None and brk_px_marker is not None:
-        marker_name = f"돌파 ({brk_date_str})" if brk_date_str else "돌파 (Breakout)"
-        box_label = f"<b>돌파 · {brk_date_str}</b>" if (is_daily and brk_date_str) else "<b>돌파</b>"
-        type_line = f"구분: {brk_type_str}<br>" if brk_type_str else ""
+        marker_name = f"최근 돌파 ({brk_date_str})" if (is_daily and brk_date_str) else "돌파 (Breakout)"
+        box_label = f"<b>최근돌파 · {brk_date_str}</b>" if (is_daily and brk_date_str) else "<b>돌파</b>"
         fig.add_trace(
             go.Scatter(
                 x=[brk_dt_marker],
                 y=[float(brk_px_marker)],
                 mode="markers",
                 name=marker_name,
-                marker=dict(symbol="triangle-up", size=13, color="#facc15", line=dict(color="#0f172a", width=1.2)),
+                marker=dict(symbol="triangle-up", size=14, color="#facc15", line=dict(color="#0f172a", width=1.3)),
                 hovertemplate=(
-                    "돌파 시기: %{x|%Y-%m-%d}<br>"
-                    + type_line
-                    + "돌파 종가: %{y:,.0f}원<br>"
-                    f"평균 거래량 대비: {vol_ratio:.2f}배 ({ma_short} 기준)<extra></extra>"
+                    "최근 돌파 시기: %{x|%Y-%m-%d}<br>"
+                    "돌파 시점 종가: %{y:,.0f}원<br>"
+                    f"당일 거래량(직전 20일평균비): {vol_ratio:.2f}배 ({ma_short} 상향돌파)<extra></extra>"
                 ),
             ),
+            row=1,
+            col=1,
+        )
+        fig.add_vline(
+            x=brk_dt_marker,
+            line=dict(color="#facc15", width=1.1, dash="dot"),
+            opacity=0.65,
             row=1,
             col=1,
         )
@@ -1115,11 +1092,10 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
     vol_ratio_str = f"{vol_ratio:.2f}배"
     brk_summary_part = ""
     if is_daily:
-        if is_breakout and brk_dates_list:
-            type_suffix = f" [{brk_type_str}]" if brk_type_str else ""
-            brk_summary_part = f" | 최근 1주 돌파: {', '.join(brk_dates_list)}{type_suffix}"
+        if is_breakout and brk_date_str:
+            brk_summary_part = f" | 최근 돌파일: {brk_date_str} (당일 거래량 {vol_ratio:.2f}배)"
         else:
-            brk_summary_part = " | 최근 1주 돌파: 없음"
+            brk_summary_part = " | 최근 200일선 돌파 이력: 없음"
 
     footer_summary = (
         f"시장: {item['market']} (기준: {bench_label}) | 현재가: {curr_px:,.0f}원 | "
