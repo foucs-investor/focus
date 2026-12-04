@@ -1,6 +1,7 @@
 # modules/15_evening_routine.py
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
+import hashlib
 from io import BytesIO
 from zoneinfo import ZoneInfo
 
@@ -448,7 +449,7 @@ def _analyze_single_stock(
 
 
 def _build_stock_chart(item: dict) -> go.Figure:
-    """관심 종목 주봉 4단계 구간 + 30주선 + Mansfield RS 차트"""
+    """종목 주봉 4단계 구간 + 30주선 + Mansfield RS 차트"""
     s_weekly: pd.Series = item["weekly_close"]
     ma30: pd.Series = item["ma30"]
     mrs: pd.Series = item["mrs"]
@@ -553,7 +554,7 @@ def _build_stock_chart(item: dict) -> go.Figure:
         ),
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
-        height=430,
+        height=440,
         margin=dict(l=52, r=20, t=76, b=38),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0, font=dict(size=10, color="#e2e8f0")),
         xaxis=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
@@ -577,6 +578,53 @@ def _extract_clicked_row_index(event) -> int | None:
     if rows:
         return int(rows[0])
     return None
+
+
+def _run_batch_analysis(universe_df: pd.DataFrame) -> tuple[list[dict], list[str]]:
+    """업로드된 전체 상장종목 일괄 분석 실행"""
+    total_n = len(universe_df)
+    progress_bar = st.progress(0, text=f"벤치마크 및 전체 {total_n:,}개 종목 시세를 조회하는 중입니다...")
+    kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
+
+    analyzed_items: list[dict] = []
+    failed_codes: list[str] = []
+    completed_cnt = 0
+
+    rows_list = list(universe_df.itertuples(index=False))
+    max_workers = min(12, max(2, total_n))
+
+    def _process_row(r):
+        s_daily = _fetch_stock_daily_close(r.code, r.market)
+        return r, _analyze_single_stock(
+            code=r.code,
+            name=r.name,
+            market=r.market,
+            sector=r.sector,
+            s_daily=s_daily,
+            kospi_daily=kospi_daily,
+            kosdaq_daily=kosdaq_daily,
+        )
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(_process_row, r) for r in rows_list]
+        for fut in as_completed(futures):
+            completed_cnt += 1
+            try:
+                r, item = fut.result()
+                if item is not None:
+                    analyzed_items.append(item)
+                else:
+                    failed_codes.append(f"{r.name}({r.code})")
+            except Exception:
+                failed_codes.append("조회오류")
+
+            progress_bar.progress(
+                completed_cnt / max(1, total_n),
+                text=f"전체 상장종목 분석 진행 중... ({completed_cnt:,}/{total_n:,})",
+            )
+
+    progress_bar.empty()
+    return analyzed_items, failed_codes
 
 
 def _build_excel_report_bytes(analyzed_items: list[dict], run_date_str: str) -> bytes:
@@ -625,6 +673,7 @@ def render():
     with col_refresh:
         if st.button("🔄 캐시 새로고침", use_container_width=True, key="refresh_evening_routine"):
             st.cache_data.clear()
+            st.session_state.pop("routine_batch_cache", None)
             st.rerun()
 
     uploaded_file = st.file_uploader(
@@ -634,6 +683,7 @@ def render():
     )
 
     if uploaded_file is None:
+        st.session_state.pop("routine_batch_cache", None)
         st.info(
             "상장기업 목록 엑셀 파일을 업로드하면 **업로드된 전체 종목**을 대상으로 "
             "**1. 시장 확인 → 2. 섹터 확인 → 3. 관심 종목 추리기 → 4. 장 마감 요약** 순서로 점검합니다. "
@@ -641,55 +691,30 @@ def render():
         )
         return
 
-    universe_df, parse_err = _parse_uploaded_excel(uploaded_file.getvalue())
-    if parse_err:
-        st.error(parse_err)
-        return
+    file_bytes = uploaded_file.getvalue()
+    file_sig = f"{uploaded_file.name}_{hashlib.md5(file_bytes).hexdigest()}"
+
+    cached_bundle = st.session_state.get("routine_batch_cache")
+    if isinstance(cached_bundle, dict) and cached_bundle.get("sig") == file_sig:
+        universe_df = cached_bundle["universe_df"]
+        analyzed_items = cached_bundle["analyzed_items"]
+        failed_codes = cached_bundle["failed_codes"]
+    else:
+        universe_df, parse_err = _parse_uploaded_excel(file_bytes)
+        if parse_err:
+            st.error(parse_err)
+            return
+
+        analyzed_items, failed_codes = _run_batch_analysis(universe_df)
+        st.session_state["routine_batch_cache"] = {
+            "sig": file_sig,
+            "universe_df": universe_df,
+            "analyzed_items": analyzed_items,
+            "failed_codes": failed_codes,
+        }
 
     total_n = len(universe_df)
-    st.success(f"엑셀에서 총 **{total_n:,}개** 상장종목을 불러왔습니다. 전체 종목 분석을 시작합니다.")
-
-    progress_bar = st.progress(0, text=f"벤치마크 및 전체 {total_n:,}개 종목 시세를 조회하는 중입니다...")
-    kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
-
-    analyzed_items: list[dict] = []
-    failed_codes: list[str] = []
-    completed_cnt = 0
-
-    rows_list = list(universe_df.itertuples(index=False))
-    max_workers = min(12, max(2, total_n))
-
-    def _process_row(r):
-        s_daily = _fetch_stock_daily_close(r.code, r.market)
-        return r, _analyze_single_stock(
-            code=r.code,
-            name=r.name,
-            market=r.market,
-            sector=r.sector,
-            s_daily=s_daily,
-            kospi_daily=kospi_daily,
-            kosdaq_daily=kosdaq_daily,
-        )
-
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(_process_row, r) for r in rows_list]
-        for fut in as_completed(futures):
-            completed_cnt += 1
-            try:
-                r, item = fut.result()
-                if item is not None:
-                    analyzed_items.append(item)
-                else:
-                    failed_codes.append(f"{r.name}({r.code})")
-            except Exception:
-                failed_codes.append("조회오류")
-
-            progress_bar.progress(
-                completed_cnt / max(1, total_n),
-                text=f"전체 상장종목 분석 진행 중... ({completed_cnt:,}/{total_n:,})",
-            )
-
-    progress_bar.empty()
+    st.caption(f"업로드 종목: **{total_n:,}개** | 분석 완료: **{len(analyzed_items):,}개** (종목 클릭 시 재분석 없이 해당 차트만 표시)")
 
     if failed_codes:
         st.warning(
@@ -803,7 +828,7 @@ def render():
         ]
         cand_items.sort(key=lambda x: (-int(x["is_early_stage2"]), -x["curr_mrs"], -x["dist_ma30_pct"]))
 
-        st.markdown(f"### 관심 종목 후보 ({len(cand_items):,}개) — 표에서 종목을 클릭하면 아래에 차트가 추가됩니다")
+        st.markdown(f"### 관심 종목 후보 ({len(cand_items):,}개) — 표에서 종목을 클릭하면 해당 종목 차트만 표시됩니다")
         if not cand_items:
             st.info("현재 필터 조건에 해당하는 2단계 진입/관찰 후보가 없습니다. 체크박스를 해제해 전체 종목을 확인해 보세요.")
         else:
@@ -834,27 +859,20 @@ def render():
             clicked_idx = _extract_clicked_row_index(tab3_event)
             if clicked_idx is not None and 0 <= clicked_idx < len(cand_items):
                 picked_item = cand_items[clicked_idx]
-                st.markdown(f"#### 📌 클릭한 종목 차트: **{picked_item['name']} ({picked_item['code']})**")
                 st.plotly_chart(
                     _build_stock_chart(picked_item),
                     use_container_width=True,
-                    key=f"routine_tab3_clicked_chart_{picked_item['code']}",
+                    key=f"routine_tab3_solo_chart_{picked_item['code']}",
                 )
             else:
-                st.caption("기본 상위 관심 종목 차트입니다. 표의 다른 행을 클릭하면 해당 종목 차트가 아래에 추가됩니다.")
-                for idx_top, top_item in enumerate(cand_items[:2]):
-                    st.plotly_chart(
-                        _build_stock_chart(top_item),
-                        use_container_width=True,
-                        key=f"routine_tab3_default_chart_{top_item['code']}_{idx_top}",
-                    )
+                st.caption("표에서 종목 행을 클릭하면 해당 종목의 차트만 표시됩니다.")
 
     # --- 4단계: 장 마감 요약 ---
     with tab4:
         entered_s2 = [it for it in analyzed_items if it["entered_stage2"]]
         exited_s2 = [it for it in analyzed_items if it["exited_stage2_bad"]]
 
-        st.markdown("### 오늘의 주요 변화 요약 — 표에서 종목을 클릭하면 아래에 차트가 추가됩니다")
+        st.markdown("### 오늘의 주요 변화 요약 — 표에서 종목을 클릭하면 해당 종목 차트만 표시됩니다")
         c_left, c_right = st.columns(2)
 
         with c_left:
@@ -882,11 +900,10 @@ def render():
                 ent_idx = _extract_clicked_row_index(ent_event)
                 if ent_idx is not None and 0 <= ent_idx < len(entered_s2):
                     ent_item = entered_s2[ent_idx]
-                    st.markdown(f"**선택 종목 차트:** {ent_item['name']} ({ent_item['code']})")
                     st.plotly_chart(
                         _build_stock_chart(ent_item),
                         use_container_width=True,
-                        key=f"routine_tab4_entered_chart_{ent_item['code']}",
+                        key=f"routine_tab4_entered_solo_chart_{ent_item['code']}",
                     )
             else:
                 st.caption("신규 2단계 진입 종목이 없습니다.")
@@ -916,11 +933,10 @@ def render():
                 ext_idx = _extract_clicked_row_index(ext_event)
                 if ext_idx is not None and 0 <= ext_idx < len(exited_s2):
                     ext_item = exited_s2[ext_idx]
-                    st.markdown(f"**선택 종목 차트:** {ext_item['name']} ({ext_item['code']})")
                     st.plotly_chart(
                         _build_stock_chart(ext_item),
                         use_container_width=True,
-                        key=f"routine_tab4_exited_chart_{ext_item['code']}",
+                        key=f"routine_tab4_exited_solo_chart_{ext_item['code']}",
                     )
             else:
                 st.caption("2단계에서 3·4단계로 전환된 종목이 없습니다.")
