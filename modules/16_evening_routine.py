@@ -48,6 +48,19 @@ SECTOR_KEYWORDS: list[tuple[str, list[str]]] = [
     ("AIDC/전력/원전", ["전력", "원자력", "건설", "hd현대일렉트릭", "효성중공업", "ls electric", "두산에너빌리티", "현대건설"]),
 ]
 
+RRG_PALETTE: list[str] = [
+    "#38bdf8",
+    "#22c55e",
+    "#f97316",
+    "#e879f9",
+    "#facc15",
+    "#f43f5e",
+    "#2dd4bf",
+    "#a78bfa",
+    "#fb7185",
+    "#4ade80",
+]
+
 
 def _normalize_market_label(raw_market: str) -> str:
     """시장 구분 문자열 정규화"""
@@ -367,6 +380,9 @@ def _analyze_single_stock(
     stage_series = stage_full.loc[mask_2y]
     stage_blocks = _build_stage_blocks(s_weekly, stage_series.tolist())
 
+    # 정규화 주봉 지수 (직전 주봉 대비 등락률 기반 섹터 지수 산출용)
+    norm_weekly = (s_weekly / float(s_weekly.iloc[0])) * 100.0 if float(s_weekly.iloc[0]) > 0 else s_weekly.copy()
+
     curr_stage = str(stage_series.iloc[-1])
     prev_stage = str(stage_series.iloc[-2]) if len(stage_series) >= 2 else curr_stage
 
@@ -441,11 +457,227 @@ def _analyze_single_stock(
         "entered_stage2": entered_stage2,
         "exited_stage2_bad": exited_stage2_bad,
         "weekly_close": s_weekly,
+        "norm_weekly": norm_weekly,
         "ma30": ma30,
         "mrs": mrs,
         "stage_series": stage_series,
         "stage_blocks": stage_blocks,
     }
+
+
+def _classify_rrg_quadrant(rs_ratio: float, rs_momentum: float) -> str:
+    """RRG 4사분면 명칭 반환"""
+    if rs_ratio >= 100.0 and rs_momentum >= 100.0:
+        return "Leading (주도)"
+    if rs_ratio >= 100.0 and rs_momentum < 100.0:
+        return "Weakening (둔화)"
+    if rs_ratio < 100.0 and rs_momentum >= 100.0:
+        return "Improving (개선)"
+    return "Lagging (약세)"
+
+
+def _compute_sector_rrg_points(
+    sector_groups: dict[str, list[dict]],
+    kospi_daily: pd.Series,
+    trail_weeks: int = 8,
+) -> list[dict]:
+    """
+    업로드 종목의 섹터별 주봉 지수 대비 벤치마크(KOSPI) 상대강도(RS-Ratio) 및
+    모멘텀(RS-Momentum) 시계열 계산 (100 = 기준선)
+    """
+    if kospi_daily is None or kospi_daily.empty:
+        return []
+
+    bench_weekly = pd.to_numeric(kospi_daily, errors="coerce").ffill().bfill().resample("W-FRI").last().dropna()
+    if len(bench_weekly) < 20:
+        return []
+
+    rrg_list: list[dict] = []
+    for sec_name, grp in sector_groups.items():
+        if not grp:
+            continue
+
+        norm_df = pd.DataFrame({
+            f"{it['code']}_{idx}": it["norm_weekly"]
+            for idx, it in enumerate(grp)
+            if isinstance(it.get("norm_weekly"), pd.Series) and not it["norm_weekly"].empty
+        })
+        if norm_df.empty:
+            continue
+
+        sec_weekly = norm_df.ffill().mean(axis=1).dropna()
+        if len(sec_weekly) < 16:
+            continue
+
+        common_idx = sec_weekly.index.intersection(bench_weekly.index)
+        if len(common_idx) < 16:
+            common_idx = sec_weekly.index.union(bench_weekly.index).sort_values()
+
+        s_aligned = sec_weekly.reindex(common_idx).ffill().bfill()
+        b_aligned = bench_weekly.reindex(common_idx).ffill().bfill()
+
+        raw_rs = (s_aligned / b_aligned.replace(0.0, np.nan)) * 100.0
+        raw_rs = raw_rs.replace([np.inf, -np.inf], np.nan).ffill().bfill()
+
+        rs_smooth = raw_rs.ewm(span=8, adjust=False).mean()
+        rs_base = rs_smooth.rolling(window=24, min_periods=6).mean().replace(0.0, np.nan)
+        rs_ratio_series = ((rs_smooth / rs_base) * 100.0).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0)
+
+        mom_smooth = rs_ratio_series.ewm(span=4, adjust=False).mean()
+        mom_base = mom_smooth.rolling(window=12, min_periods=4).mean().replace(0.0, np.nan)
+        rs_mom_series = ((mom_smooth / mom_base) * 100.0).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0)
+
+        t_len = min(max(2, trail_weeks + 1), len(rs_ratio_series))
+        trail_dates = rs_ratio_series.index[-t_len:]
+        trail_x = [float(v) for v in rs_ratio_series.iloc[-t_len:].tolist()]
+        trail_y = [float(v) for v in rs_mom_series.iloc[-t_len:].tolist()]
+
+        curr_x = trail_x[-1]
+        curr_y = trail_y[-1]
+        cnt = len(grp)
+        s2_c = sum(1 for x in grp if x["stage"] == STAGE_2)
+        s2_pct = (s2_c / cnt * 100.0) if cnt > 0 else 0.0
+
+        rrg_list.append({
+            "sector": sec_name,
+            "stock_count": cnt,
+            "stage2_count": s2_c,
+            "stage2_pct": s2_pct,
+            "rs_ratio": curr_x,
+            "rs_momentum": curr_y,
+            "quadrant": _classify_rrg_quadrant(curr_x, curr_y),
+            "trail_dates": [d.strftime("%Y-%m-%d") for d in trail_dates],
+            "trail_x": trail_x,
+            "trail_y": trail_y,
+        })
+
+    rrg_list.sort(key=lambda x: (-x["rs_ratio"], -x["rs_momentum"], x["sector"]))
+    return rrg_list
+
+
+def _build_rrg_figure(rrg_items: list[dict], selected_sectors: list[str]) -> go.Figure:
+    """Stage2Stocks RRG 기준 4사분면(Leading/Weakening/Lagging/Improving) 및 주간 Trail 차트 생성"""
+    active_items = [it for it in rrg_items if it["sector"] in selected_sectors] if selected_sectors else rrg_items
+
+    all_x = [100.0]
+    all_y = [100.0]
+    for it in active_items:
+        all_x.extend(it["trail_x"])
+        all_y.extend(it["trail_y"])
+
+    x_span = max(max(all_x) - 100.0, 100.0 - min(all_x), 2.5)
+    y_span = max(max(all_y) - 100.0, 100.0 - min(all_y), 2.5)
+    x_min, x_max = 100.0 - x_span * 1.2, 100.0 + x_span * 1.2
+    y_min, y_max = 100.0 - y_span * 1.2, 100.0 + y_span * 1.2
+
+    fig = go.Figure()
+
+    # 4사분면 배경 음영 (시계방향: Improving -> Leading -> Weakening -> Lagging)
+    fig.add_shape(type="rect", x0=100.0, x1=x_max, y0=100.0, y1=y_max, fillcolor="rgba(34, 197, 94, 0.09)", line_width=0, layer="below")
+    fig.add_shape(type="rect", x0=100.0, x1=x_max, y0=y_min, y1=100.0, fillcolor="rgba(245, 158, 11, 0.09)", line_width=0, layer="below")
+    fig.add_shape(type="rect", x0=x_min, x1=100.0, y0=y_min, y1=100.0, fillcolor="rgba(239, 68, 68, 0.09)", line_width=0, layer="below")
+    fig.add_shape(type="rect", x0=x_min, x1=100.0, y0=100.0, y1=y_max, fillcolor="rgba(56, 189, 248, 0.09)", line_width=0, layer="below")
+
+    fig.add_vline(x=100.0, line=dict(color="#94a3b8", width=1.3, dash="dash"))
+    fig.add_hline(y=100.0, line=dict(color="#94a3b8", width=1.3, dash="dash"))
+
+    fig.add_annotation(x=x_max - 0.15, y=y_max - 0.12, text="<b>LEADING (주도)</b>", showarrow=False, xanchor="right", yanchor="top", font=dict(size=11, color="#4ade80"))
+    fig.add_annotation(x=x_max - 0.15, y=y_min + 0.12, text="<b>WEAKENING (둔화)</b>", showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=11, color="#fbbf24"))
+    fig.add_annotation(x=x_min + 0.15, y=y_min + 0.12, text="<b>LAGGING (약세)</b>", showarrow=False, xanchor="left", yanchor="bottom", font=dict(size=11, color="#f87171"))
+    fig.add_annotation(x=x_min + 0.15, y=y_max - 0.12, text="<b>IMPROVING (개선)</b>", showarrow=False, xanchor="left", yanchor="top", font=dict(size=11, color="#38bdf8"))
+
+    for idx, it in enumerate(active_items):
+        color = RRG_PALETTE[idx % len(RRG_PALETTE)]
+        tx = it["trail_x"]
+        ty = it["trail_y"]
+        tdates = it["trail_dates"]
+        marker_size = max(12, min(30, 12 + it["stage2_pct"] * 0.2))
+
+        if len(tx) >= 2:
+            fig.add_trace(
+                go.Scatter(
+                    x=tx[:-1],
+                    y=ty[:-1],
+                    mode="lines+markers",
+                    name=f"{it['sector']} (궤적)",
+                    legendgroup=it["sector"],
+                    showlegend=False,
+                    line=dict(color=color, width=1.8),
+                    marker=dict(size=5, color=color, opacity=0.65),
+                    customdata=tdates[:-1],
+                    hovertemplate=(
+                        f"<b>{it['sector']}</b> (과거 주봉: %{{customdata}})<br>"
+                        "RS-Ratio: %{x:.2f} | RS-Momentum: %{y:.2f}<extra></extra>"
+                    ),
+                )
+            )
+
+        fig.add_trace(
+            go.Scatter(
+                x=[tx[-1]],
+                y=[ty[-1]],
+                mode="markers+text",
+                name=it["sector"],
+                legendgroup=it["sector"],
+                showlegend=True,
+                text=[it["sector"]],
+                textposition="top center",
+                textfont=dict(size=10.5, color="#f8fafc"),
+                marker=dict(
+                    size=marker_size,
+                    color=color,
+                    line=dict(color="#ffffff", width=1.5),
+                ),
+                customdata=[[tdates[-1], it["quadrant"], it["stage2_pct"], it["stock_count"]]],
+                hovertemplate=(
+                    f"<b>{it['sector']}</b> (기준: %{{customdata[0]}})<br>"
+                    "사분면: %{customdata[1]}<br>"
+                    "RS-Ratio: %{x:.2f} | RS-Momentum: %{y:.2f}<br>"
+                    "2단계 종목 비중: %{customdata[2]:.1f}% (%{customdata[3]}개)<extra></extra>"
+                ),
+            )
+        )
+
+    fig.update_layout(
+        title=dict(
+            text=(
+                "<b>섹터 순환매 RRG 차트 (Relative Rotation Graph)</b><br>"
+                "<span style='font-size:11.5px; color:#94a3b8;'>"
+                "가로축: RS-Ratio (100=시장 상대강도) | 세로축: RS-Momentum (100=상대강도 변화율) | 점 크기: 2단계 종목 비중"
+                "</span>"
+            ),
+            font=dict(size=15, color="#f8fafc"),
+            x=0.02,
+            y=0.96,
+        ),
+        paper_bgcolor="#0f172a",
+        plot_bgcolor="#0f172a",
+        height=520,
+        margin=dict(l=55, r=25, t=78, b=50),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=-0.22,
+            xanchor="center",
+            x=0.5,
+            font=dict(size=10, color="#e2e8f0"),
+        ),
+        xaxis=dict(
+            title=dict(text="RS-Ratio (상대강도 · 100 = 벤치마크)", font=dict(size=11, color="#cbd5e1")),
+            range=[x_min, x_max],
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickfont=dict(color="#cbd5e1", size=10),
+        ),
+        yaxis=dict(
+            title=dict(text="RS-Momentum (상대강도 모멘텀 · 100 = 기준)", font=dict(size=11, color="#cbd5e1")),
+            range=[y_min, y_max],
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickfont=dict(color="#cbd5e1", size=10),
+        ),
+    )
+    return fig
 
 
 def _build_stock_chart(item: dict) -> go.Figure:
@@ -668,7 +900,7 @@ def render():
     with col_head:
         st.markdown("## 🌙 엑셀 기반 10분 저녁 루틴 점검 (보유종목 제외)")
         st.caption(
-            f"업로드한 전체 상장종목 일괄 점검: 시장 → 섹터 → 관심 종목 → 장 마감 요약 | 조회 시각: {run_timestamp}"
+            f"업로드한 전체 상장종목 일괄 점검: 시장 → 섹터(RRG) → 관심 종목 → 장 마감 요약 | 조회 시각: {run_timestamp}"
         )
     with col_refresh:
         if st.button("🔄 캐시 새로고침", use_container_width=True, key="refresh_evening_routine"):
@@ -686,7 +918,7 @@ def render():
         st.session_state.pop("routine_batch_cache", None)
         st.info(
             "상장기업 목록 엑셀 파일을 업로드하면 **업로드된 전체 종목**을 대상으로 "
-            "**1. 시장 확인 → 2. 섹터 확인 → 3. 관심 종목 추리기 → 4. 장 마감 요약** 순서로 점검합니다. "
+            "**1. 시장 확인 → 2. 섹터 확인(RRG) → 3. 관심 종목 추리기 → 4. 장 마감 요약** 순서로 점검합니다. "
             "(엑셀 컬럼 예시: `종목코드`, `종목명`, `시장구분`, `섹터`)"
         )
         return
@@ -752,6 +984,10 @@ def render():
     stage2_ratio = (s2_count / total_valid * 100.0) if total_valid > 0 else 0.0
     above_ma30_ratio = (above_ma30_count / total_valid * 100.0) if total_valid > 0 else 0.0
 
+    sector_groups: dict[str, list[dict]] = {}
+    for it in analyzed_items:
+        sector_groups.setdefault(it["sector"], []).append(it)
+
     # --- 1단계: 시장 확인 ---
     with tab1:
         if stage2_ratio >= 35.0:
@@ -777,12 +1013,9 @@ def render():
         ])
         st.dataframe(stage_dist_df, use_container_width=True, hide_index=True)
 
-    # --- 2단계: 섹터 확인 ---
+    # --- 2단계: 섹터 확인 & RRG ---
     with tab2:
-        sector_groups: dict[str, list[dict]] = {}
-        for it in analyzed_items:
-            sector_groups.setdefault(it["sector"], []).append(it)
-
+        kospi_daily, _ = _fetch_benchmarks_daily()
         sector_rows: list[dict] = []
         for sec_name, grp in sector_groups.items():
             cnt = len(grp)
@@ -806,6 +1039,49 @@ def render():
         top_sectors = sec_df.head(3)["섹터"].tolist() if not sec_df.empty else []
         st.markdown(f"### 자금 유입 상위 섹터: **{', '.join(top_sectors) if top_sectors else '없음'}**")
         st.dataframe(sec_df, use_container_width=True, hide_index=True)
+
+        st.markdown("---")
+        st.markdown("### 🔄 섹터 상대순환 그래프 (RRG · Relative Rotation Graph)")
+        col_rrg1, col_rrg2 = st.columns([3, 7])
+        with col_rrg1:
+            trail_weeks = st.slider(
+                "궤적(Trail) 표시 주수",
+                min_value=4,
+                max_value=12,
+                value=8,
+                step=1,
+                key="routine_tab2_rrg_trail",
+            )
+        rrg_items = _compute_sector_rrg_points(sector_groups, kospi_daily, trail_weeks=trail_weeks)
+        all_rrg_sectors = [it["sector"] for it in rrg_items]
+        with col_rrg2:
+            selected_rrg_sectors = st.multiselect(
+                "RRG 차트에 표시할 섹터 선택 (비워두면 전체 섹터 표시)",
+                options=all_rrg_sectors,
+                default=all_rrg_sectors[: min(6, len(all_rrg_sectors))],
+                key="routine_tab2_rrg_sectors",
+            )
+
+        if rrg_items:
+            st.plotly_chart(
+                _build_rrg_figure(rrg_items, selected_rrg_sectors),
+                use_container_width=True,
+                key="routine_tab2_rrg_chart",
+            )
+            rrg_summary_df = pd.DataFrame([
+                {
+                    "섹터": it["sector"],
+                    "RRG 사분면": it["quadrant"],
+                    "RS-Ratio": round(it["rs_ratio"], 2),
+                    "RS-Momentum": round(it["rs_momentum"], 2),
+                    "2단계 비중(%)": round(it["stage2_pct"], 1),
+                    "종목 수": it["stock_count"],
+                }
+                for it in rrg_items
+            ])
+            st.dataframe(rrg_summary_df, use_container_width=True, hide_index=True)
+        else:
+            st.caption("RRG 산출을 위한 벤치마크 또는 섹터 주봉 데이터가 충분하지 않습니다.")
 
     # --- 3단계: 관심 종목 추리기 ---
     with tab3:
