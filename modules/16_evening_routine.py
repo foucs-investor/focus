@@ -564,6 +564,21 @@ def _build_stock_chart(item: dict) -> go.Figure:
     return fig
 
 
+def _extract_clicked_row_index(event) -> int | None:
+    """st.dataframe 행 선택 이벤트에서 선택된 행 인덱스 추출"""
+    if event is None:
+        return None
+    selection = getattr(event, "selection", None)
+    if selection is None and isinstance(event, dict):
+        selection = event.get("selection")
+    rows = getattr(selection, "rows", None) if selection is not None else None
+    if rows is None and isinstance(selection, dict):
+        rows = selection.get("rows")
+    if rows:
+        return int(rows[0])
+    return None
+
+
 def _build_excel_report_bytes(analyzed_items: list[dict], run_date_str: str) -> bytes:
     """점검 결과 요약 및 종목별 4단계·RS 데이터를 엑셀(.xlsx)로 변환"""
     rows = [
@@ -788,7 +803,7 @@ def render():
         ]
         cand_items.sort(key=lambda x: (-int(x["is_early_stage2"]), -x["curr_mrs"], -x["dist_ma30_pct"]))
 
-        st.markdown(f"### 관심 종목 후보 ({len(cand_items):,}개)")
+        st.markdown(f"### 관심 종목 후보 ({len(cand_items):,}개) — 표에서 종목을 클릭하면 아래에 차트가 추가됩니다")
         if not cand_items:
             st.info("현재 필터 조건에 해당하는 2단계 진입/관찰 후보가 없습니다. 체크박스를 해제해 전체 종목을 확인해 보세요.")
         else:
@@ -807,63 +822,105 @@ def render():
                 }
                 for it in cand_items
             ])
-            st.dataframe(cand_df, use_container_width=True, hide_index=True)
-
-            label_map = {f"{it['name']} ({it['code']}) · {it['setup_tag']}": it for it in cand_items}
-            selected_labels = st.multiselect(
-                "차트로 상세 확인할 관심 종목 선택 (최대 4개 권장)",
-                options=list(label_map.keys()),
-                default=list(label_map.keys())[:2],
-                key="routine_tab3_chart_select",
+            tab3_event = st.dataframe(
+                cand_df,
+                use_container_width=True,
+                hide_index=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="routine_tab3_table",
             )
-            for lbl in selected_labels[:4]:
-                st.plotly_chart(_build_stock_chart(label_map[lbl]), use_container_width=True)
+
+            clicked_idx = _extract_clicked_row_index(tab3_event)
+            if clicked_idx is not None and 0 <= clicked_idx < len(cand_items):
+                picked_item = cand_items[clicked_idx]
+                st.markdown(f"#### 📌 클릭한 종목 차트: **{picked_item['name']} ({picked_item['code']})**")
+                st.plotly_chart(
+                    _build_stock_chart(picked_item),
+                    use_container_width=True,
+                    key=f"routine_tab3_clicked_chart_{picked_item['code']}",
+                )
+            else:
+                st.caption("기본 상위 관심 종목 차트입니다. 표의 다른 행을 클릭하면 해당 종목 차트가 아래에 추가됩니다.")
+                for idx_top, top_item in enumerate(cand_items[:2]):
+                    st.plotly_chart(
+                        _build_stock_chart(top_item),
+                        use_container_width=True,
+                        key=f"routine_tab3_default_chart_{top_item['code']}_{idx_top}",
+                    )
 
     # --- 4단계: 장 마감 요약 ---
     with tab4:
         entered_s2 = [it for it in analyzed_items if it["entered_stage2"]]
         exited_s2 = [it for it in analyzed_items if it["exited_stage2_bad"]]
 
-        st.markdown("### 오늘의 주요 변화 요약")
+        st.markdown("### 오늘의 주요 변화 요약 — 표에서 종목을 클릭하면 아래에 차트가 추가됩니다")
         c_left, c_right = st.columns(2)
+
         with c_left:
             st.markdown(f"#### 🟢 2단계(상승) 신규 편입 ({len(entered_s2):,}개)")
             if entered_s2:
-                st.dataframe(
-                    pd.DataFrame([
-                        {
-                            "종목명": it["name"],
-                            "코드": it["code"],
-                            "섹터": it["sector"],
-                            "직전단계": it["prev_stage"],
-                            "현재가(원)": f"{it['curr_price']:,.0f}",
-                            "Mansfield RS(%)": f"{it['curr_mrs']:+.2f}%",
-                        }
-                        for it in entered_s2
-                    ]),
+                ent_df = pd.DataFrame([
+                    {
+                        "종목명": it["name"],
+                        "코드": it["code"],
+                        "섹터": it["sector"],
+                        "직전단계": it["prev_stage"],
+                        "현재가(원)": f"{it['curr_price']:,.0f}",
+                        "Mansfield RS(%)": f"{it['curr_mrs']:+.2f}%",
+                    }
+                    for it in entered_s2
+                ])
+                ent_event = st.dataframe(
+                    ent_df,
                     use_container_width=True,
                     hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    key="routine_tab4_entered_table",
                 )
+                ent_idx = _extract_clicked_row_index(ent_event)
+                if ent_idx is not None and 0 <= ent_idx < len(entered_s2):
+                    ent_item = entered_s2[ent_idx]
+                    st.markdown(f"**선택 종목 차트:** {ent_item['name']} ({ent_item['code']})")
+                    st.plotly_chart(
+                        _build_stock_chart(ent_item),
+                        use_container_width=True,
+                        key=f"routine_tab4_entered_chart_{ent_item['code']}",
+                    )
             else:
                 st.caption("신규 2단계 진입 종목이 없습니다.")
 
         with c_right:
             st.markdown(f"#### 🟠 2단계 → 3·4단계 국면 전환 ({len(exited_s2):,}개)")
             if exited_s2:
-                st.dataframe(
-                    pd.DataFrame([
-                        {
-                            "종목명": it["name"],
-                            "코드": it["code"],
-                            "섹터": it["sector"],
-                            "현재단계": it["stage"],
-                            "현재가(원)": f"{it['curr_price']:,.0f}",
-                            "30주선 이격(%)": f"{it['dist_ma30_pct']:+.2f}%",
-                        }
-                        for it in exited_s2
-                    ]),
+                ext_df = pd.DataFrame([
+                    {
+                        "종목명": it["name"],
+                        "코드": it["code"],
+                        "섹터": it["sector"],
+                        "현재단계": it["stage"],
+                        "현재가(원)": f"{it['curr_price']:,.0f}",
+                        "30주선 이격(%)": f"{it['dist_ma30_pct']:+.2f}%",
+                    }
+                    for it in exited_s2
+                ])
+                ext_event = st.dataframe(
+                    ext_df,
                     use_container_width=True,
                     hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    key="routine_tab4_exited_table",
                 )
+                ext_idx = _extract_clicked_row_index(ext_event)
+                if ext_idx is not None and 0 <= ext_idx < len(exited_s2):
+                    ext_item = exited_s2[ext_idx]
+                    st.markdown(f"**선택 종목 차트:** {ext_item['name']} ({ext_item['code']})")
+                    st.plotly_chart(
+                        _build_stock_chart(ext_item),
+                        use_container_width=True,
+                        key=f"routine_tab4_exited_chart_{ext_item['code']}",
+                    )
             else:
                 st.caption("2단계에서 3·4단계로 전환된 종목이 없습니다.")
