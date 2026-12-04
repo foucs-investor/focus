@@ -22,6 +22,7 @@ import yfinance as yf
 # 사이드바 라디오 버튼에 표시될 메뉴명
 MENU_NAME = "기업별 RS"
 KST = ZoneInfo("Asia/Seoul")
+FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
 
 HEADERS = {
     "User-Agent": (
@@ -98,6 +99,12 @@ FALLBACK_KR_STOCKS: list[dict[str, str]] = [
     {"Code": "058470", "Name": "리노공업", "Market": "KOSDAQ"},
     {"Code": "039030", "Name": "이오테크닉스", "Market": "KOSDAQ"},
 ]
+
+
+def _build_fnguide_url(code: str) -> str:
+    """종목코드 기반 FnGuide 기업분석 URL 생성"""
+    clean_code = (code or "").strip().upper()
+    return FNGUIDE_URL_TEMPLATE.format(code=clean_code)
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -536,6 +543,7 @@ def _prepare_company_item(
         "name": name,
         "market": norm_market,
         "benchmark": bench_label,
+        "fnguide_url": _build_fnguide_url(code),
         "stage": curr_stage,
         "stage_order": stage_order,
         "stage_color": stage_color,
@@ -560,11 +568,13 @@ def _prepare_company_item(
 
 
 def _render_company_header(item: dict) -> None:
-    """개별 기업 카드 상단 헤더 배너 렌더링"""
+    """개별 기업 카드 상단 헤더 배너 렌더링 (기업명(티커) 옆 FnGuide 링크 포함)"""
     safe_name = item["name"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_code = item["code"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_mkt = item["market"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_bench = item["benchmark"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    fnguide_url = item.get("fnguide_url") or _build_fnguide_url(item["code"])
     stage_color = item["stage_color"]
 
     breakout_badge = ""
@@ -593,10 +603,21 @@ def _render_company_header(item: dict) -> None:
       border-radius: 8px;
       margin-bottom: 6px;
     ">
-      <div style="display: flex; align-items: center; flex-wrap: wrap;">
+      <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
         <span style="color: #f8fafc; font-weight: 700; font-size: 14px;">
-          [{safe_mkt} · vs {safe_bench}] {safe_name} ({item['code']})
+          [{safe_mkt} · vs {safe_bench}] {safe_name} ({safe_code})
         </span>
+        <a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" style="
+          color: #38bdf8;
+          background-color: rgba(56, 189, 248, 0.14);
+          border: 1px solid rgba(56, 189, 248, 0.45);
+          padding: 1px 7px;
+          border-radius: 6px;
+          font-size: 11px;
+          font-weight: 700;
+          text-decoration: none;
+          line-height: 1.4;
+        ">FnGuide ↗</a>
         {breakout_badge}
       </div>
       <span style="
@@ -1285,6 +1306,7 @@ def render():
         {
             "기업명": it["name"],
             "종목코드": it["code"],
+            "FnGuide": it["fnguide_url"],
             "소속 시장": it["market"],
             "RS 기준지수": it["benchmark"],
             "주식 단계": it["stage"],
@@ -1298,7 +1320,14 @@ def render():
         }
         for it in items
     ])
-    st.dataframe(summary_df, use_container_width=True, hide_index=True)
+    st.dataframe(
+        summary_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "FnGuide": st.column_config.LinkColumn("FnGuide", display_text="기업정보 ↗"),
+        },
+    )
 
     st.markdown("---")
 
