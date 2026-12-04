@@ -515,13 +515,90 @@ def _evaluate_latest_breakout(
     return bool(vol_2x and crossed_ma), float(vol_ratio), crossed_ma
 
 
+def _scan_recent_daily_breakouts(
+    s_daily: pd.Series, ma200: pd.Series, d_vol: pd.Series, window_days: int = 5, vol_lookback: int = 20
+) -> dict:
+    """
+    최근 1주일(기본 5영업일) 동안 하루라도 일봉 돌파 기준을 충족했는지 검사하고
+    충족 일자 및 돌파 시기를 반환합니다.
+    """
+    n = len(s_daily)
+    if n < 2 or d_vol.empty:
+        return {
+            "is_breakout": False,
+            "breakout_dates": [],
+            "latest_breakout_date": None,
+            "latest_breakout_price": None,
+            "max_vol_ratio": 0.0,
+            "latest_vol_ratio": 0.0,
+        }
+
+    start_pos = max(1, n - window_days)
+    hits: list[dict] = []
+
+    for pos in range(start_pos, n):
+        curr_close = float(s_daily.iloc[pos])
+        prev_close = float(s_daily.iloc[pos - 1])
+        curr_ma = float(ma200.iloc[pos]) if pd.notna(ma200.iloc[pos]) else np.nan
+        prev_ma = float(ma200.iloc[pos - 1]) if pd.notna(ma200.iloc[pos - 1]) else np.nan
+
+        crossed_ma = bool(
+            np.isfinite(curr_ma)
+            and np.isfinite(prev_ma)
+            and prev_close <= prev_ma
+            and curr_close >= curr_ma
+        )
+
+        curr_vol = float(d_vol.iloc[pos])
+        prior_start = max(0, pos - vol_lookback)
+        prior_vol = d_vol.iloc[prior_start:pos]
+        avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
+        vol_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
+        vol_2x = bool(vol_ratio >= 2.0)
+
+        if crossed_ma and vol_2x:
+            dt_obj = pd.Timestamp(s_daily.index[pos])
+            hits.append({
+                "date": dt_obj,
+                "date_str": dt_obj.strftime("%Y-%m-%d"),
+                "price": curr_close,
+                "vol_ratio": float(vol_ratio),
+            })
+
+    if not hits:
+        curr_vol = float(d_vol.iloc[-1])
+        prior_vol = d_vol.iloc[-(vol_lookback + 1) : -1] if n >= (vol_lookback + 1) else d_vol.iloc[:-1]
+        avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
+        latest_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
+        return {
+            "is_breakout": False,
+            "breakout_dates": [],
+            "latest_breakout_date": None,
+            "latest_breakout_price": None,
+            "max_vol_ratio": 0.0,
+            "latest_vol_ratio": float(latest_ratio),
+        }
+
+    latest_hit = hits[-1]
+    max_ratio = max(h["vol_ratio"] for h in hits)
+    return {
+        "is_breakout": True,
+        "breakout_dates": [h["date_str"] for h in hits],
+        "latest_breakout_date": latest_hit["date"],
+        "latest_breakout_date_str": latest_hit["date_str"],
+        "latest_breakout_price": latest_hit["price"],
+        "max_vol_ratio": float(max_ratio),
+        "latest_vol_ratio": float(latest_hit["vol_ratio"]),
+    }
+
+
 def _prepare_daily_200ma_payload(
     s_daily_full: pd.Series,
     v_daily_full: pd.Series,
     bench_daily_full: pd.Series,
     bench_label: str,
 ) -> dict | None:
-    """일봉 200일 이동평균선 기준 차트 페이로드 생성"""
+    """일봉 200일 이동평균선 기준 차트 페이로드 생성 (최근 1주일 내 돌파 시 시기 표기)"""
     if len(s_daily_full) < 20:
         return None
 
@@ -554,7 +631,9 @@ def _prepare_daily_200ma_payload(
     curr_rs_1d = float(rs_1d.iloc[-1]) if not rs_1d.empty else np.nan
     dist_pct = ((curr_price - curr_ma200) / curr_ma200 * 100.0) if (np.isfinite(curr_ma200) and curr_ma200 > 0) else 0.0
 
-    is_breakout, vol_ratio_20d, _ = _evaluate_latest_breakout(s_daily, ma200, d_vol, lookback=20)
+    brk_info = _scan_recent_daily_breakouts(s_daily, ma200, d_vol, window_days=5, vol_lookback=20)
+    is_breakout = bool(brk_info["is_breakout"])
+    vol_ratio_20d = float(brk_info["max_vol_ratio"]) if is_breakout else float(brk_info["latest_vol_ratio"])
 
     return {
         "timeframe": "daily",
@@ -573,6 +652,10 @@ def _prepare_daily_200ma_payload(
         "curr_rs_1p": curr_rs_1d,
         "dist_pct": dist_pct,
         "is_breakout": is_breakout,
+        "breakout_dates": brk_info["breakout_dates"],
+        "latest_breakout_date": brk_info["latest_breakout_date"],
+        "latest_breakout_date_str": brk_info.get("latest_breakout_date_str"),
+        "latest_breakout_price": brk_info["latest_breakout_price"],
         "vol_ratio": vol_ratio_20d,
         "close": s_daily,
         "vol": d_vol,
@@ -696,6 +779,8 @@ def _render_company_header(item: dict, override_payload: dict | None = None) -> 
         safe_stage = str(override_payload["stage"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         stage_color = override_payload["stage_color"]
         show_breakout = bool(override_payload.get("is_breakout", False))
+        brk_date_str = str(override_payload.get("latest_breakout_date_str") or "").strip()
+        brk_text = f"돌파 ({brk_date_str})" if brk_date_str else "돌파"
         tf_badge = (
             '<span style="background-color: #0284c7; color: #ffffff; padding: 2px 7px; '
             'border-radius: 10px; font-size: 11px; font-weight: 700; flex-shrink: 0; '
@@ -705,12 +790,13 @@ def _render_company_header(item: dict, override_payload: dict | None = None) -> 
         safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         stage_color = item["stage_color"]
         show_breakout = bool(item.get("is_breakout", False))
+        brk_text = "돌파"
         tf_badge = ""
 
     breakout_badge = (
-        '<span style="background-color: #f59e0b; color: #0f172a; padding: 2px 8px; '
-        'border-radius: 10px; font-size: 11px; font-weight: 800; flex-shrink: 0; '
-        'margin-left: 8px;">돌파</span>'
+        f'<span style="background-color: #f59e0b; color: #0f172a; padding: 2px 8px; '
+        f'border-radius: 10px; font-size: 11px; font-weight: 800; flex-shrink: 0; '
+        f'margin-left: 8px;">{brk_text}</span>'
         if show_breakout
         else ""
     )
@@ -733,9 +819,13 @@ def _render_company_header(item: dict, override_payload: dict | None = None) -> 
 def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Figure:
     """
     daily_payload가 None이면 주봉(30주선) 차트,
-    daily_payload가 주어지면 일봉(200일선) 차트를 생성합니다.
+    daily_payload가 주어지면 일봉(200일선, 최근 1주일 내 돌파 시 시기 표기) 차트를 생성합니다.
     """
     is_daily = daily_payload is not None
+    brk_dates_list: list[str] = []
+    brk_dt_marker = None
+    brk_px_marker = None
+    brk_date_str = ""
 
     if is_daily:
         s_close: pd.Series = daily_payload["close"]
@@ -748,6 +838,10 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
         stage_series: pd.Series = daily_payload["stage_series"]
         stage_blocks: list[dict] = daily_payload["stage_blocks"]
         is_breakout: bool = bool(daily_payload.get("is_breakout", False))
+        brk_dates_list = list(daily_payload.get("breakout_dates") or [])
+        brk_date_str = str(daily_payload.get("latest_breakout_date_str") or "")
+        brk_dt_marker = daily_payload.get("latest_breakout_date")
+        brk_px_marker = daily_payload.get("latest_breakout_price")
         ma_name = daily_payload["ma_label"]
         ma_short = daily_payload["ma_short_label"]
         vol_ma_name = daily_payload["vol_ma_label"]
@@ -789,6 +883,10 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
         price_unit_lbl = "주봉 종가"
         vol_unit_lbl = "주봉 거래량"
         chart_title_suffix = ""
+        if is_breakout and len(s_close) > 0:
+            brk_dt_marker = s_close.index[-1]
+            brk_px_marker = float(s_close.iloc[-1])
+            brk_date_str = pd.Timestamp(brk_dt_marker).strftime("%Y-%m-%d")
 
     fig = make_subplots(
         rows=3,
@@ -873,19 +971,19 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
         col=1,
     )
 
-    if is_breakout and len(s_close) > 0:
-        last_dt = s_close.index[-1]
-        last_px = float(s_close.iloc[-1])
+    if is_breakout and brk_dt_marker is not None and brk_px_marker is not None:
+        marker_name = f"돌파 ({brk_date_str})" if brk_date_str else "돌파 (Breakout)"
+        box_label = f"<b>돌파 · {brk_date_str}</b>" if (is_daily and brk_date_str) else "<b>돌파</b>"
         fig.add_trace(
             go.Scatter(
-                x=[last_dt],
-                y=[last_px],
+                x=[brk_dt_marker],
+                y=[float(brk_px_marker)],
                 mode="markers",
-                name="돌파 (Breakout)",
+                name=marker_name,
                 marker=dict(symbol="triangle-up", size=13, color="#facc15", line=dict(color="#0f172a", width=1.2)),
                 hovertemplate=(
-                    "날짜: %{x|%Y-%m-%d}<br>"
-                    "종가: %{y:,.0f}원<br>"
+                    "돌파 시기: %{x|%Y-%m-%d}<br>"
+                    "돌파 종가: %{y:,.0f}원<br>"
                     f"평균 거래량 대비: {vol_ratio:.2f}배 ({ma_short} 돌파)<extra></extra>"
                 ),
             ),
@@ -897,7 +995,7 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
             y=0.96,
             xref="x domain",
             yref="y domain",
-            text="<b>돌파</b>",
+            text=box_label,
             showarrow=False,
             xanchor="left",
             yanchor="top",
@@ -997,10 +1095,17 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
     ma_str = f"{curr_ma:,.0f}" if pd.notna(curr_ma) else "-"
     mrs_str = f"{curr_mrs:+.2f}%" if pd.notna(curr_mrs) else "-"
     vol_ratio_str = f"{vol_ratio:.2f}배"
+    brk_summary_part = ""
+    if is_daily:
+        if is_breakout and brk_dates_list:
+            brk_summary_part = f" | 최근 1주 돌파: {', '.join(brk_dates_list)}"
+        else:
+            brk_summary_part = " | 최근 1주 돌파: 없음"
+
     footer_summary = (
         f"시장: {item['market']} (기준: {bench_label}) | 현재가: {curr_px:,.0f}원 | "
         f"{ma_short}: {ma_str}원 ({dist_pct:+.2f}%) | {vol_ratio_lbl}: {vol_ratio_str} | "
-        f"Mansfield RS: {mrs_str}"
+        f"Mansfield RS: {mrs_str}{brk_summary_part}"
     )
 
     fig.add_annotation(
