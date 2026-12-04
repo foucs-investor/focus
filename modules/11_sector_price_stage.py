@@ -387,43 +387,56 @@ def _compute_mansfield_rs(s_weekly: pd.Series, kospi_daily: pd.Series) -> tuple[
     return mrs, rs_1w_ratio
 
 
-def _classify_stage_at_point(curr_price: float, curr_ma: float, prev_ma_4w: float) -> str:
-    """특정 주봉 시점의 주가, 30주 이평선, 4주 전 이평선으로 와인스타인 4단계 판별"""
-    if not (np.isfinite(curr_price) and np.isfinite(curr_ma) and np.isfinite(prev_ma_4w)) or curr_ma <= 0:
-        return "데이터 부족"
-
-    ma_slope_pct = ((curr_ma - prev_ma_4w) / prev_ma_4w * 100.0) if prev_ma_4w > 0 else 0.0
-
-    if curr_price >= curr_ma and ma_slope_pct > 0.15:
-        return "2단계 (상승 국면)"
-    elif curr_price < curr_ma and ma_slope_pct < -0.15:
-        return "4단계 (하락 국면)"
-    elif curr_price >= curr_ma and ma_slope_pct <= 0.15:
-        return "3단계 (천장/횡보)"
-    else:
-        return "1단계 (바닥/기초)"
-
-
-def _compute_stage_series_and_blocks(
-    weekly_close: pd.Series, ma30: pd.Series
-) -> tuple[pd.Series, list[dict]]:
-    """주봉 전체 시계열의 단계 시리즈와 연속된 동일 단계 구간(블록) 목록 생성"""
+def _classify_stage_sequence(weekly_close: pd.Series, ma30: pd.Series) -> list[str]:
+    """
+    스탠 와인스타인 4단계 순환 논리에 따른 시계열 단계 판별:
+    - 명확한 상승 추세(주가 >= 30주선 & 30주선 기울기 상승) -> 2단계 (상승 국면)
+    - 명확한 하락 추세(주가 < 30주선 & 30주선 기울기 하락) -> 4단계 (하락 국면)
+    - 30주선이 평평해지거나 주가가 30주선 부근에서 횡보하는 구간:
+      * 직전 추세가 2단계(상승)였으면 -> 3단계 (천장/횡보)
+      * 직전 추세가 4단계(하락)였으면 -> 1단계 (바닥/기초)
+    """
     stages: list[str] = []
     closes = weekly_close.to_numpy(dtype=float)
     mas = ma30.to_numpy(dtype=float)
+    prev_trend: str | None = None
 
     for i in range(len(weekly_close)):
         c_val = closes[i]
         m_val = mas[i]
         prev_idx = max(0, i - 4)
         prev_m = mas[prev_idx]
-        stages.append(_classify_stage_at_point(c_val, m_val, prev_m))
 
-    stage_series = pd.Series(stages, index=weekly_close.index, dtype=str)
+        if not (np.isfinite(c_val) and np.isfinite(m_val) and np.isfinite(prev_m)) or m_val <= 0:
+            stages.append("데이터 부족")
+            continue
 
+        ma_slope_pct = ((m_val - prev_m) / prev_m * 100.0) if prev_m > 0 else 0.0
+
+        if c_val >= m_val and ma_slope_pct > 0.15:
+            stage = "2단계 (상승 국면)"
+            prev_trend = "2단계"
+        elif c_val < m_val and ma_slope_pct < -0.15:
+            stage = "4단계 (하락 국면)"
+            prev_trend = "4단계"
+        else:
+            if prev_trend == "2단계":
+                stage = "3단계 (천장/횡보)"
+            elif prev_trend == "4단계":
+                stage = "1단계 (바닥/기초)"
+            else:
+                stage = "3단계 (천장/횡보)" if c_val >= m_val else "1단계 (바닥/기초)"
+
+        stages.append(stage)
+
+    return stages
+
+
+def _build_stage_blocks(weekly_close: pd.Series, stages: list[str]) -> list[dict]:
+    """연속된 동일 단계 구간(블록) 목록 생성"""
     blocks: list[dict] = []
-    if len(weekly_close) == 0:
-        return stage_series, blocks
+    if len(weekly_close) == 0 or not stages:
+        return blocks
 
     start_idx = 0
     cur_stage = stages[0]
@@ -446,6 +459,16 @@ def _compute_stage_series_and_blocks(
         "start_date": weekly_close.index[start_idx],
         "end_date": weekly_close.index[len(stages) - 1],
     })
+    return blocks
+
+
+def _compute_stage_series_and_blocks(
+    weekly_close: pd.Series, ma30: pd.Series
+) -> tuple[pd.Series, list[dict]]:
+    """주봉 전체 시계열의 단계 시리즈와 연속된 동일 단계 구간(블록) 목록 생성"""
+    stages = _classify_stage_sequence(weekly_close, ma30)
+    stage_series = pd.Series(stages, index=weekly_close.index, dtype=str)
+    blocks = _build_stage_blocks(weekly_close, stages)
     return stage_series, blocks
 
 
@@ -492,7 +515,7 @@ def _prepare_weekly_stage_items(
         mrs = mrs_full.loc[mask_2y]
         rs_1w = rs_1w_full.loc[mask_2y]
         stage_series = stage_full.loc[mask_2y]
-        _, stage_blocks = _compute_stage_series_and_blocks(s_weekly, ma30)
+        stage_blocks = _build_stage_blocks(s_weekly, stage_series.tolist())
 
         full_name = _clean_etf_name(
             name_map.get(ticker) or name_map.get(short_t),
@@ -558,7 +581,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
         row_heights=[0.66, 0.34],
     )
 
-    # 1) 와인스타인 단계별 배경 구간 음영 및 상단 단계 라벨 (상단 차트)
     for blk in stage_blocks:
         st_label = blk["stage"]
         style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE["데이터 부족"])
@@ -588,7 +610,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
                 font=dict(size=9.5, color=style["line"]),
             )
 
-    # 2) 주봉 종가를 단계별 색상 세그먼트로 연결 표시
     seen_stages: set[str] = set()
     for blk in stage_blocks:
         s_idx = blk["start_idx"]
@@ -622,7 +643,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             col=1,
         )
 
-    # 3) 30주 이동평균선
     fig.add_trace(
         go.Scatter(
             x=ma30.index,
@@ -636,7 +656,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
         col=1,
     )
 
-    # 4) 하단 패널: Mansfield Relative Strength (52주 이동평균 기준 %)
     mrs_arr = mrs_trend.to_numpy(dtype=float)
     mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
     if mrs_finite.size > 0:
