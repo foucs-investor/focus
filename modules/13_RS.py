@@ -216,7 +216,7 @@ def _parse_company_queries(raw_text: str) -> list[str]:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_index_2y(fdr_symbol: str, yf_symbol: str) -> pd.Series:
-    """지수(KOSPI/KOSDAQ) 최근 2년+52주(약 3년) 일봉 종가 조회"""
+    """지수(KOSPI/KOSDAQ) 일봉 종가 조회"""
     try:
         import FinanceDataReader as fdr
 
@@ -262,7 +262,7 @@ def _fetch_kosdaq_2y() -> pd.Series:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_stock_close_2y(code: str, market: str) -> pd.Series:
-    """개별 한국 상장종목 최근 3년 일봉 종가 조회 (2년 주봉 차트 + 30주선 + 52주 MRS 산출용)"""
+    """개별 한국 상장종목 최근 3년 일봉 종가 조회"""
     df = pd.DataFrame()
     try:
         import FinanceDataReader as fdr
@@ -305,8 +305,6 @@ def _compute_mansfield_rs(s_weekly: pd.Series, bench_daily: pd.Series) -> tuple[
     Mansfield Relative Strength (MRS) 계산 (주봉 W-FRI 기준):
     1) RS_Ratio = 종목 주봉 종가 / 벤치마크(KOSPI 또는 KOSDAQ) 주봉 종가
     2) MRS(%) = ((RS_Ratio / SMA(RS_Ratio, 52)) - 1.0) * 100.0
-       - MRS > 0: 최근 52주 평균 상대강도보다 강한 국면(시장 주도력 우위)
-       - MRS < 0: 최근 52주 평균 상대강도보다 약한 국면(시장 열위)
     """
     s_clean = pd.to_numeric(s_weekly, errors="coerce").ffill().bfill()
     if bench_daily is None or bench_daily.empty:
@@ -362,9 +360,7 @@ def _classify_stage_at_point(curr_price: float, curr_ma: float, prev_ma_4w: floa
 def _compute_stage_series_and_blocks(
     weekly_close: pd.Series, ma30: pd.Series
 ) -> tuple[pd.Series, list[dict]]:
-    """
-    주봉 전체 시계열의 단계 시리즈와 연속된 동일 단계 구간(블록) 목록 생성
-    """
+    """주봉 전체 시계열의 단계 시리즈와 연속된 동일 단계 구간(블록) 목록 생성"""
     stages: list[str] = []
     closes = weekly_close.to_numpy(dtype=float)
     mas = ma30.to_numpy(dtype=float)
@@ -414,10 +410,7 @@ def _prepare_company_item(
     kospi_daily: pd.Series,
     kosdaq_daily: pd.Series,
 ) -> dict | None:
-    """
-    개별 기업의 주봉 종가(최근 2년 표시 구간), 30주 이동평균선, 단계 구간 데이터,
-    Mansfield RS(52주 기준 %) 데이터 생성
-    """
+    """개별 기업의 주봉 종가, 30주 이동평균선, 단계 구간 데이터, Mansfield RS 데이터 생성"""
     if s_daily.empty or len(s_daily) < 30:
         return None
 
@@ -434,7 +427,6 @@ def _prepare_company_item(
     mrs_full, rs_1w_full = _compute_mansfield_rs(s_weekly_full, bench_daily)
     stage_full, _ = _compute_stage_series_and_blocks(s_weekly_full, ma30_full)
 
-    # 차트 표시 기간은 최근 2년으로 제한하되, 이동평균선 및 Mansfield RS는 그 이전 데이터로 이미 계산 완료
     chart_cutoff = s_weekly_full.index.max() - pd.DateOffset(years=2)
     mask_2y = s_weekly_full.index >= chart_cutoff
     if mask_2y.sum() < 8:
@@ -525,7 +517,7 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
     ma30: pd.Series = item["ma30"]
     mrs_trend: pd.Series = item["rs"]
     rs_1w: pd.Series = item.get("rs_1w", pd.Series(1.0, index=s_weekly.index))
-    bench_label: str = item.get("benchmark", "KOSPI")
+    bench_label: str = str(item.get("benchmark", "KOSPI"))
     stage_series: pd.Series = item.get("stage_series", pd.Series("데이터 부족", index=s_weekly.index))
     stage_blocks: list[dict] = item.get("stage_blocks", [])
 
@@ -537,7 +529,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
         row_heights=[0.66, 0.34],
     )
 
-    # 1) 와인스타인 단계별 배경 구간 음영 및 상단 단계 라벨 (상단 차트)
     for blk in stage_blocks:
         st_label = blk["stage"]
         style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE["데이터 부족"])
@@ -567,7 +558,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
                 font=dict(size=9.5, color=style["line"]),
             )
 
-    # 2) 주봉 종가를 단계별 색상 세그먼트로 연결 표시
     seen_stages: set[str] = set()
     for blk in stage_blocks:
         s_idx = blk["start_idx"]
@@ -601,7 +591,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             col=1,
         )
 
-    # 3) 30주 이동평균선
     fig.add_trace(
         go.Scatter(
             x=ma30.index,
@@ -615,7 +604,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
         col=1,
     )
 
-    # 4) Mansfield Relative Strength (52주 이동평균 기준 %) 패널
     mrs_arr = mrs_trend.to_numpy(dtype=float)
     mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
     if mrs_finite.size > 0:
@@ -836,15 +824,17 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                     continue
 
                 item = batch[idx]
+                bench_label = str(item.get("benchmark", "KOSPI"))
                 dates = pd.to_datetime(item["dates"])
                 closes = np.array(item["closes"], dtype=float)
                 ma30 = np.array(item["ma30"], dtype=float)
                 stages = item.get("stages", ["데이터 부족"] * len(dates))
-                mrs_vals = pd.Series(item.get("rs", [0.0] * len(dates)), dtype=float).interpolate(
-                    method="linear", limit_direction="both"
-                ).to_numpy(dtype=float)
+                mrs_vals = (
+                    pd.Series(item.get("rs", [0.0] * len(dates)), dtype=float)
+                    .interpolate(method="linear", limit_direction="both")
+                    .to_numpy(dtype=float)
+                )
 
-                # 단계 구간 음영 및 라인 세그먼트
                 for i in range(len(dates) - 1):
                     st_lbl = stages[i]
                     style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE["데이터 부족"])
@@ -858,11 +848,10 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
 
                 ax_top.plot(dates, ma30, color="#ea580c", linewidth=1.6, linestyle="--", label="30주 이동평균선")
 
-                ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item["curr_ma30"]) else "-"
+                ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item.get("curr_ma30", np.nan)) else "-"
                 mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item.get("curr_rs", np.nan)) else "-"
-                bench_lbl = item.get("benchmark", "KOSPI")
                 sub_title = (
-                    f"[{item['stage']}] {item['name']} ({item['code']}) · vs {bench_lbl}\n"
+                    f"[{item['stage']}] {item['name']} ({item['code']}) · vs {bench_label}\n"
                     f"시장: {item['market']} | 현재가: {item['curr_price']:,.0f}원 | "
                     f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | Mansfield RS: {mrs_str}"
                 )
