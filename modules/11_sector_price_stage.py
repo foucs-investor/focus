@@ -1,7 +1,9 @@
 # modules/11_sector_price_stage.py
+import ast
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+import re
 import subprocess
 import sys
 from zoneinfo import ZoneInfo
@@ -14,6 +16,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+import requests
 import streamlit as st
 import yfinance as yf
 from utils import clean_theme_name, download_etf_data, etf_tickers
@@ -21,6 +24,15 @@ from utils import clean_theme_name, download_etf_data, etf_tickers
 # 사이드바 라디오 버튼에 표시될 메뉴명
 MENU_NAME = "섹터별 주식단계"
 KST = ZoneInfo("Asia/Seoul")
+FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://m.stock.naver.com/",
+}
 
 # 주식 단계 오름차순 정렬 우선순위
 STAGE_SORT_ORDER: dict[str, int] = {
@@ -65,8 +77,8 @@ STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
     },
 }
 
-# ETF명 Hover 시 주요 구성 종목 말풍선 표시용 매핑
-ETF_TOP_HOLDINGS: dict[str, list[str]] = {
+# ETF_holdings.txt 파싱 실패 시 활용할 폴백 구성종목 매핑
+FALLBACK_ETF_HOLDINGS: dict[str, list[str]] = {
     "KODEX 반도체": ["SK하이닉스", "삼성전자", "한미반도체", "주성엔지니어링", "심텍"],
     "KODEX AI반도체TOP2플러스": ["SK하이닉스", "삼성전자", "SK스퀘어", "삼성전기", "한미반도체"],
     "KODEX AI반도체핵심장비": ["한미반도체", "원익IPS", "주성엔지니어링", "이오테크닉스", "HPSP"],
@@ -92,12 +104,10 @@ ETF_TOP_HOLDINGS: dict[str, list[str]] = {
     "KIWOOM 의료AI": ["셀트리온", "SK바이오팜", "루닛", "프로티나", "차바이오텍"],
     "KODEX 로봇액티브": ["로보티즈", "레인보우로보틱스", "삼성전자", "현대모비스", "LG전자"],
     "TIGER 소프트웨어": ["NAVER", "카카오", "삼성SDS", "크래프톤", "LG씨엔에스"],
-    "TIGER SOFTWARE": ["NAVER", "카카오", "삼성SDS", "크래프톤", "LG씨엔에스"],
     "TIGER 인터넷TOP10": ["카카오", "서진시스템", "NAVER", "대한광통신", "안랩"],
     "RISE 플랫폼테마": ["NHN", "NICE정보통신", "카카오", "SOOP", "NAVER"],
     "TIGER 미디어컨텐츠": ["스튜디오드래곤", "CJ ENM", "에스엠", "JYP Ent.", "디어유"],
     "RISE 네트워크인프라": ["삼성전자", "SK하이닉스", "삼성전기", "LG이노텍", "이수페타시스"],
-    "RISE 5G테크": ["에이스테크", "오이솔루션", "서진시스템", "이노와이어리스", "RFHIC"],
     "TIGER 200 헬스케어": ["셀트리온", "삼성바이오로직스", "유한양행", "SK바이오팜", "한미약품"],
     "TIGER 조선TOP10": ["HD한국조선해양", "HD현대중공업", "한화오션", "삼성중공업", "HD현대마린솔루션"],
     "PLUS K방산": ["한화에어로스페이스", "한국항공우주", "한화오션", "LIG넥스원", "현대로템"],
@@ -115,7 +125,6 @@ ETF_TOP_HOLDINGS: dict[str, list[str]] = {
     "TIGER 여행레저": ["파라다이스", "아시아나항공", "강원랜드", "대한항공", "호텔신라", "롯데관광개발"],
     "ACE KPOP포커스": ["하이브", "에스엠", "JYP Ent.", "와이지엔터테인먼트", "CJ ENM"],
     "KODEX K-콘텐츠": ["카카오", "NAVER", "크래프톤", "하이브", "엔씨소프트"],
-    "KODEX 미디어&엔터테인먼트": ["하이브", "CJ ENM", "에스엠", "JYP Ent.", "스튜디오드래곤"],
     "KODEX 게임산업": ["크래프톤", "엔씨소프트", "펄어비스", "넷마블", "시프트업"],
     "TIGER 게임TOP10": ["크래프톤", "엔씨소프트", "펄어비스", "넷마블", "NHN"],
     "TIGER 경기방어": ["셀트리온", "KT&G", "KT", "삼성바이오로직스", "SK텔레콤"],
@@ -126,108 +135,105 @@ ETF_TOP_HOLDINGS: dict[str, list[str]] = {
     "ACE K휴머노이드로봇산업TOP2+": ["로보티즈", "현대차", "레인보우로보틱스", "에스피지", "현대모비스"],
     "KoAct 광통신&위성네트워크액티브": ["RF머트리얼즈", "우리로", "대한광통신", "RFHIC", "케이엠더블유"],
     "TIGER 글로벌AI사이버보안": ["Cloudflare", "Okta", "Zscaler", "Palo Alto Networks", "Fortinet"],
+    "KODEX 웹툰&드라마": ["CJ ENM", "스튜디오드래곤", "카카오", "NAVER", "SAMG엔터"],
+    "SOL 우주항공밸류체인": ["에이치브이엠", "스피어", "쎄트렉아이", "인텔리안테크", "대주전자재료"],
     "마이티 신약포커스바이오액티브": ["올릭스", "오스코텍", "한올바이오파마", "알지노믹스", "한미약품"],
 }
 
+# KRX 목록 조회 실패 시 활용할 주요 한국 상장기업 폴백 목록
+FALLBACK_KR_STOCKS: list[dict[str, str]] = [
+    {"Code": "005930", "Name": "삼성전자", "Market": "KOSPI"},
+    {"Code": "000660", "Name": "SK하이닉스", "Market": "KOSPI"},
+    {"Code": "373220", "Name": "LG에너지솔루션", "Market": "KOSPI"},
+    {"Code": "207940", "Name": "삼성바이오로직스", "Market": "KOSPI"},
+    {"Code": "005380", "Name": "현대차", "Market": "KOSPI"},
+    {"Code": "000270", "Name": "기아", "Market": "KOSPI"},
+    {"Code": "068270", "Name": "셀트리온", "Market": "KOSPI"},
+    {"Code": "035420", "Name": "NAVER", "Market": "KOSPI"},
+    {"Code": "035720", "Name": "카카오", "Market": "KOSPI"},
+    {"Code": "012450", "Name": "한화에어로스페이스", "Market": "KOSPI"},
+    {"Code": "042660", "Name": "한화오션", "Market": "KOSPI"},
+    {"Code": "009540", "Name": "HD한국조선해양", "Market": "KOSPI"},
+    {"Code": "267260", "Name": "HD현대일렉트릭", "Market": "KOSPI"},
+    {"Code": "042700", "Name": "한미반도체", "Market": "KOSPI"},
+    {"Code": "007660", "Name": "이수페타시스", "Market": "KOSPI"},
+    {"Code": "222800", "Name": "심텍", "Market": "KOSDAQ"},
+    {"Code": "353200", "Name": "대덕전자", "Market": "KOSPI"},
+    {"Code": "196170", "Name": "알테오젠", "Market": "KOSDAQ"},
+    {"Code": "277810", "Name": "레인보우로보틱스", "Market": "KOSDAQ"},
+    {"Code": "058470", "Name": "리노공업", "Market": "KOSDAQ"},
+    {"Code": "039030", "Name": "이오테크닉스", "Market": "KOSDAQ"},
+]
 
-def _get_top_holdings_text(etf_name: str) -> str:
-    """ETF명에 대응하는 주요 구성 종목 문자열 반환"""
+
+def _build_fnguide_url(code: str) -> str:
+    """종목코드 기반 FnGuide 기업분석 URL 생성"""
+    clean_code = (code or "").strip().upper()
+    return FNGUIDE_URL_TEMPLATE.format(code=clean_code)
+
+
+def _sanitize_filename_part(name: str) -> str:
+    """파일명에 사용할 수 없는 문자 제거 및 공백 정리"""
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", (name or "").strip())
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    return cleaned.strip("_") or "ETF"
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _load_etf_holdings_map() -> dict[str, list[str]]:
+    """ETF_holdings.txt 파일에서 ETF별 구성종목 매핑 로드"""
+    here = Path(__file__).resolve()
+    candidate_files = [
+        here.parent / "ETF_holdings.txt",
+        here.parent.parent / "ETF_holdings.txt",
+        Path("ETF_holdings.txt"),
+        Path("data/ETF_holdings.txt"),
+    ]
+    holdings_map: dict[str, list[str]] = {k: list(v) for k, v in FALLBACK_ETF_HOLDINGS.items()}
+
+    for fpath in candidate_files:
+        if not fpath.exists():
+            continue
+        try:
+            raw_text = fpath.read_text(encoding="utf-8")
+            dict_match = re.search(r"\{[\s\S]*\}", raw_text)
+            if dict_match:
+                parsed = ast.literal_eval(dict_match.group(0))
+                if isinstance(parsed, dict):
+                    loaded: dict[str, list[str]] = {}
+                    for etf_k, comp_v in parsed.items():
+                        etf_name = str(etf_k).strip()
+                        if isinstance(comp_v, (list, tuple, set)):
+                            comps = [str(c).strip() for c in comp_v if str(c).strip()]
+                        elif isinstance(comp_v, str):
+                            comps = [c.strip() for c in re.split(r"[,;\n]+", comp_v) if c.strip()]
+                        else:
+                            comps = []
+                        if etf_name and comps:
+                            loaded[etf_name] = comps
+                    if loaded:
+                        holdings_map.update(loaded)
+            break
+        except Exception:
+            continue
+
+    return holdings_map
+
+
+def _get_holdings_for_etf(etf_name: str, holdings_map: dict[str, list[str]]) -> list[str]:
+    """선택된 ETF명에 해당하는 구성종목 리스트 조회"""
     if not etf_name:
-        return "구성 종목 정보 없음"
-    if etf_name in ETF_TOP_HOLDINGS:
-        return ", ".join(ETF_TOP_HOLDINGS[etf_name])
-    for key, holdings in ETF_TOP_HOLDINGS.items():
-        if key in etf_name or etf_name in key:
-            return ", ".join(holdings)
-    return "구성 종목 정보 준비 중"
-
-
-def group_theme_category(ticker: str, full_name: str, theme_name: str) -> str:
-    """티커, 전체 종목명, 세부 테마명을 기반으로 상위 대분류 테마로 묶어주는 함수"""
-    lower_name = (full_name or "").lower()
-    lower_theme = (theme_name or "").lower()
-
-    if ticker in ["^KS11", "^KQ11"]:
-        return "시장 지표 (KOSPI/KOSDAQ)"
-
-    if any(
-        keyword in lower_name or keyword in lower_theme
-        for keyword in ["화장품", "k뷰티", "k-뷰티", "뷰티", "푸드"]
-    ):
-        return "화장품/음식료"
-
-    elif ticker == "475050.KS" or any(
-        keyword in lower_name or keyword in lower_theme
-        for keyword in [
-            "k-pop",
-            "kpop",
-            "포커스",
-            "엔터",
-            "미디어",
-            "게임",
-            "컨텐츠",
-            "웹툰",
-            "플랫폼",
-            "인터넷",
-            "포털",
-        ]
-    ):
-        return "엔터/컨텐츠/인터넷"
-
-    elif any(
-        keyword in lower_name or keyword in lower_theme
-        for keyword in ["반도체", "소부장", "후공정", "장비", "메모리"]
-    ):
-        return "반도체"
-
-    elif any(
-        keyword in lower_name or keyword in lower_theme
-        for keyword in ["증권", "은행", "금융", "보험", "지주사"]
-    ):
-        return "금융"
-
-    elif any(
-        keyword in lower_name or keyword in lower_theme
-        for keyword in ["바이오", "헬스케어", "제약", "의료기기", "의료"]
-    ):
-        return "바이오/헬스케어"
-
-    elif any(
-        keyword in lower_name or keyword in lower_theme
-        for keyword in ["인공지능", "소프트웨어", "클라우드", "software", "보안", "it"]
-    ):
-        return "IT·소프트웨어"
-
-    elif any(
-        keyword in lower_name or keyword in lower_theme
-        for keyword in ["조선", "방산", "우주", "항공"]
-    ):
-        return "조선/방산"
-
-    elif any(
-        keyword in lower_name or keyword in lower_theme for keyword in ["친환경"]
-    ):
-        return "친환경에너지"
-
-    elif any(
-        keyword in lower_name or keyword in lower_theme
-        for keyword in ["생활소비", "경기소비"]
-    ):
-        return "소비재"
-
-    elif any(
-        keyword in lower_name or keyword in lower_theme
-        for keyword in ["건설", "설비", "원자력"]
-    ):
-        return "AIDC"
-
-    elif any(
-        keyword in lower_name or keyword in lower_theme
-        for keyword in ["로봇", "자동차", "2차전지", "배터리", "전기차", "lfp", "양극재"]
-    ):
-        return "로봇/자동차/2차전지"
-
-    return theme_name
+        return []
+    if etf_name in holdings_map:
+        return list(dict.fromkeys(holdings_map[etf_name]))
+    norm_target = re.sub(r"\s+", "", etf_name).lower()
+    for k, comps in holdings_map.items():
+        if re.sub(r"\s+", "", k).lower() == norm_target:
+            return list(dict.fromkeys(comps))
+    for k, comps in holdings_map.items():
+        if k in etf_name or etf_name in k:
+            return list(dict.fromkeys(comps))
+    return []
 
 
 def _clean_etf_name(raw_name: str | None, ticker: str) -> str:
@@ -310,93 +316,253 @@ def _extract_close_and_volume_dfs(raw_obj) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _load_3y_etf_prices_and_volumes(
-    tickers: list[str],
-) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, str], pd.Series]:
-    """
-    최근 약 3.2년치 ETF 일봉 종가, 거래량 및 코스피(^KS11) 일봉 종가 다운로드
-    """
-    df_close = pd.DataFrame()
-    df_vol = pd.DataFrame()
+def _resolve_etf_catalog(tickers: list[str]) -> dict[str, str]:
+    """ETF 티커 리스트에 대응하는 {ETF명: 티커} 딕셔너리 생성"""
     name_map: dict[str, str] = {}
-    kospi_series = pd.Series(dtype=float)
+    try:
+        res = download_etf_data(tickers, period="5d")
+        if isinstance(res, tuple) and len(res) >= 2 and isinstance(res[1], dict):
+            name_map = {str(k).strip(): str(v).strip() for k, v in res[1].items() if k and v}
+    except Exception:
+        pass
 
-    query_tickers = list(dict.fromkeys(list(tickers) + ["^KS11"]))
+    catalog: dict[str, str] = {}
+    for t in tickers:
+        short_t = t.replace(".KS", "").replace(".KQ", "")
+        raw_n = name_map.get(t) or name_map.get(short_t)
+        display_name = _clean_etf_name(raw_n, t)
+        if display_name not in catalog:
+            catalog[display_name] = t
+    return catalog
 
-    for period_opt in ("3y", "2y"):
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _load_krx_listing() -> pd.DataFrame:
+    """KRX 전체 상장종목(KOSPI/KOSDAQ/KOSDAQ GLOBAL 등) 마스터 로드"""
+    try:
+        import FinanceDataReader as fdr
+
+        df = fdr.StockListing("KRX")
+        if isinstance(df, pd.DataFrame) and not df.empty:
+            cols = {c.lower(): c for c in df.columns}
+            code_col = cols.get("code") or cols.get("symbol")
+            name_col = cols.get("name")
+            market_col = cols.get("market")
+            if code_col and name_col:
+                out = pd.DataFrame({
+                    "Code": df[code_col].astype(str).str.strip().str.zfill(6),
+                    "Name": df[name_col].astype(str).str.strip(),
+                    "Market": df[market_col].astype(str).str.strip() if market_col else "KRX",
+                })
+                out = out[out["Code"].str.len() == 6].drop_duplicates(subset=["Code"])
+                return out.reset_index(drop=True)
+    except Exception:
+        pass
+
+    return pd.DataFrame(FALLBACK_KR_STOCKS)
+
+
+def _normalize_market_label(raw_market: str) -> str:
+    """시장 구분 문자열을 KOSDAQ / KOSPI / KRX 형태로 정규화"""
+    m = (raw_market or "").strip().upper()
+    if "KOSDAQ" in m or m in {"KQ", "KOSDAQ GLOBAL"}:
+        return "KOSDAQ GLOBAL" if "GLOBAL" in m else "KOSDAQ"
+    if "KOSPI" in m or m in {"KS", "STK", "유가증권"}:
+        return "KOSPI"
+    return raw_market.strip() if raw_market else "KRX"
+
+
+def _is_kosdaq_market(market: str) -> bool:
+    """KOSDAQ 또는 KOSDAQ GLOBAL 여부 판별"""
+    m = (market or "").strip().upper()
+    return "KOSDAQ" in m or m == "KQ"
+
+
+def _search_naver_stock_code(query: str) -> tuple[str, str, str] | None:
+    """네이버 자동완성 API로 상장기업명/종목코드 검색"""
+    q = (query or "").strip()
+    if not q:
+        return None
+    url = "https://ac.stock.naver.com/ac"
+    params = {"q": q, "target": "stock"}
+    try:
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=4)
+        resp.raise_for_status()
+        data = resp.json()
+        items = data.get("items") if isinstance(data, dict) else None
+        if isinstance(items, list) and items:
+            for it in items:
+                code = str(it.get("code", "")).strip().upper()
+                name = str(it.get("name", "")).strip()
+                mkt = str(it.get("typeCode", "") or it.get("market", "")).strip()
+                if len(code) == 6 and code.isalnum() and name:
+                    return code, name, _normalize_market_label(mkt)
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_company(query: str, listing_df: pd.DataFrame) -> tuple[str, str, str] | None:
+    """입력된 기업명 또는 6자리 종목코드로 (종목코드, 기업명, 시장구분) 반환"""
+    q = (query or "").strip()
+    if not q:
+        return None
+
+    if not listing_df.empty:
+        exact_name = listing_df[listing_df["Name"] == q]
+        if not exact_name.empty:
+            row = exact_name.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+        exact_code = listing_df[listing_df["Code"] == q.zfill(6)]
+        if not exact_code.empty:
+            row = exact_code.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+        q_compact = re.sub(r"\s+", "", q).lower()
+        compact_match = listing_df[
+            listing_df["Name"].astype(str).apply(lambda x: re.sub(r"\s+", "", x).lower()) == q_compact
+        ]
+        if not compact_match.empty:
+            row = compact_match.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+        partial = listing_df[
+            listing_df["Name"].str.contains(q, case=False, na=False, regex=False)
+        ]
+        if not partial.empty:
+            row = partial.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+    naver_found = _search_naver_stock_code(q)
+    if naver_found:
+        return naver_found
+
+    cleaned = q.split(".")[0].strip().upper()
+    if len(cleaned) == 6 and cleaned.isalnum():
+        return cleaned, q, "KRX"
+
+    return None
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_index_2y(fdr_symbol: str, yf_symbol: str) -> pd.Series:
+    """지수(KOSPI/KOSDAQ) 일봉 종가 조회"""
+    try:
+        import FinanceDataReader as fdr
+
+        idx_df = fdr.DataReader(fdr_symbol)
+        if isinstance(idx_df, pd.DataFrame) and not idx_df.empty and "Close" in idx_df.columns:
+            idx_df.index = pd.to_datetime(idx_df.index)
+            idx_df = idx_df.loc[~idx_df.index.duplicated(keep="last")].sort_index()
+            cutoff = idx_df.index.max() - pd.DateOffset(years=3, months=2)
+            s = pd.to_numeric(idx_df.loc[idx_df.index >= cutoff, "Close"], errors="coerce").dropna()
+            if len(s) >= 30:
+                return s
+    except Exception:
+        pass
+
+    try:
+        yf_df = yf.download(yf_symbol, period="3y", auto_adjust=True, progress=False)
+        if isinstance(yf_df, pd.DataFrame) and not yf_df.empty:
+            if isinstance(yf_df.columns, pd.MultiIndex):
+                yf_df.columns = yf_df.columns.get_level_values(0)
+            yf_df.index = pd.to_datetime(yf_df.index)
+            yf_df = yf_df.loc[~yf_df.index.duplicated(keep="last")].sort_index()
+            if "Close" in yf_df.columns:
+                s = pd.to_numeric(yf_df["Close"], errors="coerce").dropna()
+                if not s.empty:
+                    return s
+    except Exception:
+        pass
+
+    return pd.Series(dtype=float)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_kospi_2y() -> pd.Series:
+    """코스피(^KS11) 일봉 종가 조회"""
+    return _fetch_index_2y("KS11", "^KS11")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_kosdaq_2y() -> pd.Series:
+    """코스닥(^KQ11) 일봉 종가 조회"""
+    return _fetch_index_2y("KQ11", "^KQ11")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_stock_ohlcv_2y(code: str, market: str) -> pd.DataFrame:
+    """개별 상장종목 최근 3년 일봉 종가 및 거래량 조회"""
+    df = pd.DataFrame()
+    is_direct_ticker = "." in code or not code.isalnum()
+
+    if not is_direct_ticker:
         try:
-            res = download_etf_data(query_tickers, period=period_opt)
-            if isinstance(res, tuple) and len(res) >= 2:
-                df_close, df_vol = _extract_close_and_volume_dfs(res[0])
-                if isinstance(res[1], dict):
-                    name_map = {str(k): str(v) for k, v in res[1].items() if k and v}
-            elif isinstance(res, pd.DataFrame):
-                df_close, df_vol = _extract_close_and_volume_dfs(res)
-            if not df_close.empty and len(df_close.dropna(how="all")) >= 200:
-                break
-        except Exception:
-            continue
+            import FinanceDataReader as fdr
 
-    need_yf = (
-        df_close.empty
-        or len(df_close.dropna(how="all")) < 200
-        or "^KS11" not in df_close.columns
-        or df_vol.empty
-    )
-    if need_yf:
-        try:
-            dl = yf.download(query_tickers, period="3y", auto_adjust=True, progress=False)
-            fb_close, fb_vol = _extract_close_and_volume_dfs(dl)
-            if not fb_close.empty:
-                if df_close.empty:
-                    df_close = fb_close
-                else:
-                    for col in fb_close.columns:
-                        if col not in df_close.columns or df_close[col].dropna().empty:
-                            df_close[col] = fb_close[col]
-            if not fb_vol.empty:
-                if df_vol.empty:
-                    df_vol = fb_vol
-                else:
-                    for col in fb_vol.columns:
-                        if col not in df_vol.columns or df_vol[col].dropna().empty:
-                            df_vol[col] = fb_vol[col]
+            fdr_df = fdr.DataReader(code)
+            if isinstance(fdr_df, pd.DataFrame) and not fdr_df.empty and "Close" in fdr_df.columns:
+                df = fdr_df.copy()
         except Exception:
             pass
 
-    if not df_close.empty:
-        for k_col in ["^KS11", "코스피"]:
-            if k_col in df_close.columns:
-                s_k = pd.to_numeric(df_close[k_col], errors="coerce").dropna()
-                if not s_k.empty:
-                    kospi_series = s_k
-                    break
-        df_close = df_close.drop(columns=["^KS11", "^KQ11", "코스피", "코스닥"], errors="ignore")
+    if df.empty:
+        if is_direct_ticker:
+            yf_candidates = [code]
+        else:
+            suffixes = [".KS", ".KQ"]
+            if _is_kosdaq_market(market):
+                suffixes = [".KQ", ".KS"]
+            yf_candidates = [f"{code}{sfx}" for sfx in suffixes]
 
-    if not df_vol.empty:
-        df_vol = df_vol.drop(columns=["^KS11", "^KQ11", "코스피", "코스닥"], errors="ignore")
+        for sym in yf_candidates:
+            try:
+                yf_df = yf.download(sym, period="3y", auto_adjust=True, progress=False)
+                if isinstance(yf_df, pd.DataFrame) and not yf_df.empty:
+                    if isinstance(yf_df.columns, pd.MultiIndex):
+                        yf_df.columns = yf_df.columns.get_level_values(0)
+                    if "Close" in yf_df.columns:
+                        df = yf_df.copy()
+                        break
+            except Exception:
+                continue
 
-    return df_close, df_vol, name_map, kospi_series
+    if df.empty or "Close" not in df.columns:
+        return pd.DataFrame(columns=["Close", "Volume"])
+
+    df.index = pd.to_datetime(df.index)
+    df = df.loc[~df.index.duplicated(keep="last")].sort_index()
+    cutoff = df.index.max() - pd.DateOffset(years=3, months=2)
+    sub = df.loc[df.index >= cutoff].copy()
+
+    close_s = pd.to_numeric(sub["Close"], errors="coerce")
+    vol_s = (
+        pd.to_numeric(sub["Volume"], errors="coerce").fillna(0.0)
+        if "Volume" in sub.columns
+        else pd.Series(0.0, index=sub.index)
+    )
+    out = pd.DataFrame({"Close": close_s, "Volume": vol_s}).dropna(subset=["Close"])
+    return out
 
 
-def _compute_mansfield_rs(s_weekly: pd.Series, kospi_daily: pd.Series) -> tuple[pd.Series, pd.Series]:
+def _compute_mansfield_rs(s_weekly: pd.Series, bench_daily: pd.Series) -> tuple[pd.Series, pd.Series]:
     """
     Mansfield Relative Strength (MRS) 계산 (주봉 W-FRI 기준):
-    1) RS_Ratio = ETF 주봉 종가 / 코스피 주봉 종가
+    1) RS_Ratio = 종목 주봉 종가 / 벤치마크 주봉 종가
     2) MRS(%) = ((RS_Ratio / SMA(RS_Ratio, 52)) - 1.0) * 100.0
-    3) rs_1w_ratio = (해당 ETF 1주간 등락률) / (코스피 1주간 등락률)
     """
     s_clean = pd.to_numeric(s_weekly, errors="coerce").ffill().bfill()
-    if kospi_daily is None or kospi_daily.empty:
+    if bench_daily is None or bench_daily.empty:
         zeros = pd.Series(0.0, index=s_weekly.index, dtype=float)
         ones = pd.Series(1.0, index=s_weekly.index, dtype=float)
         return zeros, ones
 
-    k_clean = pd.to_numeric(kospi_daily, errors="coerce").ffill().bfill()
-    kospi_weekly = k_clean.resample("W-FRI").last().ffill().bfill()
-    kospi_weekly = kospi_weekly.reindex(s_weekly.index).ffill().bfill()
+    b_clean = pd.to_numeric(bench_daily, errors="coerce").ffill().bfill()
+    bench_weekly = b_clean.resample("W-FRI").last().ffill().bfill()
+    bench_weekly = bench_weekly.reindex(s_weekly.index).ffill().bfill()
 
-    rs_ratio = s_clean / kospi_weekly.replace(0.0, np.nan)
+    rs_ratio = s_clean / bench_weekly.replace(0.0, np.nan)
     rs_ratio = rs_ratio.replace([np.inf, -np.inf], np.nan).ffill().bfill()
 
     rs_ma52 = rs_ratio.rolling(window=52, min_periods=12).mean()
@@ -408,8 +574,8 @@ def _compute_mansfield_rs(s_weekly: pd.Series, kospi_daily: pd.Series) -> tuple[
     )
 
     t_1w = s_clean.pct_change(1)
-    k_1w = kospi_weekly.pct_change(1)
-    denom = np.where(k_1w.abs() >= 1e-5, k_1w, np.where(k_1w >= 0, 1e-5, -1e-5))
+    b_1w = bench_weekly.pct_change(1)
+    denom = np.where(b_1w.abs() >= 1e-5, b_1w, np.where(b_1w >= 0, 1e-5, -1e-5))
     rs_1w_ratio = pd.Series(t_1w.to_numpy(dtype=float) / denom, index=s_weekly.index, dtype=float)
     rs_1w_ratio = (
         rs_1w_ratio.replace([np.inf, -np.inf], np.nan)
@@ -421,14 +587,7 @@ def _compute_mansfield_rs(s_weekly: pd.Series, kospi_daily: pd.Series) -> tuple[
 
 
 def _classify_stage_sequence(weekly_close: pd.Series, ma30: pd.Series) -> list[str]:
-    """
-    스탠 와인스타인 4단계 순환 논리에 따른 시계열 단계 판별:
-    - 명확한 상승 추세(주가 >= 30주선 & 30주선 기울기 상승) -> 2단계 (상승 국면)
-    - 명확한 하락 추세(주가 < 30주선 & 30주선 기울기 하락) -> 4단계 (하락 국면)
-    - 30주선이 평평해지거나 주가가 30주선 부근에서 횡보하는 구간:
-      * 직전 추세가 2단계(상승)였으면 -> 3단계 (천장/횡보)
-      * 직전 추세가 4단계(하락)였으면 -> 1단계 (바닥/기초)
-    """
+    """스탠 와인스타인 4단계 순환 논리에 따른 시계열 단계 판별"""
     stages: list[str] = []
     closes = weekly_close.to_numpy(dtype=float)
     mas = ma30.to_numpy(dtype=float)
@@ -508,12 +667,7 @@ def _compute_stage_series_and_blocks(
 def _evaluate_latest_breakout(
     s_weekly: pd.Series, ma30: pd.Series, w_vol: pd.Series
 ) -> tuple[bool, float, bool]:
-    """
-    가장 최근 주봉 기준 Breakout(돌파) 조건 판별:
-    1) 최근 거래량이 직전 4주 평균 거래량의 2배 이상
-    2) 30주 이동평균선을 상향 돌파(직전 주봉 종가 <= 직전 30주선 & 최근 주봉 종가 >= 최근 30주선)
-    반환: (is_breakout, vol_ratio_vs_4w, crossed_ma30)
-    """
+    """가장 최근 주봉 기준 Breakout(돌파) 조건 판별"""
     if len(s_weekly) < 2 or w_vol.empty:
         return False, 0.0, False
 
@@ -538,133 +692,171 @@ def _evaluate_latest_breakout(
     return bool(vol_2x and crossed_ma30), float(vol_ratio), crossed_ma30
 
 
-def _prepare_weekly_stage_items(
-    df_daily: pd.DataFrame,
-    df_vol_daily: pd.DataFrame,
-    tickers: list[str],
-    name_map: dict[str, str],
+def _prepare_company_item(
+    code: str,
+    name: str,
+    market: str,
+    ohlcv_df: pd.DataFrame,
     kospi_daily: pd.Series,
-) -> list[dict]:
-    """각 ETF별 최근 2년 주봉 종가/거래량, 30주 이동평균선, 단계 구간, Mansfield RS, Breakout 판별 후 정렬"""
-    items: list[dict] = []
-    if df_daily.empty:
-        return items
+    kosdaq_daily: pd.Series,
+) -> dict | None:
+    """개별 구성종목 기업의 주봉 종가/거래량, 30주 이동평균선, 단계 구간, Mansfield RS, Breakout 판별 생성"""
+    if ohlcv_df.empty or len(ohlcv_df) < 30 or "Close" not in ohlcv_df.columns:
+        return None
 
-    cutoff_hist = df_daily.index.max() - pd.DateOffset(years=3, months=2)
-    df_hist = df_daily.loc[df_daily.index >= cutoff_hist].copy()
-    df_vol_hist = (
-        df_vol_daily.loc[df_vol_daily.index >= cutoff_hist].copy()
-        if not df_vol_daily.empty
-        else pd.DataFrame()
-    )
-    kospi_hist = (
-        kospi_daily.loc[kospi_daily.index >= cutoff_hist].copy()
-        if not kospi_daily.empty
-        else pd.Series(dtype=float)
+    s_daily = pd.to_numeric(ohlcv_df["Close"], errors="coerce").dropna()
+    if len(s_daily) < 30:
+        return None
+
+    v_daily = (
+        pd.to_numeric(ohlcv_df["Volume"], errors="coerce").reindex(s_daily.index).fillna(0.0)
+        if "Volume" in ohlcv_df.columns
+        else pd.Series(0.0, index=s_daily.index)
     )
 
-    for ticker in tickers:
-        short_t = ticker.replace(".KS", "").replace(".KQ", "")
-        col = ticker if ticker in df_hist.columns else (short_t if short_t in df_hist.columns else None)
-        if col is None:
-            continue
+    s_weekly_full = s_daily.resample("W-FRI").last().dropna()
+    if len(s_weekly_full) < 10:
+        return None
 
-        s_daily = pd.to_numeric(df_hist[col], errors="coerce").dropna()
-        if len(s_daily) < 30:
-            continue
+    w_vol_full = v_daily.resample("W-FRI").sum().reindex(s_weekly_full.index).fillna(0.0)
+    w_vol_ma4_full = w_vol_full.shift(1).rolling(window=4, min_periods=1).mean()
 
-        v_col = (
-            ticker
-            if ticker in df_vol_hist.columns
-            else (short_t if short_t in df_vol_hist.columns else None)
-        )
-        v_daily = (
-            pd.to_numeric(df_vol_hist[v_col], errors="coerce").reindex(s_daily.index).fillna(0.0)
-            if v_col is not None
-            else pd.Series(0.0, index=s_daily.index)
-        )
+    norm_market = _normalize_market_label(market)
+    use_kosdaq = _is_kosdaq_market(norm_market)
+    bench_daily = kosdaq_daily if use_kosdaq else kospi_daily
+    bench_label = "KOSDAQ" if use_kosdaq else "KOSPI"
 
-        s_weekly_full = s_daily.resample("W-FRI").last().dropna()
-        if len(s_weekly_full) < 10:
-            continue
+    ma30_full = s_weekly_full.rolling(window=30, min_periods=10).mean()
+    mrs_full, rs_1w_full = _compute_mansfield_rs(s_weekly_full, bench_daily)
+    stage_full, _ = _compute_stage_series_and_blocks(s_weekly_full, ma30_full)
 
-        w_vol_full = v_daily.resample("W-FRI").sum().reindex(s_weekly_full.index).fillna(0.0)
-        w_vol_ma4_full = w_vol_full.shift(1).rolling(window=4, min_periods=1).mean()
+    chart_cutoff = s_weekly_full.index.max() - pd.DateOffset(years=2)
+    mask_2y = s_weekly_full.index >= chart_cutoff
+    if mask_2y.sum() < 8:
+        mask_2y = pd.Series(True, index=s_weekly_full.index)
 
-        ma30_full = s_weekly_full.rolling(window=30, min_periods=10).mean()
-        mrs_full, rs_1w_full = _compute_mansfield_rs(s_weekly_full, kospi_hist)
-        stage_full, _ = _compute_stage_series_and_blocks(s_weekly_full, ma30_full)
+    s_weekly = s_weekly_full.loc[mask_2y]
+    w_vol = w_vol_full.loc[mask_2y]
+    w_vol_ma4 = w_vol_ma4_full.loc[mask_2y]
+    ma30 = ma30_full.loc[mask_2y]
+    mrs = mrs_full.loc[mask_2y]
+    rs_1w = rs_1w_full.loc[mask_2y]
+    stage_series = stage_full.loc[mask_2y]
+    stage_blocks = _build_stage_blocks(s_weekly, stage_series.tolist())
 
-        chart_cutoff = s_weekly_full.index.max() - pd.DateOffset(years=2)
-        mask_2y = s_weekly_full.index >= chart_cutoff
-        if mask_2y.sum() < 8:
-            mask_2y = pd.Series(True, index=s_weekly_full.index)
+    curr_stage = str(stage_series.iloc[-1]) if not stage_series.empty else "데이터 부족"
+    stage_order = STAGE_SORT_ORDER.get(curr_stage, 99)
+    stage_color = STAGE_VISUAL_STYLE.get(curr_stage, STAGE_VISUAL_STYLE["데이터 부족"])["line"]
 
-        s_weekly = s_weekly_full.loc[mask_2y]
-        w_vol = w_vol_full.loc[mask_2y]
-        w_vol_ma4 = w_vol_ma4_full.loc[mask_2y]
-        ma30 = ma30_full.loc[mask_2y]
-        mrs = mrs_full.loc[mask_2y]
-        rs_1w = rs_1w_full.loc[mask_2y]
-        stage_series = stage_full.loc[mask_2y]
-        stage_blocks = _build_stage_blocks(s_weekly, stage_series.tolist())
+    curr_price = float(s_weekly.iloc[-1])
+    curr_vol = float(w_vol.iloc[-1]) if not w_vol.empty else 0.0
+    curr_ma30 = float(ma30.dropna().iloc[-1]) if not ma30.dropna().empty else np.nan
+    curr_mrs = float(mrs.iloc[-1]) if not mrs.empty else np.nan
+    curr_rs_1w = float(rs_1w.iloc[-1]) if not rs_1w.empty else np.nan
+    dist_pct = ((curr_price - curr_ma30) / curr_ma30 * 100.0) if (np.isfinite(curr_ma30) and curr_ma30 > 0) else 0.0
 
-        full_name = _clean_etf_name(
-            name_map.get(ticker) or name_map.get(short_t),
-            ticker,
-        )
-        raw_theme = clean_theme_name(full_name)
-        sector = group_theme_category(ticker, full_name, raw_theme)
+    is_breakout, vol_ratio_4w, crossed_ma30 = _evaluate_latest_breakout(s_weekly, ma30, w_vol)
 
-        curr_stage = str(stage_series.iloc[-1]) if not stage_series.empty else "데이터 부족"
-        stage_order = STAGE_SORT_ORDER.get(curr_stage, 99)
-        stage_color = STAGE_VISUAL_STYLE.get(curr_stage, STAGE_VISUAL_STYLE["데이터 부족"])["line"]
+    return {
+        "code": code,
+        "name": name,
+        "market": norm_market,
+        "benchmark": bench_label,
+        "fnguide_url": _build_fnguide_url(code),
+        "stage": curr_stage,
+        "stage_order": stage_order,
+        "stage_color": stage_color,
+        "curr_price": curr_price,
+        "curr_vol": curr_vol,
+        "curr_ma30": curr_ma30,
+        "curr_rs": curr_mrs,
+        "curr_rs_1w": curr_rs_1w,
+        "dist_pct": dist_pct,
+        "is_breakout": is_breakout,
+        "vol_ratio_4w": vol_ratio_4w,
+        "crossed_ma30": crossed_ma30,
+        "weekly_close": s_weekly,
+        "weekly_vol": w_vol,
+        "weekly_vol_ma4": w_vol_ma4,
+        "ma30": ma30,
+        "rs": mrs,
+        "rs_1w": rs_1w,
+        "stage_series": stage_series,
+        "stage_blocks": stage_blocks,
+    }
 
-        curr_price = float(s_weekly.iloc[-1])
-        curr_vol = float(w_vol.iloc[-1]) if not w_vol.empty else 0.0
-        curr_ma30 = float(ma30.dropna().iloc[-1]) if not ma30.dropna().empty else np.nan
-        curr_mrs = float(mrs.iloc[-1]) if not mrs.empty else np.nan
-        curr_rs_1w = float(rs_1w.iloc[-1]) if not rs_1w.empty else np.nan
-        dist_pct = ((curr_price - curr_ma30) / curr_ma30 * 100.0) if (np.isfinite(curr_ma30) and curr_ma30 > 0) else 0.0
 
-        is_breakout, vol_ratio_4w, crossed_ma30 = _evaluate_latest_breakout(s_weekly, ma30, w_vol)
+def _render_company_header(item: dict) -> None:
+    """개별 기업 카드 상단 헤더 배너 렌더링 (기업명(티커) 옆 FnGuide 링크 포함)"""
+    safe_name = item["name"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_code = item["code"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_mkt = item["market"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_bench = item["benchmark"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    fnguide_url = item.get("fnguide_url") or _build_fnguide_url(item["code"])
+    stage_color = item["stage_color"]
 
-        items.append({
-            "ticker": ticker,
-            "code": short_t,
-            "name": full_name,
-            "sector": sector,
-            "sub_theme": raw_theme,
-            "stage": curr_stage,
-            "stage_order": stage_order,
-            "stage_color": stage_color,
-            "curr_price": curr_price,
-            "curr_vol": curr_vol,
-            "curr_ma30": curr_ma30,
-            "curr_rs": curr_mrs,
-            "curr_rs_1w": curr_rs_1w,
-            "dist_pct": dist_pct,
-            "is_breakout": is_breakout,
-            "vol_ratio_4w": vol_ratio_4w,
-            "crossed_ma30": crossed_ma30,
-            "weekly_close": s_weekly,
-            "weekly_vol": w_vol,
-            "weekly_vol_ma4": w_vol_ma4,
-            "ma30": ma30,
-            "rs": mrs,
-            "rs_1w": rs_1w,
-            "stage_series": stage_series,
-            "stage_blocks": stage_blocks,
-            "holdings": _get_top_holdings_text(full_name),
-        })
+    breakout_badge = ""
+    if item.get("is_breakout"):
+        breakout_badge = """
+        <span style="
+          background-color: #f59e0b;
+          color: #0f172a;
+          padding: 2px 8px;
+          border-radius: 10px;
+          font-size: 11px;
+          font-weight: 800;
+          flex-shrink: 0;
+          margin-left: 8px;
+        ">돌파</span>
+        """
 
-    items.sort(key=lambda x: (x["stage_order"], -x["dist_pct"], x["name"]))
-    return items
+    html = f"""
+    <div style="
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background-color: #1e293b;
+      border-left: 5px solid {stage_color};
+      padding: 9px 14px;
+      border-radius: 8px;
+      margin-bottom: 6px;
+    ">
+      <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
+        <span style="color: #f8fafc; font-weight: 700; font-size: 14px;">
+          [{safe_mkt} · vs {safe_bench}] {safe_name} ({safe_code})
+        </span>
+        <a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" style="
+          color: #38bdf8;
+          background-color: rgba(56, 189, 248, 0.14);
+          border: 1px solid rgba(56, 189, 248, 0.45);
+          padding: 1px 7px;
+          border-radius: 6px;
+          font-size: 11px;
+          font-weight: 700;
+          text-decoration: none;
+          line-height: 1.4;
+        ">FnGuide ↗</a>
+        {breakout_badge}
+      </div>
+      <span style="
+        background-color: {stage_color};
+        color: #ffffff;
+        padding: 2px 10px;
+        border-radius: 12px;
+        font-size: 12px;
+        font-weight: 700;
+        flex-shrink: 0;
+        margin-left: 8px;
+      ">{safe_stage}</span>
+    </div>
+    """
+    st.markdown(html, unsafe_allow_html=True)
 
 
 def _build_plotly_weekly_chart(item: dict) -> go.Figure:
     """
-    상단: 2년 주봉 종가(1~4단계 구간 음영·색상·라벨) + 30주 이동평균선 + 최근 Breakout '돌파' 표시
+    상단: 2년 주봉 종가(단계별 색상 & 구간 음영·라벨) + 30주 이동평균선 + 최근 Breakout '돌파' 표시
     중단: 주봉 거래량 + 직전 4주 평균 거래량
     하단: Mansfield Relative Strength (52주 이동평균 대비 상대강도 %) 추세 패널 + X축 날짜 하단 요약 문구
     """
@@ -674,6 +866,7 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
     ma30: pd.Series = item["ma30"]
     mrs_trend: pd.Series = item["rs"]
     rs_1w: pd.Series = item.get("rs_1w", pd.Series(1.0, index=s_weekly.index))
+    bench_label: str = str(item.get("benchmark", "KOSPI"))
     stage_series: pd.Series = item.get("stage_series", pd.Series("데이터 부족", index=s_weekly.index))
     stage_blocks: list[dict] = item.get("stage_blocks", [])
     is_breakout: bool = bool(item.get("is_breakout", False))
@@ -770,12 +963,7 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
                 y=[last_px],
                 mode="markers",
                 name="돌파 (Breakout)",
-                marker=dict(
-                    symbol="triangle-up",
-                    size=13,
-                    color="#facc15",
-                    line=dict(color="#0f172a", width=1.2),
-                ),
+                marker=dict(symbol="triangle-up", size=13, color="#facc15", line=dict(color="#0f172a", width=1.2)),
                 hovertemplate=(
                     "날짜: %{x|%Y-%m-%d}<br>"
                     "종가: %{y:,.0f}원<br>"
@@ -873,13 +1061,13 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
             x=mrs_trend.index,
             y=mrs_trend.values,
             mode="lines",
-            name="Mansfield RS (vs KOSPI)",
+            name=f"Mansfield RS (vs {bench_label})",
             line=dict(color="#eab308", width=2.0),
             connectgaps=True,
             customdata=rs_1w.reindex(mrs_trend.index).to_numpy(dtype=float),
             hovertemplate=(
                 "날짜: %{x|%Y-%m-%d}<br>"
-                "Mansfield RS: %{y:+.2f}%<br>"
+                f"Mansfield RS (vs {bench_label}): " + "%{y:+.2f}%<br>"
                 "1주 등락률 비율: %{customdata:.2f}<extra></extra>"
             ),
         ),
@@ -891,7 +1079,7 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
     mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item["curr_rs"]) else "-"
     vol_ratio_str = f"{item.get('vol_ratio_4w', 0.0):.2f}배"
     footer_summary = (
-        f"시장/섹터: {item['sector']} | 현재가: {item['curr_price']:,.0f}원 | "
+        f"시장: {item['market']} (기준: {bench_label}) | 현재가: {item['curr_price']:,.0f}원 | "
         f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | 거래량(4주평균비): {vol_ratio_str} | "
         f"Mansfield RS: {mrs_str}"
     )
@@ -972,119 +1160,6 @@ def _build_plotly_weekly_chart(item: dict) -> go.Figure:
     return fig
 
 
-def _render_etf_title_with_bubble(item: dict) -> None:
-    """ETF 제목에 마우스를 올리면 소속 주요 기업들이 말풍선으로 표시되는 헤더 렌더링"""
-    safe_name = (
-        item["name"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    )
-    safe_sector = (
-        item["sector"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    )
-    safe_stage = (
-        item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    )
-    safe_holdings = (
-        item["holdings"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    )
-    stage_color = item["stage_color"]
-
-    breakout_badge = ""
-    if item.get("is_breakout"):
-        breakout_badge = """
-        <span style="
-          background-color: #f59e0b;
-          color: #0f172a;
-          padding: 2px 8px;
-          border-radius: 10px;
-          font-size: 11px;
-          font-weight: 800;
-          flex-shrink: 0;
-          margin-left: 8px;
-        ">돌파</span>
-        """
-
-    html = f"""
-    <style>
-      .etf-stage-header-wrap {{
-        position: relative;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        background-color: #1e293b;
-        border-left: 5px solid {stage_color};
-        padding: 9px 14px;
-        border-radius: 8px;
-        margin-bottom: 6px;
-        cursor: help;
-      }}
-      .etf-stage-title-text {{
-        color: #f8fafc;
-        font-weight: 700;
-        font-size: 14px;
-        border-bottom: 1px dotted #94a3b8;
-        padding-bottom: 1px;
-      }}
-      .etf-stage-header-wrap:hover .etf-stage-title-text {{
-        color: #fbbf24;
-        border-bottom-color: #fbbf24;
-      }}
-      .etf-stage-popup-card {{
-        display: none;
-        position: absolute;
-        top: 108%;
-        left: 12px;
-        background-color: #020617;
-        color: #f8fafc;
-        border: 1px solid #38bdf8;
-        border-radius: 10px;
-        padding: 10px 14px;
-        font-size: 12.5px;
-        line-height: 1.5;
-        width: max-content;
-        max-width: 360px;
-        white-space: normal;
-        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.75);
-        z-index: 9999;
-        pointer-events: none;
-      }}
-      .etf-stage-popup-card::before {{
-        content: "";
-        position: absolute;
-        bottom: 100%;
-        left: 24px;
-        border-width: 6px;
-        border-style: solid;
-        border-color: transparent transparent #38bdf8 transparent;
-      }}
-      .etf-stage-header-wrap:hover .etf-stage-popup-card {{
-        display: block;
-      }}
-      .etf-stage-badge {{
-        background-color: {stage_color};
-        color: #ffffff;
-        padding: 2px 10px;
-        border-radius: 12px;
-        font-size: 12px;
-        font-weight: 700;
-        flex-shrink: 0;
-        margin-left: 8px;
-      }}
-    </style>
-    <div class="etf-stage-header-wrap">
-      <div style="display: flex; align-items: center; flex-wrap: wrap;">
-        <span class="etf-stage-title-text">[{safe_sector}] {safe_name}</span>
-        {breakout_badge}
-      </div>
-      <span class="etf-stage-badge">{safe_stage}</span>
-      <div class="etf-stage-popup-card">
-        <div style="font-weight:700; color:#38bdf8; margin-bottom:4px;">{safe_name} 주요 구성 기업</div>
-        <div style="color:#f8fafc;">{safe_holdings}</div>
-      </div>
-    </div>
-    """
-    st.markdown(html, unsafe_allow_html=True)
-
-
 def _find_or_install_korean_font_path() -> str | None:
     """PDF 생성 시 한글이 깨지지 않도록 TTF/OTF 한글 폰트 경로를 탐색하거나 설치"""
     here = Path(__file__).resolve()
@@ -1146,9 +1221,9 @@ def _find_or_install_korean_font_path() -> str | None:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> bytes:
+def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str, etf_label: str) -> bytes:
     """
-    PDF 각 종목에 상단(주봉 종가 & 30주선), 중단(거래량 & 4주 평균 거래량),
+    PDF 각 구성종목에 상단(주봉 종가 & 30주선), 중단(거래량 & 4주 평균 거래량),
     하단(Mansfield RS) 3단 차트와 겹치지 않는 크기의 제목 및 '돌파' 표시를 렌더링
     """
     font_path = _find_or_install_korean_font_path()
@@ -1176,7 +1251,7 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
             outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.87, bottom=0.10)
 
             title_text = (
-                f"섹터별 주봉 4단계 · 거래량 & Mansfield RS 리포트  |  "
+                f"{etf_label} 구성종목 RS · 4단계 리포트  |  "
                 f"기준일: {run_date_str}  ({page_idx + 1}/{total_pages})"
             )
             if kr_prop:
@@ -1197,6 +1272,7 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                     continue
 
                 item = batch[idx]
+                bench_label = str(item.get("benchmark", "KOSPI"))
                 dates = pd.to_datetime(item["dates"])
                 closes = np.array(item["closes"], dtype=float)
                 vols = np.array(item.get("vols", [0.0] * len(dates)), dtype=float)
@@ -1237,10 +1313,11 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                     if kr_prop and brk_box:
                         brk_box.set_fontproperties(kr_prop)
 
+                ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item.get("curr_ma30", np.nan)) else "-"
                 mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item.get("curr_rs", np.nan)) else "-"
-                short_name = str(item["name"])[:15]
+                short_name = str(item["name"])[:14]
                 sub_title = (
-                    f"{short_name} [{item['stage'][:4]}] "
+                    f"{short_name}({item['code']}) [{item['stage'][:4]}] "
                     f"{item['curr_price']:,.0f}원 | 30주 {item['dist_pct']:+.1f}% | RS {mrs_str}"
                 )
                 if kr_prop:
@@ -1257,7 +1334,6 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                     for txt in leg.get_texts():
                         txt.set_fontproperties(kr_prop)
 
-                # 중단: 거래량 & 4주 평균 거래량
                 prev_c = np.roll(closes, 1)
                 prev_c[0] = closes[0] if len(closes) > 0 else 0.0
                 bar_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(closes, prev_c)]
@@ -1270,9 +1346,8 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                 ax_vol.tick_params(axis="y", labelsize=6.5)
                 ax_vol.grid(True, linestyle="--", alpha=0.25)
 
-                # 하단: Mansfield RS
                 ax_bot.axhline(0.0, color="#2563eb", linewidth=0.8, linestyle="-", alpha=0.8)
-                ax_bot.plot(dates, mrs_vals, color="#b45309", linewidth=1.2, label="Mansfield RS")
+                ax_bot.plot(dates, mrs_vals, color="#b45309", linewidth=1.2, label=f"RS vs {bench_label}")
                 mrs_finite = mrs_vals[np.isfinite(mrs_vals)]
                 if mrs_finite.size > 0:
                     abs_b = max(abs(float(np.min(mrs_finite))), abs(float(np.max(mrs_finite))), 5.0)
@@ -1284,9 +1359,8 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
                 ax_bot.tick_params(axis="y", labelsize=6.5)
                 ax_bot.grid(True, linestyle="--", alpha=0.25)
 
-                ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item.get("curr_ma30", np.nan)) else "-"
                 foot_txt = (
-                    f"{item['sector']} | 30주선 {ma30_str}원 | "
+                    f"{item['market']}(vs {bench_label}) | 30주선 {ma30_str}원 | "
                     f"거래량 {item.get('vol_ratio_4w', 0.0):.1f}배"
                 )
                 foot_obj = ax_bot.text(
@@ -1307,63 +1381,76 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str) -> by
     return buf.getvalue()
 
 
-def render():
-    now = datetime.now(KST)
-    run_date_str = now.strftime("%Y-%m-%d")
-    file_date_str = now.strftime("%Y%m%d")
-    run_timestamp = now.strftime("%Y-%m-%d %H:%M:%S (KST)")
+def _render_holdings_rs_section(
+    etf_name: str,
+    holdings_queries: list[str],
+    listing_df: pd.DataFrame,
+    kospi_daily: pd.Series,
+    kosdaq_daily: pd.Series,
+    sort_option: str,
+    run_date_str: str,
+    file_date_str: str,
+    section_key_suffix: str,
+) -> None:
+    """단일 ETF의 구성종목들에 대한 RS 요약표·차트·PDF 다운로드를 렌더링"""
+    st.markdown(f"### 🏢 {etf_name} 구성종목 RS 분석")
 
-    col_head, col_refresh = st.columns([8, 2])
-    with col_head:
-        st.markdown("## 📊 섹터별 주식단계 분석 (4단계 구간 & Mansfield RS)")
-        st.caption(
-            f"주식 단계 오름차순(1단계 → 4단계) 정렬 | Mansfield RS = 코스피 대비 52주 이동평균 상대강도(%) | 조회 시각: {run_timestamp}"
-        )
-    with col_refresh:
-        if st.button("🔄 데이터 새로고침", key="refresh_sector_price_stage"):
-            st.cache_data.clear()
-            st.rerun()
-
-    normalized_tickers, pre_names = _normalize_tickers_and_names(etf_tickers, {})
-
-    with st.spinner("최근 ETF 및 코스피 주가 데이터를 불러와 4단계 구간과 Mansfield RS를 계산하는 중입니다..."):
-        df_daily, df_vol_daily, mapped_names, kospi_daily = _load_3y_etf_prices_and_volumes(normalized_tickers)
-        _, merged_names = _normalize_tickers_and_names(etf_tickers, {**pre_names, **mapped_names})
-        all_items = _prepare_weekly_stage_items(df_daily, df_vol_daily, normalized_tickers, merged_names, kospi_daily)
-
-    if not all_items:
-        st.warning("표시할 ETF 주가 데이터가 없습니다. 네트워크 상태 또는 종목 구성을 확인해 주세요.")
+    if not holdings_queries:
+        st.warning(f"`{etf_name}`에 해당하는 구성종목 정보가 `ETF_holdings.txt`에 없습니다.")
         return
 
-    sectors = ["전체"] + sorted(list({item["sector"] for item in all_items}))
-    stages = [
-        "전체",
-        "1단계 (바닥/기초)",
-        "2단계 (상승 국면)",
-        "3단계 (천장/횡보)",
-        "4단계 (하락 국면)",
-    ]
+    resolved_list: list[tuple[str, str, str]] = []
+    seen_codes: set[str] = set()
+    not_found: list[str] = []
 
-    col_f1, col_f2, col_pdf = st.columns([3, 3, 4])
-    with col_f1:
-        selected_sector = st.selectbox("대분류 섹터 필터", sectors, index=0, key="stage_sector_filter")
-    with col_f2:
-        selected_stage = st.selectbox("주식 단계 필터", stages, index=0, key="stage_phase_filter")
+    for q in holdings_queries:
+        res = _resolve_company(q, listing_df)
+        if res is None:
+            not_found.append(q)
+        else:
+            code, name, market = res
+            if code not in seen_codes:
+                seen_codes.add(code)
+                resolved_list.append((code, name, market))
 
-    filtered_items = [
-        item
-        for item in all_items
-        if (selected_sector == "전체" or item["sector"] == selected_sector)
-        and (selected_stage == "전체" or item["stage"] == selected_stage)
-    ]
-    filtered_items.sort(key=lambda x: (x["stage_order"], -x["dist_pct"], x["name"]))
+    if not_found:
+        st.caption(f"종목코드/시장 자동 매칭 미확인 항목 ({etf_name}): {', '.join(not_found)}")
+
+    if not resolved_list:
+        st.warning(f"`{etf_name}` 구성종목 중 조회 가능한 기업이 없습니다.")
+        return
+
+    items: list[dict] = []
+    failed_fetch: list[str] = []
+
+    for code, name, market in resolved_list:
+        ohlcv_df = _fetch_stock_ohlcv_2y(code, market)
+        item = _prepare_company_item(code, name, market, ohlcv_df, kospi_daily, kosdaq_daily)
+        if item is not None:
+            items.append(item)
+        else:
+            failed_fetch.append(f"{name}({code})")
+
+    if failed_fetch:
+        st.warning(f"시세 데이터가 부족하거나 조회되지 않은 구성종목: {', '.join(failed_fetch)}")
+
+    if not items:
+        st.error(f"`{etf_name}` 구성종목의 주가 데이터를 불러오지 못했습니다.")
+        return
+
+    if sort_option == "Mansfield RS 높은 순":
+        items.sort(key=lambda x: -(x["curr_rs"] if pd.notna(x["curr_rs"]) else -1e9))
+    elif sort_option == "주식 단계 오름차순 (1단계 → 4단계)":
+        items.sort(key=lambda x: (x["stage_order"], -x["dist_pct"], x["name"]))
+    elif sort_option == "30주선 대비 이격률 높은 순":
+        items.sort(key=lambda x: -x["dist_pct"])
 
     serializable_for_pdf = [
         {
-            "ticker": it["ticker"],
             "code": it["code"],
             "name": it["name"],
-            "sector": it["sector"],
+            "market": it["market"],
+            "benchmark": it["benchmark"],
             "stage": it["stage"],
             "stage_order": it["stage_order"],
             "curr_price": it["curr_price"],
@@ -1380,59 +1467,140 @@ def render():
             "stages": it["stage_series"].tolist(),
             "rs": [float(v) if pd.notna(v) else 0.0 for v in it["rs"].tolist()],
         }
-        for it in filtered_items
+        for it in items
     ]
 
-    pdf_filename = f"섹터별_주식단계_{file_date_str}.pdf"
+    safe_etf_file = _sanitize_filename_part(etf_name)
+    pdf_filename = f"{safe_etf_file}_구성종목_{file_date_str}.pdf"
+
+    col_info, col_pdf = st.columns([7, 3])
+    with col_info:
+        st.markdown(f"#### 📋 구성종목 요약 (총 {len(items)}개 기업)")
     with col_pdf:
-        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        if serializable_for_pdf:
-            pdf_bytes = _generate_pdf_bytes(serializable_for_pdf, run_date_str)
-            st.download_button(
-                label=f"📥 PDF 다운로드 ({pdf_filename})",
-                data=pdf_bytes,
-                file_name=pdf_filename,
-                mime="application/pdf",
-                use_container_width=True,
-                key="download_sector_stage_pdf",
-            )
+        pdf_bytes = _generate_pdf_bytes(serializable_for_pdf, run_date_str, etf_name)
+        st.download_button(
+            label=f"📥 PDF 다운로드 ({pdf_filename})",
+            data=pdf_bytes,
+            file_name=pdf_filename,
+            mime="application/pdf",
+            use_container_width=True,
+            key=f"download_holdings_pdf_{section_key_suffix}",
+        )
 
-    if not filtered_items:
-        st.info("선택한 필터 조건에 해당하는 ETF가 없습니다.")
-        return
+    summary_df = pd.DataFrame([
+        {
+            "기업명": it["name"],
+            "종목코드": it["code"],
+            "FnGuide": it["fnguide_url"],
+            "소속 시장": it["market"],
+            "RS 기준지수": it["benchmark"],
+            "주식 단계": it["stage"],
+            "돌파 여부": "돌파" if it.get("is_breakout") else "-",
+            "현재가(원)": f"{it['curr_price']:,.0f}",
+            "30주 이동평균(원)": f"{it['curr_ma30']:,.0f}" if pd.notna(it["curr_ma30"]) else "-",
+            "30주선 대비(%)": f"{it['dist_pct']:+.2f}%",
+            "거래량(4주평균비)": f"{it.get('vol_ratio_4w', 0.0):.2f}배",
+            "Mansfield RS(%)": f"{it['curr_rs']:+.2f}%" if pd.notna(it["curr_rs"]) else "-",
+            "1주 등락률 비율": f"{it['curr_rs_1w']:.2f}" if pd.notna(it["curr_rs_1w"]) else "-",
+        }
+        for it in items
+    ])
+    st.dataframe(
+        summary_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "FnGuide": st.column_config.LinkColumn("FnGuide", display_text="기업정보 ↗"),
+        },
+    )
 
-    with st.expander(f"📋 섹터별 주식단계 요약표 보기 (총 {len(filtered_items)}개 ETF · 단계 오름차순)", expanded=False):
-        summary_df = pd.DataFrame([
-            {
-                "주식 단계": it["stage"],
-                "돌파 여부": "돌파" if it.get("is_breakout") else "-",
-                "대분류 섹터": it["sector"],
-                "ETF명": it["name"],
-                "주요 구성 기업": it["holdings"],
-                "종목코드": it["code"],
-                "현재가(원)": f"{it['curr_price']:,.0f}",
-                "30주 이동평균(원)": f"{it['curr_ma30']:,.0f}" if pd.notna(it["curr_ma30"]) else "-",
-                "30주선 대비(%)": f"{it['dist_pct']:+.2f}%",
-                "거래량(4주평균비)": f"{it.get('vol_ratio_4w', 0.0):.2f}배",
-                "Mansfield RS(%)": f"{it['curr_rs']:+.2f}%" if pd.notna(it["curr_rs"]) else "-",
-                "1주 등락률 비율": f"{it['curr_rs_1w']:.2f}" if pd.notna(it.get("curr_rs_1w", np.nan)) else "-",
-            }
-            for it in filtered_items
-        ])
-        st.dataframe(summary_df, use_container_width=True, hide_index=True)
-
-    st.markdown("---")
-
-    # 한 화면(한 행)에 ETF 2개씩 나란히 배치 (주식 단계 오름차순)
-    for i in range(0, len(filtered_items), 2):
+    for i in range(0, len(items), 2):
         cols = st.columns(2)
         for col_idx in range(2):
             item_idx = i + col_idx
-            if item_idx >= len(filtered_items):
+            if item_idx >= len(items):
                 break
 
-            item = filtered_items[item_idx]
+            item = items[item_idx]
             with cols[col_idx]:
-                _render_etf_title_with_bubble(item)
+                _render_company_header(item)
                 fig = _build_plotly_weekly_chart(item)
-                st.plotly_chart(fig, use_container_width=True, key=f"chart_{item['code']}_{item_idx}")
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    key=f"holdings_rs_chart_{section_key_suffix}_{item['code']}_{item_idx}",
+                )
+
+
+def render():
+    now = datetime.now(KST)
+    run_date_str = now.strftime("%Y-%m-%d")
+    file_date_str = now.strftime("%Y%m%d")
+    run_timestamp = now.strftime("%Y-%m-%d %H:%M:%S (KST)")
+
+    col_head, col_refresh = st.columns([8, 2])
+    with col_head:
+        st.markdown("## 📊 섹터별 ETF 구성종목 RS 및 4단계 주봉 분석")
+        st.caption(
+            f"ETF 다중 선택 → `ETF_holdings.txt` 구성종목 기준 Mansfield RS(52주) & 4단계 주봉 분석 | 조회 시각: {run_timestamp}"
+        )
+    with col_refresh:
+        if st.button("🔄 데이터 새로고침", key="refresh_sector_price_stage", use_container_width=True):
+            st.cache_data.clear()
+            st.rerun()
+
+    normalized_tickers, _ = _normalize_tickers_and_names(etf_tickers, {})
+    etf_catalog = _resolve_etf_catalog(normalized_tickers)
+    holdings_map = _load_etf_holdings_map()
+
+    etf_options = list(dict.fromkeys(list(etf_catalog.keys()) + list(holdings_map.keys())))
+    default_etfs = [name for name in ["KODEX 반도체", "TIGER 바이오 TOP 10"] if name in etf_options]
+    if not default_etfs and etf_options:
+        default_etfs = [etf_options[0]]
+
+    col_sel, col_sort = st.columns([7, 3])
+    with col_sel:
+        selected_etfs = st.multiselect(
+            "ETF 선택 (다중 선택 가능)",
+            options=etf_options,
+            default=default_etfs,
+            placeholder="분석할 ETF를 선택하세요",
+            key="sector_etf_multiselect",
+        )
+    with col_sort:
+        sort_option = st.selectbox(
+            "구성종목 정렬 기준",
+            [
+                "ETF_holdings.txt 순서 유지",
+                "Mansfield RS 높은 순",
+                "주식 단계 오름차순 (1단계 → 4단계)",
+                "30주선 대비 이격률 높은 순",
+            ],
+            index=0,
+            key="sector_holdings_sort_option",
+        )
+
+    if not selected_etfs:
+        st.info("위에서 ETF를 1개 이상 선택하면 선택된 ETF 아래에 구성종목 RS 분석 결과가 표시됩니다.")
+        return
+
+    listing_df = _load_krx_listing()
+
+    with st.spinner(f"선택된 {len(selected_etfs)}개 ETF의 구성종목 및 벤치마크(KOSPI/KOSDAQ) 데이터를 불러오는 중입니다..."):
+        kospi_daily = _fetch_kospi_2y()
+        kosdaq_daily = _fetch_kosdaq_2y()
+
+        for idx, etf_name in enumerate(selected_etfs):
+            st.markdown("---")
+            holdings_queries = _get_holdings_for_etf(etf_name, holdings_map)
+            _render_holdings_rs_section(
+                etf_name=etf_name,
+                holdings_queries=holdings_queries,
+                listing_df=listing_df,
+                kospi_daily=kospi_daily,
+                kosdaq_daily=kosdaq_daily,
+                sort_option=sort_option,
+                run_date_str=run_date_str,
+                file_date_str=file_date_str,
+                section_key_suffix=f"{idx}_{_sanitize_filename_part(etf_name)}",
+            )
