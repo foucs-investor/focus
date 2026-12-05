@@ -139,7 +139,6 @@ def _resolve_target_entry(raw_part: str, listing_df: pd.DataFrame) -> tuple[str,
 
     segs = [s.strip() for s in part.split(":")]
 
-    # 콜론(:)으로 구분된 명시적 입력 처리
     if len(segs) >= 2:
         first_clean = "".join(ch for ch in segs[0] if ch.isalnum())
         if first_clean.isdigit() or len(first_clean) == 6:
@@ -155,16 +154,13 @@ def _resolve_target_entry(raw_part: str, listing_df: pd.DataFrame) -> tuple[str,
                         market = str(matched.iloc[0]["market"])
             return code, name, market
 
-        # 첫 번째가 종목명이고 두 번째가 시장구분인 경우 (예: "알테오젠:KOSDAQ")
         name_token = segs[0]
-        market_token = _normalize_market_label(segs[1]) if segs[1] else "KOSPI"
         if not listing_df.empty and name_token:
             exact = listing_df[listing_df["name"].str.lower() == name_token.lower()]
             if not exact.empty:
                 row = exact.iloc[0]
                 return str(row["code"]), str(row["name"]), _normalize_market_label(segs[1] or str(row["market"]))
 
-    # 6자리 코드 입력인 경우
     alnum_only = "".join(ch for ch in part if ch.isalnum())
     if (part.isdigit() and len(part) <= 6) or (len(alnum_only) == 6 and alnum_only.isalnum()):
         code = alnum_only.zfill(6) if alnum_only.isdigit() else alnum_only.upper()
@@ -177,7 +173,6 @@ def _resolve_target_entry(raw_part: str, listing_df: pd.DataFrame) -> tuple[str,
                 market = str(matched.iloc[0]["market"])
         return code, name, market
 
-    # 종목명 입력 매칭 (1순위: 완전 일치, 2순위: 공백 제거 완전 일치, 3순위: 부분 포함 일치)
     if not listing_df.empty:
         q_low = part.lower().strip()
         q_nospace = q_low.replace(" ", "")
@@ -823,11 +818,13 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
     )
 
     if is_breakout and brk_dt_marker is not None and brk_px_marker is not None:
+        brk_ts = pd.Timestamp(brk_dt_marker)
+        brk_x_val = brk_ts.to_pydatetime()
         marker_name = f"최근 돌파 ({brk_date_str})" if brk_date_str else "최근 돌파 (Breakout)"
         box_label = f"<b>최근돌파 · {brk_date_str}</b>" if brk_date_str else "<b>최근돌파</b>"
         fig.add_trace(
             go.Scatter(
-                x=[brk_dt_marker],
+                x=[brk_x_val],
                 y=[float(brk_px_marker)],
                 mode="markers",
                 name=marker_name,
@@ -841,13 +838,20 @@ def _build_plotly_chart(item: dict, daily_payload: dict | None = None) -> go.Fig
             row=1,
             col=1,
         )
-        fig.add_vline(
-            x=brk_dt_marker,
-            line=dict(color="#facc15", width=1.2, dash="dot"),
-            opacity=0.75,
-            row="all",
-            col=1,
-        )
+        # 1단(가격), 2단(거래량), 3단(Mansfield RS) 전체에 세로 점선 표시
+        for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain"), ("x3", "y3 domain")]:
+            fig.add_shape(
+                type="line",
+                x0=brk_x_val,
+                x1=brk_x_val,
+                y0=0,
+                y1=1,
+                xref=xref_name,
+                yref=yref_name,
+                line=dict(color="#facc15", width=1.3, dash="dot"),
+                opacity=0.85,
+                layer="above",
+            )
         fig.add_annotation(
             x=0.015,
             y=0.96,
@@ -1082,9 +1086,9 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str, repor
                         brk_px = float(closes[-1])
                         brk_d_str = pd.Timestamp(brk_dt).strftime("%Y-%m-%d")
 
-                    ax_top.scatter([brk_dt], [float(brk_px)], marker="^", color="#f59e0b", edgecolor="#111827", s=44, zorder=5)
+                    ax_top.scatter([brk_dt], [float(brk_px)], marker="^", color="#ef4444", edgecolor="#111827", s=44, zorder=5)
                     for ax_sub in (ax_top, ax_vol, ax_bot):
-                        ax_sub.axvline(brk_dt, color="#d97706", linewidth=0.9, linestyle=":", alpha=0.75)
+                        ax_sub.axvline(brk_dt, color="#ef4444", linewidth=1.0, linestyle=":", alpha=0.85)
                     brk_box = ax_top.text(
                         0.03,
                         0.84,
@@ -1092,8 +1096,8 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str, repor
                         transform=ax_top.transAxes,
                         fontsize=7.5,
                         fontweight="bold",
-                        color="#111827",
-                        bbox=dict(boxstyle="round,pad=0.22", facecolor="#fbbf24", edgecolor="#b45309", lw=0.8),
+                        color="#ffffff",
+                        bbox=dict(boxstyle="round,pad=0.22", facecolor="#ef4444", edgecolor="#991b1b", lw=0.8),
                     )
                     if kr_prop and brk_box:
                         brk_box.set_fontproperties(kr_prop)
