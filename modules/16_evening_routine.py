@@ -83,7 +83,10 @@ SECTOR_KEYWORDS: list[tuple[str, list[str]]] = [
 
 def _sanitize_filename_part(text: str) -> str:
     """파일명에 사용할 수 없는 문자를 안전하게 치환"""
-    cleaned = "".join(ch if ch.isalnum() or ch in {"_", "-", "가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타", "파", "하"} or ("\uac00" <= ch <= "\ud7a3") else "_" for ch in (text or "").strip())
+    cleaned = "".join(
+        ch if ch.isalnum() or ch in {"_", "-"} or ("\uac00" <= ch <= "\ud7a3") else "_"
+        for ch in (text or "").strip()
+    )
     while "__" in cleaned:
         cleaned = cleaned.replace("__", "_")
     return cleaned.strip("_") or "항목"
@@ -219,23 +222,56 @@ def _fetch_benchmarks_daily() -> tuple[pd.Series, pd.Series]:
     return _load_one("KS11", "^KS11"), _load_one("KQ11", "^KQ11")
 
 
+def _extract_close_and_volume(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """DataFrame에서 Close와 Volume 시리즈를 대소문자 구분 없이 추출"""
+    if df is None or df.empty:
+        return pd.Series(dtype=float), pd.Series(dtype=float)
+
+    work = df.copy()
+    if isinstance(work.columns, pd.MultiIndex):
+        work.columns = work.columns.get_level_values(0)
+    work.index = pd.to_datetime(work.index)
+    work = work.loc[~work.index.duplicated(keep="last")].sort_index()
+
+    col_map = {str(c).strip().lower(): c for c in work.columns}
+    close_col = col_map.get("close") or col_map.get("adj close")
+    vol_col = col_map.get("volume") or col_map.get("vol")
+
+    if close_col is None:
+        return pd.Series(dtype=float), pd.Series(dtype=float)
+
+    close_s = pd.to_numeric(work[close_col], errors="coerce").dropna()
+    if close_s.empty:
+        return pd.Series(dtype=float), pd.Series(dtype=float)
+
+    if vol_col is not None:
+        vol_s = pd.to_numeric(work[vol_col], errors="coerce").reindex(close_s.index).fillna(0.0)
+    else:
+        vol_s = pd.Series(0.0, index=close_s.index, dtype=float)
+
+    return close_s, vol_s
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
-    """개별 종목 최근 약 3.2년 일봉 종가 및 거래량 조회 (13_RS 주봉/일봉 차트 공용)"""
+    """개별 종목 최근 약 3.2년 일봉 종가 및 거래량 조회 (거래량 누락/0 보완 포함)"""
     end_dt = datetime.now(KST).replace(tzinfo=None)
     start_dt = end_dt - timedelta(days=365 * 3 + 75)
-    df = pd.DataFrame()
+
+    close_s = pd.Series(dtype=float)
+    vol_s = pd.Series(dtype=float)
 
     try:
         import FinanceDataReader as fdr
 
         fdr_df = fdr.DataReader(code, start_dt.strftime("%Y-%m-%d"))
-        if isinstance(fdr_df, pd.DataFrame) and not fdr_df.empty and "Close" in fdr_df.columns:
-            df = fdr_df.copy()
+        close_s, vol_s = _extract_close_and_volume(fdr_df)
     except Exception:
         pass
 
-    if df.empty:
+    has_valid_vol = (not vol_s.empty) and (float(vol_s.fillna(0.0).sum()) > 0.0)
+
+    if close_s.empty or not has_valid_vol:
         suffixes = [".KQ", ".KS"] if _is_kosdaq_market(market) else [".KS", ".KQ"]
         for sfx in suffixes:
             try:
@@ -246,27 +282,26 @@ def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
                     auto_adjust=True,
                     progress=False,
                 )
-                if isinstance(yf_df, pd.DataFrame) and not yf_df.empty:
-                    if isinstance(yf_df.columns, pd.MultiIndex):
-                        yf_df.columns = yf_df.columns.get_level_values(0)
-                    if "Close" in yf_df.columns:
-                        df = yf_df.copy()
-                        break
+                yf_c, yf_v = _extract_close_and_volume(yf_df)
+                if not yf_c.empty:
+                    if close_s.empty:
+                        close_s = yf_c
+                    if not has_valid_vol and not yf_v.empty and float(yf_v.fillna(0.0).sum()) > 0.0:
+                        vol_s = yf_v.reindex(close_s.index).fillna(0.0)
+                        has_valid_vol = True
+                    break
             except Exception:
                 continue
 
-    if df.empty or "Close" not in df.columns:
+    if close_s.empty:
         return pd.DataFrame(columns=["Close", "Volume"])
 
-    df.index = pd.to_datetime(df.index)
-    df = df.loc[~df.index.duplicated(keep="last")].sort_index()
-    close_s = pd.to_numeric(df["Close"], errors="coerce")
-    vol_s = (
-        pd.to_numeric(df["Volume"], errors="coerce").fillna(0.0)
-        if "Volume" in df.columns
-        else pd.Series(0.0, index=df.index)
-    )
-    return pd.DataFrame({"Close": close_s, "Volume": vol_s}).dropna(subset=["Close"])
+    if vol_s.empty:
+        vol_s = pd.Series(0.0, index=close_s.index, dtype=float)
+    else:
+        vol_s = vol_s.reindex(close_s.index).fillna(0.0)
+
+    return pd.DataFrame({"Close": close_s, "Volume": vol_s})
 
 
 # --- 13_RS.py 로직 통합(주봉 30주선 / 일봉 200일선 / 최근 돌파 탐지 / PDF 생성) ---
@@ -311,7 +346,7 @@ def _compute_daily_mansfield_rs_13rs(s_daily: pd.Series, bench_daily: pd.Series)
     t_1d = s_clean.pct_change(1)
     b_1d = b_aligned.pct_change(1)
     denom = np.where(b_1d.abs() >= 1e-5, b_1d, np.where(b_1d >= 0, 1e-5, -1e-5))
-    rs_1d_ratio = pd.Series(t_1d.to_numpy(dtype=float) / denom, index=s_daily.index, dtype=float)
+    rs_1d_ratio = pd.Series(t_1d.to_numpy(dtype=float) / denom, index=s_clean.index, dtype=float)
     rs_1d_ratio = rs_1d_ratio.replace([np.inf, -np.inf], np.nan).interpolate(method="linear", limit_direction="both").fillna(1.0)
     return mrs, rs_1d_ratio
 
@@ -455,7 +490,8 @@ def _prepare_daily_200ma_payload_13rs(
     if len(s_daily_full) < 20:
         return None
 
-    d_vol_ma20_full = v_daily_full.shift(1).rolling(window=20, min_periods=1).mean()
+    v_aligned_full = pd.to_numeric(v_daily_full, errors="coerce").reindex(s_daily_full.index).fillna(0.0)
+    d_vol_ma20_full = v_aligned_full.shift(1).rolling(window=20, min_periods=1).mean().fillna(0.0)
     ma200_full = s_daily_full.rolling(window=200, min_periods=40).mean()
     mrs_full, rs_1d_full = _compute_daily_mansfield_rs_13rs(s_daily_full, bench_daily_full)
     stage_full = pd.Series(
@@ -470,7 +506,7 @@ def _prepare_daily_200ma_payload_13rs(
         mask_2y = pd.Series(True, index=s_daily_full.index)
 
     s_daily = s_daily_full.loc[mask_2y]
-    d_vol = v_daily_full.loc[mask_2y]
+    d_vol = v_aligned_full.loc[mask_2y]
     d_vol_ma20 = d_vol_ma20_full.loc[mask_2y]
     ma200 = ma200_full.loc[mask_2y]
     mrs = mrs_full.loc[mask_2y]
@@ -523,7 +559,8 @@ def _prepare_daily_200ma_payload_13rs(
 
 def _enrich_item_with_13rs_payload(item: dict, ohlcv_df: pd.DataFrame, kospi_daily: pd.Series, kosdaq_daily: pd.Series) -> dict:
     """13_RS.py 차트 및 PDF 출력에 필요한 주봉 거래량·일봉 200일선 페이로드 보강"""
-    if ohlcv_df.empty or len(ohlcv_df) < 30 or "Close" not in ohlcv_df.columns:
+    s_daily_full, v_daily_full = _extract_close_and_volume(ohlcv_df)
+    if s_daily_full.empty or len(s_daily_full) < 30:
         item.setdefault("weekly_vol", pd.Series(0.0, index=item["weekly_close"].index))
         item.setdefault("weekly_vol_ma4", pd.Series(0.0, index=item["weekly_close"].index))
         item.setdefault("rs_1w", pd.Series(1.0, index=item["weekly_close"].index))
@@ -532,16 +569,9 @@ def _enrich_item_with_13rs_payload(item: dict, ohlcv_df: pd.DataFrame, kospi_dai
         item.setdefault("daily_200ma", None)
         return item
 
-    s_daily_full = pd.to_numeric(ohlcv_df["Close"], errors="coerce").dropna()
-    v_daily_full = (
-        pd.to_numeric(ohlcv_df["Volume"], errors="coerce").reindex(s_daily_full.index).fillna(0.0)
-        if "Volume" in ohlcv_df.columns
-        else pd.Series(0.0, index=s_daily_full.index)
-    )
-
     s_weekly_full = s_daily_full.resample("W-FRI").last().dropna()
     w_vol_full = v_daily_full.resample("W-FRI").sum().reindex(s_weekly_full.index).fillna(0.0)
-    w_vol_ma4_full = w_vol_full.shift(1).rolling(window=4, min_periods=1).mean()
+    w_vol_ma4_full = w_vol_full.shift(1).rolling(window=4, min_periods=1).mean().fillna(0.0)
 
     use_kosdaq = _is_kosdaq_market(item["market"])
     bench_daily = kosdaq_daily if use_kosdaq else kospi_daily
@@ -554,9 +584,9 @@ def _enrich_item_with_13rs_payload(item: dict, ohlcv_df: pd.DataFrame, kospi_dai
     if mask_2y.sum() < 8:
         mask_2y = pd.Series(True, index=s_weekly_full.index)
 
-    w_vol = w_vol_full.loc[mask_2y]
-    w_vol_ma4 = w_vol_ma4_full.loc[mask_2y]
-    rs_1w = rs_1w_full.loc[mask_2y]
+    w_vol = w_vol_full.reindex(item["weekly_close"].index).fillna(0.0)
+    w_vol_ma4 = w_vol_ma4_full.reindex(item["weekly_close"].index).fillna(0.0)
+    rs_1w = rs_1w_full.reindex(item["weekly_close"].index).fillna(1.0)
 
     is_breakout, vol_ratio_4w, _ = _evaluate_latest_breakout_13rs(item["weekly_close"], item["ma30"], w_vol, lookback=4)
     daily_200ma = _prepare_daily_200ma_payload_13rs(s_daily_full, v_daily_full, bench_daily, bench_label)
@@ -626,8 +656,8 @@ def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> g
 
     if is_daily:
         s_close: pd.Series = daily_payload["close"]
-        vol_s: pd.Series = daily_payload["vol"]
-        vol_ma_s: pd.Series = daily_payload["vol_ma"]
+        vol_s: pd.Series = pd.to_numeric(daily_payload["vol"], errors="coerce").reindex(s_close.index).fillna(0.0)
+        vol_ma_s: pd.Series = pd.to_numeric(daily_payload["vol_ma"], errors="coerce").reindex(s_close.index).fillna(0.0)
         ma_line: pd.Series = daily_payload["ma"]
         mrs_trend: pd.Series = daily_payload["rs"]
         rs_1p: pd.Series = daily_payload["rs_1p"]
@@ -654,8 +684,8 @@ def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> g
         chart_title_suffix = " · 일봉 (200일선)"
     else:
         s_close = item["weekly_close"]
-        vol_s = item.get("weekly_vol", pd.Series(0.0, index=s_close.index))
-        vol_ma_s = item.get("weekly_vol_ma4", pd.Series(0.0, index=s_close.index))
+        vol_s = pd.to_numeric(item.get("weekly_vol", pd.Series(0.0, index=s_close.index)), errors="coerce").reindex(s_close.index).fillna(0.0)
+        vol_ma_s = pd.to_numeric(item.get("weekly_vol_ma4", pd.Series(0.0, index=s_close.index)), errors="coerce").reindex(s_close.index).fillna(0.0)
         ma_line = item["ma30"]
         mrs_trend = item["mrs"]
         rs_1p = item.get("rs_1w", pd.Series(1.0, index=s_close.index))
@@ -798,7 +828,7 @@ def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> g
             x=vol_s.index,
             y=vol_arr,
             name=vol_unit_lbl,
-            marker=dict(color=vol_colors, opacity=0.75),
+            marker=dict(color=vol_colors, opacity=0.82),
             hovertemplate="날짜: %{x|%Y-%m-%d}<br>거래량: %{y:,.0f}주<extra></extra>",
         ),
         row=2,
@@ -810,7 +840,7 @@ def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> g
             y=vol_ma_s.to_numpy(dtype=float),
             mode="lines",
             name=vol_ma_name,
-            line=dict(color="#38bdf8", width=1.5, dash="dot"),
+            line=dict(color="#38bdf8", width=1.6, dash="dot"),
             hovertemplate=f"날짜: %{{x|%Y-%m-%d}}<br>{vol_ma_name}: %{{y:,.0f}}주<extra></extra>",
         ),
         row=2,
@@ -889,7 +919,7 @@ def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> g
         xaxis2=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
         xaxis3=dict(tickformat="%Y-%m-%d", tickangle=-30, showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
         yaxis=dict(title=dict(text="가격 (원)", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", tickfont=dict(color="#cbd5e1", size=10)),
-        yaxis2=dict(title=dict(text="거래량", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", tickfont=dict(color="#cbd5e1", size=9.5)),
+        yaxis2=dict(title=dict(text="거래량", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", rangemode="tozero", tickfont=dict(color="#cbd5e1", size=9.5)),
         yaxis3=dict(title=dict(text="Mansfield RS (%)", font=dict(size=10, color="#facc15")), showgrid=True, gridcolor="#1e293b", ticksuffix="%", tickformat=".1f", autorange=False, range=[mrs_y_min, mrs_y_max], tickfont=dict(color="#facc15", size=9.5)),
     )
     return fig
@@ -1090,8 +1120,8 @@ def _serialize_items_for_pdf(stock_items: list[dict]) -> list[dict]:
             "vol_ratio_4w": it.get("vol_ratio_4w", 0.0),
             "dates": [d.strftime("%Y-%m-%d") for d in it["weekly_close"].index],
             "closes": it["weekly_close"].tolist(),
-            "vols": it.get("weekly_vol", pd.Series(0.0, index=it["weekly_close"].index)).tolist(),
-            "vol_ma4": [float(v) if pd.notna(v) else 0.0 for v in it.get("weekly_vol_ma4", pd.Series(0.0, index=it["weekly_close"].index)).tolist()],
+            "vols": pd.to_numeric(it.get("weekly_vol", pd.Series(0.0, index=it["weekly_close"].index)), errors="coerce").reindex(it["weekly_close"].index).fillna(0.0).tolist(),
+            "vol_ma4": [float(v) if pd.notna(v) else 0.0 for v in pd.to_numeric(it.get("weekly_vol_ma4", pd.Series(0.0, index=it["weekly_close"].index)), errors="coerce").reindex(it["weekly_close"].index).fillna(0.0).tolist()],
             "ma30": it["ma30"].tolist(),
             "stages": it["stage_series"].tolist(),
             "rs": [float(v) if pd.notna(v) else 0.0 for v in it["mrs"].tolist()],
@@ -1179,10 +1209,7 @@ def _analyze_single_stock(
     kosdaq_daily: pd.Series,
 ) -> dict | None:
     """개별 종목 주봉 4단계·Mansfield RS·돌파/눌림목 셋업 및 13_RS 차트 데이터 산출"""
-    if ohlcv_df is None or ohlcv_df.empty or len(ohlcv_df) < 30 or "Close" not in ohlcv_df.columns:
-        return None
-
-    s_daily = pd.to_numeric(ohlcv_df["Close"], errors="coerce").dropna()
+    s_daily, _ = _extract_close_and_volume(ohlcv_df)
     if s_daily.empty or len(s_daily) < 30:
         return None
 
@@ -1336,8 +1363,8 @@ def _compute_sector_quadrant_map(sector_groups: dict[str, list[dict]], kospi_dai
         s_bnch = bench_series.reindex(common_idx).ffill().bfill().replace(0.0, np.nan)
         rs_raw = (s_sec / s_bnch).replace([np.inf, -np.inf], np.nan).ffill().bfill()
         rs_base = rs_raw.rolling(window=52, min_periods=12).mean().replace(0.0, np.nan)
-        rs_ratio = float(((rs_raw / rs_base) * 100.0).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0).iloc[-1])
         rs_ratio_s = ((rs_raw / rs_base) * 100.0).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0)
+        rs_ratio = float(rs_ratio_s.iloc[-1])
         rs_mom = float((100.0 + ((rs_ratio_s / rs_ratio_s.shift(4).replace(0.0, np.nan)) - 1.0) * 100.0 * 1.5).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0).iloc[-1])
 
         if rs_ratio >= 100.0 and rs_mom >= 100.0:
@@ -1553,7 +1580,7 @@ def render():
         ])
         st.dataframe(stage_dist_df, use_container_width=True, hide_index=True)
 
-    # --- 2단계: 섹터 확인 (RRG 차트 제거, 섹터 테이블 체크박스 + 자금 유입 상위 섹터 체크박스) ---
+    # --- 2단계: 섹터 확인 ---
     with tab2:
         kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
         quad_map = _compute_sector_quadrant_map(sector_groups, kospi_daily, kosdaq_daily)
