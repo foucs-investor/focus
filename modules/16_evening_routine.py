@@ -1,10 +1,17 @@
-# modules/15_evening_routine.py
+# modules/16_evening_routine.py
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import hashlib
 from io import BytesIO
+from pathlib import Path
+import subprocess
+import sys
 from zoneinfo import ZoneInfo
 
+import matplotlib.dates as mdates
+import matplotlib.font_manager as fm
+from matplotlib.backends.backend_pdf import PdfPages
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -30,11 +37,36 @@ STAGE_SORT_ORDER: dict[str, int] = {
 }
 
 STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
-    STAGE_1: {"line": "#10b981", "fill": "rgba(16, 185, 129, 0.10)", "short": "1단계 (S1)"},
-    STAGE_2: {"line": "#22c55e", "fill": "rgba(34, 197, 94, 0.14)", "short": "2단계 (S2)"},
-    STAGE_3: {"line": "#f59e0b", "fill": "rgba(245, 158, 11, 0.12)", "short": "3단계 (S3)"},
-    STAGE_4: {"line": "#ef4444", "fill": "rgba(239, 68, 68, 0.12)", "short": "4단계 (S4)"},
-    STAGE_NA: {"line": "#94a3b8", "fill": "rgba(148, 163, 184, 0.08)", "short": "N/A"},
+    STAGE_1: {
+        "line": "#10b981",
+        "fill": "rgba(16, 185, 129, 0.10)",
+        "pdf_fill": "#10b981",
+        "short": "1단계 (S1)",
+    },
+    STAGE_2: {
+        "line": "#22c55e",
+        "fill": "rgba(34, 197, 94, 0.14)",
+        "pdf_fill": "#22c55e",
+        "short": "2단계 (S2)",
+    },
+    STAGE_3: {
+        "line": "#f59e0b",
+        "fill": "rgba(245, 158, 11, 0.12)",
+        "pdf_fill": "#f59e0b",
+        "short": "3단계 (S3)",
+    },
+    STAGE_4: {
+        "line": "#ef4444",
+        "fill": "rgba(239, 68, 68, 0.12)",
+        "pdf_fill": "#ef4444",
+        "short": "4단계 (S4)",
+    },
+    STAGE_NA: {
+        "line": "#94a3b8",
+        "fill": "rgba(148, 163, 184, 0.08)",
+        "pdf_fill": "#94a3b8",
+        "short": "N/A",
+    },
 }
 
 SECTOR_KEYWORDS: list[tuple[str, list[str]]] = [
@@ -48,32 +80,21 @@ SECTOR_KEYWORDS: list[tuple[str, list[str]]] = [
     ("AIDC/전력/원전", ["전력", "원자력", "건설", "hd현대일렉트릭", "효성중공업", "ls electric", "두산에너빌리티", "현대건설"]),
 ]
 
-RRG_PALETTE: list[str] = [
-    "#38bdf8",
-    "#22c55e",
-    "#f97316",
-    "#e879f9",
-    "#facc15",
-    "#f43f5e",
-    "#2dd4bf",
-    "#a78bfa",
-    "#fb7185",
-    "#4ade80",
-]
 
-RRG_QUADRANT_OPTIONS: list[str] = [
-    "전체 사분면",
-    "Leading (주도)",
-    "Weakening (둔화)",
-    "Improving (개선)",
-    "Lagging (약세)",
-]
+def _sanitize_filename_part(text: str) -> str:
+    """파일명에 사용할 수 없는 문자를 안전하게 치환"""
+    cleaned = "".join(ch if ch.isalnum() or ch in {"_", "-", "가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타", "파", "하"} or ("\uac00" <= ch <= "\ud7a3") else "_" for ch in (text or "").strip())
+    while "__" in cleaned:
+        cleaned = cleaned.replace("__", "_")
+    return cleaned.strip("_") or "항목"
 
 
 def _normalize_market_label(raw_market: str) -> str:
     """시장 구분 문자열 정규화"""
     m = (raw_market or "").strip().upper()
-    if "KOSDAQ" in m or m in {"KQ", "KOSDAQ GLOBAL", "코스닥"}:
+    if "KOSDAQ GLOBAL" in m:
+        return "KOSDAQ GLOBAL"
+    if "KOSDAQ" in m or m in {"KQ", "코스닥"}:
         return "KOSDAQ"
     if "KOSPI" in m or m in {"KS", "STK", "코스피", "유가증권"}:
         return "KOSPI"
@@ -82,7 +103,7 @@ def _normalize_market_label(raw_market: str) -> str:
 
 def _is_kosdaq_market(market: str) -> bool:
     """코스닥 여부 판별"""
-    return _normalize_market_label(market) == "KOSDAQ"
+    return "KOSDAQ" in (market or "").strip().upper() or (market or "").strip().upper() == "KQ"
 
 
 def _infer_sector(name: str, provided_sector: str | None) -> str:
@@ -111,29 +132,10 @@ def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
 
     cols_map = {str(c).strip().lower(): c for c in raw_df.columns}
 
-    code_col = None
-    for candidate in ["종목코드", "코드", "code", "symbol", "ticker", "종목번호"]:
-        if candidate in cols_map:
-            code_col = cols_map[candidate]
-            break
-
-    name_col = None
-    for candidate in ["종목명", "기업명", "이름", "name", "company", "종목"]:
-        if candidate in cols_map:
-            name_col = cols_map[candidate]
-            break
-
-    market_col = None
-    for candidate in ["시장구분", "시장", "market", "소속시장", "거래소"]:
-        if candidate in cols_map:
-            market_col = cols_map[candidate]
-            break
-
-    sector_col = None
-    for candidate in ["섹터", "업종", "테마", "sector", "industry", "대분류"]:
-        if candidate in cols_map:
-            sector_col = cols_map[candidate]
-            break
+    code_col = next((cols_map[k] for k in ["종목코드", "코드", "code", "symbol", "ticker", "종목번호"] if k in cols_map), None)
+    name_col = next((cols_map[k] for k in ["종목명", "기업명", "이름", "name", "company", "종목"] if k in cols_map), None)
+    market_col = next((cols_map[k] for k in ["시장구분", "시장", "market", "소속시장", "거래소"] if k in cols_map), None)
+    sector_col = next((cols_map[k] for k in ["섹터", "업종", "테마", "sector", "industry", "대분류"] if k in cols_map), None)
 
     if code_col is None and name_col is None:
         return (
@@ -218,51 +220,62 @@ def _fetch_benchmarks_daily() -> tuple[pd.Series, pd.Series]:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _fetch_stock_daily_close(code: str, market: str) -> pd.Series:
-    """개별 종목 최근 약 3.2년 일봉 종가 조회"""
+def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
+    """개별 종목 최근 약 3.2년 일봉 종가 및 거래량 조회 (13_RS 주봉/일봉 차트 공용)"""
     end_dt = datetime.now(KST).replace(tzinfo=None)
     start_dt = end_dt - timedelta(days=365 * 3 + 75)
+    df = pd.DataFrame()
 
     try:
         import FinanceDataReader as fdr
 
-        df_f = fdr.DataReader(code, start_dt.strftime("%Y-%m-%d"))
-        if isinstance(df_f, pd.DataFrame) and not df_f.empty and "Close" in df_f.columns:
-            df_f.index = pd.to_datetime(df_f.index)
-            s = pd.to_numeric(df_f["Close"], errors="coerce").dropna()
-            if len(s) >= 30:
-                return s.loc[~s.index.duplicated(keep="last")].sort_index()
+        fdr_df = fdr.DataReader(code, start_dt.strftime("%Y-%m-%d"))
+        if isinstance(fdr_df, pd.DataFrame) and not fdr_df.empty and "Close" in fdr_df.columns:
+            df = fdr_df.copy()
     except Exception:
         pass
 
-    suffixes = [".KQ", ".KS"] if _is_kosdaq_market(market) else [".KS", ".KQ"]
-    for sfx in suffixes:
-        try:
-            df_y = yf.download(
-                f"{code}{sfx}",
-                start=start_dt,
-                end=end_dt + timedelta(days=1),
-                auto_adjust=True,
-                progress=False,
-            )
-            if isinstance(df_y, pd.DataFrame) and not df_y.empty:
-                if isinstance(df_y.columns, pd.MultiIndex):
-                    df_y.columns = df_y.columns.get_level_values(0)
-                if "Close" in df_y.columns:
-                    s = pd.to_numeric(df_y["Close"], errors="coerce").dropna()
-                    if len(s) >= 30:
-                        return s.loc[~s.index.duplicated(keep="last")].sort_index()
-        except Exception:
-            continue
+    if df.empty:
+        suffixes = [".KQ", ".KS"] if _is_kosdaq_market(market) else [".KS", ".KQ"]
+        for sfx in suffixes:
+            try:
+                yf_df = yf.download(
+                    f"{code}{sfx}",
+                    start=start_dt,
+                    end=end_dt + timedelta(days=1),
+                    auto_adjust=True,
+                    progress=False,
+                )
+                if isinstance(yf_df, pd.DataFrame) and not yf_df.empty:
+                    if isinstance(yf_df.columns, pd.MultiIndex):
+                        yf_df.columns = yf_df.columns.get_level_values(0)
+                    if "Close" in yf_df.columns:
+                        df = yf_df.copy()
+                        break
+            except Exception:
+                continue
 
-    return pd.Series(dtype=float)
+    if df.empty or "Close" not in df.columns:
+        return pd.DataFrame(columns=["Close", "Volume"])
+
+    df.index = pd.to_datetime(df.index)
+    df = df.loc[~df.index.duplicated(keep="last")].sort_index()
+    close_s = pd.to_numeric(df["Close"], errors="coerce")
+    vol_s = (
+        pd.to_numeric(df["Volume"], errors="coerce").fillna(0.0)
+        if "Volume" in df.columns
+        else pd.Series(0.0, index=df.index)
+    )
+    return pd.DataFrame({"Close": close_s, "Volume": vol_s}).dropna(subset=["Close"])
 
 
-def _compute_mansfield_rs(s_weekly: pd.Series, bench_daily: pd.Series) -> pd.Series:
-    """주봉(W-FRI) 기준 52주 이동평균 대비 Mansfield Relative Strength(%) 계산"""
+# --- 13_RS.py 로직 통합(주봉 30주선 / 일봉 200일선 / 최근 돌파 탐지 / PDF 생성) ---
+def _compute_mansfield_rs_13rs(s_weekly: pd.Series, bench_daily: pd.Series) -> tuple[pd.Series, pd.Series]:
     s_clean = pd.to_numeric(s_weekly, errors="coerce").ffill().bfill()
     if bench_daily is None or bench_daily.empty:
-        return pd.Series(0.0, index=s_weekly.index, dtype=float)
+        zeros = pd.Series(0.0, index=s_weekly.index, dtype=float)
+        ones = pd.Series(1.0, index=s_weekly.index, dtype=float)
+        return zeros, ones
 
     b_clean = pd.to_numeric(bench_daily, errors="coerce").ffill().bfill()
     bench_weekly = b_clean.resample("W-FRI").last().ffill().bfill().reindex(s_weekly.index).ffill().bfill()
@@ -270,31 +283,51 @@ def _compute_mansfield_rs(s_weekly: pd.Series, bench_daily: pd.Series) -> pd.Ser
     rs_ratio = (s_clean / bench_weekly.replace(0.0, np.nan)).replace([np.inf, -np.inf], np.nan).ffill().bfill()
     rs_ma52 = rs_ratio.rolling(window=52, min_periods=12).mean()
     mrs = ((rs_ratio / rs_ma52.replace(0.0, np.nan)) - 1.0) * 100.0
-    return (
-        mrs.replace([np.inf, -np.inf], np.nan)
-        .interpolate(method="linear", limit_direction="both")
-        .fillna(0.0)
-    )
+    mrs = mrs.replace([np.inf, -np.inf], np.nan).interpolate(method="linear", limit_direction="both").fillna(0.0)
+
+    t_1w = s_clean.pct_change(1)
+    b_1w = bench_weekly.pct_change(1)
+    denom = np.where(b_1w.abs() >= 1e-5, b_1w, np.where(b_1w >= 0, 1e-5, -1e-5))
+    rs_1w_ratio = pd.Series(t_1w.to_numpy(dtype=float) / denom, index=s_weekly.index, dtype=float)
+    rs_1w_ratio = rs_1w_ratio.replace([np.inf, -np.inf], np.nan).interpolate(method="linear", limit_direction="both").fillna(1.0)
+    return mrs, rs_1w_ratio
 
 
-def _classify_stage_sequence(weekly_close: pd.Series, ma30: pd.Series) -> list[str]:
-    """
-    스탠 와인스타인 4단계 순환 논리에 따른 시계열 단계 판별:
-    - 명확한 상승 추세(주가 >= 30주선 & 30주선 기울기 > +0.15%) -> 2단계 (상승 국면)
-    - 명확한 하락 추세(주가 < 30주선 & 30주선 기울기 < -0.15%) -> 4단계 (하락 국면)
-    - 30주선이 평평해지거나 주가가 30주선 부근에서 횡보하는 구간:
-      * 직전 추세가 2단계(상승)였으면 -> 3단계 (천장/횡보)
-      * 직전 추세가 4단계(하락)였으면 -> 1단계 (바닥/기초)
-    """
+def _compute_daily_mansfield_rs_13rs(s_daily: pd.Series, bench_daily: pd.Series) -> tuple[pd.Series, pd.Series]:
+    s_clean = pd.to_numeric(s_daily, errors="coerce").ffill().bfill()
+    if bench_daily is None or bench_daily.empty:
+        zeros = pd.Series(0.0, index=s_daily.index, dtype=float)
+        ones = pd.Series(1.0, index=s_daily.index, dtype=float)
+        return zeros, ones
+
+    b_clean = pd.to_numeric(bench_daily, errors="coerce").ffill().bfill()
+    b_aligned = b_clean.reindex(s_clean.index).ffill().bfill()
+
+    rs_ratio = (s_clean / b_aligned.replace(0.0, np.nan)).replace([np.inf, -np.inf], np.nan).ffill().bfill()
+    rs_ma200 = rs_ratio.rolling(window=200, min_periods=40).mean()
+    mrs = ((rs_ratio / rs_ma200.replace(0.0, np.nan)) - 1.0) * 100.0
+    mrs = mrs.replace([np.inf, -np.inf], np.nan).interpolate(method="linear", limit_direction="both").fillna(0.0)
+
+    t_1d = s_clean.pct_change(1)
+    b_1d = b_aligned.pct_change(1)
+    denom = np.where(b_1d.abs() >= 1e-5, b_1d, np.where(b_1d >= 0, 1e-5, -1e-5))
+    rs_1d_ratio = pd.Series(t_1d.to_numpy(dtype=float) / denom, index=s_daily.index, dtype=float)
+    rs_1d_ratio = rs_1d_ratio.replace([np.inf, -np.inf], np.nan).interpolate(method="linear", limit_direction="both").fillna(1.0)
+    return mrs, rs_1d_ratio
+
+
+def _classify_stage_sequence_13rs(
+    series_close: pd.Series, ma_line: pd.Series, slope_lookback: int = 4, slope_threshold: float = 0.15
+) -> list[str]:
     stages: list[str] = []
-    closes = weekly_close.to_numpy(dtype=float)
-    mas = ma30.to_numpy(dtype=float)
+    closes = series_close.to_numpy(dtype=float)
+    mas = ma_line.to_numpy(dtype=float)
     prev_trend: str | None = None
 
-    for i in range(len(weekly_close)):
+    for i in range(len(series_close)):
         c_val = closes[i]
         m_val = mas[i]
-        prev_idx = max(0, i - 4)
+        prev_idx = max(0, i - slope_lookback)
         prev_m = mas[prev_idx]
 
         if not (np.isfinite(c_val) and np.isfinite(m_val) and np.isfinite(prev_m)) or m_val <= 0:
@@ -302,11 +335,10 @@ def _classify_stage_sequence(weekly_close: pd.Series, ma30: pd.Series) -> list[s
             continue
 
         ma_slope_pct = ((m_val - prev_m) / prev_m * 100.0) if prev_m > 0 else 0.0
-
-        if c_val >= m_val and ma_slope_pct > 0.15:
+        if c_val >= m_val and ma_slope_pct > slope_threshold:
             stage = STAGE_2
             prev_trend = "2단계"
-        elif c_val < m_val and ma_slope_pct < -0.15:
+        elif c_val < m_val and ma_slope_pct < -slope_threshold:
             stage = STAGE_4
             prev_trend = "4단계"
         else:
@@ -316,16 +348,13 @@ def _classify_stage_sequence(weekly_close: pd.Series, ma30: pd.Series) -> list[s
                 stage = STAGE_1
             else:
                 stage = STAGE_3 if c_val >= m_val else STAGE_1
-
         stages.append(stage)
-
     return stages
 
 
-def _build_stage_blocks(weekly_close: pd.Series, stages: list[str]) -> list[dict]:
-    """연속된 동일 단계 구간(블록) 목록 생성"""
+def _build_stage_blocks_13rs(series_close: pd.Series, stages: list[str]) -> list[dict]:
     blocks: list[dict] = []
-    if len(weekly_close) == 0 or not stages:
+    if len(series_close) == 0 or not stages:
         return blocks
 
     start_idx = 0
@@ -336,8 +365,8 @@ def _build_stage_blocks(weekly_close: pd.Series, stages: list[str]) -> list[dict
                 "stage": cur_stage,
                 "start_idx": start_idx,
                 "end_idx": i - 1,
-                "start_date": weekly_close.index[start_idx],
-                "end_date": weekly_close.index[i - 1],
+                "start_date": series_close.index[start_idx],
+                "end_date": series_close.index[i - 1],
             })
             start_idx = i
             cur_stage = stages[i]
@@ -345,11 +374,799 @@ def _build_stage_blocks(weekly_close: pd.Series, stages: list[str]) -> list[dict
     blocks.append({
         "stage": cur_stage,
         "start_idx": start_idx,
-        "end_idx": len(stages) - 1,
-        "start_date": weekly_close.index[start_idx],
-        "end_date": weekly_close.index[len(stages) - 1],
+        "end_idx": len(series_close) - 1,
+        "start_date": series_close.index[start_idx],
+        "end_date": series_close.index[len(series_close) - 1],
     })
     return blocks
+
+
+def _evaluate_latest_breakout_13rs(s_series: pd.Series, ma_line: pd.Series, vol_series: pd.Series, lookback: int = 4) -> tuple[bool, float, bool]:
+    if len(s_series) < 2 or vol_series.empty:
+        return False, 0.0, False
+
+    curr_close = float(s_series.iloc[-1])
+    prev_close = float(s_series.iloc[-2])
+    curr_ma = float(ma_line.iloc[-1]) if pd.notna(ma_line.iloc[-1]) else np.nan
+    prev_ma = float(ma_line.iloc[-2]) if pd.notna(ma_line.iloc[-2]) else np.nan
+    crossed_ma = bool(np.isfinite(curr_ma) and np.isfinite(prev_ma) and prev_close <= prev_ma and curr_close >= curr_ma)
+
+    curr_vol = float(vol_series.iloc[-1])
+    prior_vol = vol_series.iloc[-(lookback + 1) : -1] if len(vol_series) >= (lookback + 1) else vol_series.iloc[:-1]
+    avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
+    vol_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
+    return bool((vol_ratio >= 2.0) and crossed_ma), float(vol_ratio), crossed_ma
+
+
+def _find_most_recent_daily_breakout_13rs(s_daily: pd.Series, ma200: pd.Series, d_vol: pd.Series, vol_lookback: int = 20) -> dict:
+    n = len(s_daily)
+    curr_vol_last = float(d_vol.iloc[-1]) if n > 0 and not d_vol.empty else 0.0
+    prior_vol_last = d_vol.iloc[-(vol_lookback + 1) : -1] if n >= (vol_lookback + 1) else d_vol.iloc[:-1]
+    avg_prior_last = float(prior_vol_last.mean()) if not prior_vol_last.empty else 0.0
+    last_ratio = (curr_vol_last / avg_prior_last) if avg_prior_last > 0 else 0.0
+
+    if n < 2 or d_vol.empty:
+        return {
+            "has_recent_breakout": False,
+            "latest_breakout_date": None,
+            "latest_breakout_date_str": None,
+            "latest_breakout_price": None,
+            "latest_breakout_vol_ratio": float(last_ratio),
+        }
+
+    for pos in range(n - 1, 0, -1):
+        curr_close = float(s_daily.iloc[pos])
+        prev_close = float(s_daily.iloc[pos - 1])
+        curr_ma = float(ma200.iloc[pos]) if pd.notna(ma200.iloc[pos]) else np.nan
+        prev_ma = float(ma200.iloc[pos - 1]) if pd.notna(ma200.iloc[pos - 1]) else np.nan
+
+        crossed_ma = bool(np.isfinite(curr_ma) and np.isfinite(prev_ma) and prev_close <= prev_ma and curr_close >= curr_ma)
+        if not crossed_ma:
+            continue
+
+        curr_vol = float(d_vol.iloc[pos])
+        prior_start = max(0, pos - vol_lookback)
+        prior_vol = d_vol.iloc[prior_start:pos]
+        avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
+        vol_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
+
+        if vol_ratio >= 2.0:
+            dt_obj = pd.Timestamp(s_daily.index[pos])
+            return {
+                "has_recent_breakout": True,
+                "latest_breakout_date": dt_obj,
+                "latest_breakout_date_str": dt_obj.strftime("%Y-%m-%d"),
+                "latest_breakout_price": curr_close,
+                "latest_breakout_vol_ratio": float(vol_ratio),
+            }
+
+    return {
+        "has_recent_breakout": False,
+        "latest_breakout_date": None,
+        "latest_breakout_date_str": None,
+        "latest_breakout_price": None,
+        "latest_breakout_vol_ratio": float(last_ratio),
+    }
+
+
+def _prepare_daily_200ma_payload_13rs(
+    s_daily_full: pd.Series, v_daily_full: pd.Series, bench_daily_full: pd.Series, bench_label: str
+) -> dict | None:
+    if len(s_daily_full) < 20:
+        return None
+
+    d_vol_ma20_full = v_daily_full.shift(1).rolling(window=20, min_periods=1).mean()
+    ma200_full = s_daily_full.rolling(window=200, min_periods=40).mean()
+    mrs_full, rs_1d_full = _compute_daily_mansfield_rs_13rs(s_daily_full, bench_daily_full)
+    stage_full = pd.Series(
+        _classify_stage_sequence_13rs(s_daily_full, ma200_full, slope_lookback=20, slope_threshold=0.25),
+        index=s_daily_full.index,
+        dtype=str,
+    )
+
+    chart_cutoff = s_daily_full.index.max() - pd.DateOffset(years=2)
+    mask_2y = s_daily_full.index >= chart_cutoff
+    if mask_2y.sum() < 20:
+        mask_2y = pd.Series(True, index=s_daily_full.index)
+
+    s_daily = s_daily_full.loc[mask_2y]
+    d_vol = v_daily_full.loc[mask_2y]
+    d_vol_ma20 = d_vol_ma20_full.loc[mask_2y]
+    ma200 = ma200_full.loc[mask_2y]
+    mrs = mrs_full.loc[mask_2y]
+    rs_1d = rs_1d_full.loc[mask_2y]
+    stage_series = stage_full.loc[mask_2y]
+    stage_blocks = _build_stage_blocks_13rs(s_daily, stage_series.tolist())
+
+    curr_stage = str(stage_series.iloc[-1]) if not stage_series.empty else STAGE_NA
+    stage_color = STAGE_VISUAL_STYLE.get(curr_stage, STAGE_VISUAL_STYLE[STAGE_NA])["line"]
+    curr_price = float(s_daily.iloc[-1])
+    curr_ma200 = float(ma200.dropna().iloc[-1]) if not ma200.dropna().empty else np.nan
+    curr_mrs = float(mrs.iloc[-1]) if not mrs.empty else np.nan
+    curr_rs_1d = float(rs_1d.iloc[-1]) if not rs_1d.empty else np.nan
+    dist_pct = ((curr_price - curr_ma200) / curr_ma200 * 100.0) if (np.isfinite(curr_ma200) and curr_ma200 > 0) else 0.0
+
+    recent_brk = _find_most_recent_daily_breakout_13rs(s_daily, ma200, d_vol, vol_lookback=20)
+    has_recent_brk = bool(recent_brk["has_recent_breakout"])
+
+    return {
+        "timeframe": "daily",
+        "ma_label": "200일 이동평균선",
+        "ma_short_label": "200일선",
+        "vol_ma_label": "20일 평균 거래량",
+        "vol_ratio_label": "거래량(20일평균비)",
+        "rs_1p_label": "1일 등락률 비율",
+        "min_block_span": 15,
+        "stage": curr_stage,
+        "stage_color": stage_color,
+        "benchmark": bench_label,
+        "curr_price": curr_price,
+        "curr_ma": curr_ma200,
+        "curr_rs": curr_mrs,
+        "curr_rs_1p": curr_rs_1d,
+        "dist_pct": dist_pct,
+        "is_breakout": has_recent_brk,
+        "latest_breakout_date": recent_brk["latest_breakout_date"],
+        "latest_breakout_date_str": recent_brk.get("latest_breakout_date_str"),
+        "latest_breakout_price": recent_brk["latest_breakout_price"],
+        "vol_ratio": float(recent_brk["latest_breakout_vol_ratio"]),
+        "close": s_daily,
+        "vol": d_vol,
+        "vol_ma": d_vol_ma20,
+        "ma": ma200,
+        "rs": mrs,
+        "rs_1p": rs_1d,
+        "stage_series": stage_series,
+        "stage_blocks": stage_blocks,
+    }
+
+
+def _enrich_item_with_13rs_payload(item: dict, ohlcv_df: pd.DataFrame, kospi_daily: pd.Series, kosdaq_daily: pd.Series) -> dict:
+    """13_RS.py 차트 및 PDF 출력에 필요한 주봉 거래량·일봉 200일선 페이로드 보강"""
+    if ohlcv_df.empty or len(ohlcv_df) < 30 or "Close" not in ohlcv_df.columns:
+        item.setdefault("weekly_vol", pd.Series(0.0, index=item["weekly_close"].index))
+        item.setdefault("weekly_vol_ma4", pd.Series(0.0, index=item["weekly_close"].index))
+        item.setdefault("rs_1w", pd.Series(1.0, index=item["weekly_close"].index))
+        item.setdefault("is_breakout", False)
+        item.setdefault("vol_ratio_4w", 0.0)
+        item.setdefault("daily_200ma", None)
+        return item
+
+    s_daily_full = pd.to_numeric(ohlcv_df["Close"], errors="coerce").dropna()
+    v_daily_full = (
+        pd.to_numeric(ohlcv_df["Volume"], errors="coerce").reindex(s_daily_full.index).fillna(0.0)
+        if "Volume" in ohlcv_df.columns
+        else pd.Series(0.0, index=s_daily_full.index)
+    )
+
+    s_weekly_full = s_daily_full.resample("W-FRI").last().dropna()
+    w_vol_full = v_daily_full.resample("W-FRI").sum().reindex(s_weekly_full.index).fillna(0.0)
+    w_vol_ma4_full = w_vol_full.shift(1).rolling(window=4, min_periods=1).mean()
+
+    use_kosdaq = _is_kosdaq_market(item["market"])
+    bench_daily = kosdaq_daily if use_kosdaq else kospi_daily
+    bench_label = "KOSDAQ" if use_kosdaq else "KOSPI"
+
+    _, rs_1w_full = _compute_mansfield_rs_13rs(s_weekly_full, bench_daily)
+
+    chart_cutoff = s_weekly_full.index.max() - pd.DateOffset(years=2)
+    mask_2y = s_weekly_full.index >= chart_cutoff
+    if mask_2y.sum() < 8:
+        mask_2y = pd.Series(True, index=s_weekly_full.index)
+
+    w_vol = w_vol_full.loc[mask_2y]
+    w_vol_ma4 = w_vol_ma4_full.loc[mask_2y]
+    rs_1w = rs_1w_full.loc[mask_2y]
+
+    is_breakout, vol_ratio_4w, _ = _evaluate_latest_breakout_13rs(item["weekly_close"], item["ma30"], w_vol, lookback=4)
+    daily_200ma = _prepare_daily_200ma_payload_13rs(s_daily_full, v_daily_full, bench_daily, bench_label)
+
+    item["weekly_vol"] = w_vol
+    item["weekly_vol_ma4"] = w_vol_ma4
+    item["rs_1w"] = rs_1w
+    item["is_breakout"] = is_breakout
+    item["vol_ratio_4w"] = vol_ratio_4w
+    item["daily_200ma"] = daily_200ma
+    return item
+
+
+def _render_company_header_13rs(item: dict, override_payload: dict | None = None) -> None:
+    """13_RS.py 상단 헤더 배너 렌더링"""
+    safe_name = item["name"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_mkt = item["market"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_bench = item["benchmark"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    if override_payload is not None:
+        safe_stage = str(override_payload["stage"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        stage_color = override_payload["stage_color"]
+        show_breakout = bool(override_payload.get("is_breakout", False))
+        brk_date_str = str(override_payload.get("latest_breakout_date_str") or "").strip()
+        brk_text = f"최근돌파: {brk_date_str}" if brk_date_str else "돌파"
+        tf_badge = (
+            '<span style="background-color: #0284c7; color: #ffffff; padding: 2px 7px; '
+            'border-radius: 10px; font-size: 11px; font-weight: 700; flex-shrink: 0; '
+            'margin-left: 6px;">일봉 · 200일선</span>'
+        )
+    else:
+        safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        stage_color = STAGE_VISUAL_STYLE.get(item["stage"], STAGE_VISUAL_STYLE[STAGE_NA])["line"]
+        show_breakout = bool(item.get("is_breakout", False))
+        brk_text = "돌파"
+        tf_badge = ""
+
+    breakout_badge = (
+        f'<span style="background-color: #f59e0b; color: #0f172a; padding: 2px 8px; '
+        f'border-radius: 10px; font-size: 11px; font-weight: 800; flex-shrink: 0; '
+        f'margin-left: 8px;">{brk_text}</span>'
+        if show_breakout
+        else ""
+    )
+
+    html = (
+        f'<div style="display: flex; justify-content: space-between; align-items: center; '
+        f'background-color: #1e293b; border-left: 5px solid {stage_color}; padding: 9px 14px; '
+        f'border-radius: 8px; margin-bottom: 6px;">'
+        f'<div style="display: flex; align-items: center; flex-wrap: wrap;">'
+        f'<span style="color: #f8fafc; font-weight: 700; font-size: 14px;">'
+        f"[{safe_mkt} · vs {safe_bench}] {safe_name} ({item['code']})</span>"
+        f"{tf_badge}{breakout_badge}</div>"
+        f'<span style="background-color: {stage_color}; color: #ffffff; padding: 2px 10px; '
+        f'border-radius: 12px; font-size: 12px; font-weight: 700; flex-shrink: 0; '
+        f'margin-left: 8px;">{safe_stage}</span></div>'
+    )
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> go.Figure:
+    """13_RS.py 3단 차트(가격/이평선, 거래량/평균거래량, Mansfield RS)"""
+    is_daily = daily_payload is not None
+    brk_dt_marker = None
+    brk_px_marker = None
+    brk_date_str = ""
+
+    if is_daily:
+        s_close: pd.Series = daily_payload["close"]
+        vol_s: pd.Series = daily_payload["vol"]
+        vol_ma_s: pd.Series = daily_payload["vol_ma"]
+        ma_line: pd.Series = daily_payload["ma"]
+        mrs_trend: pd.Series = daily_payload["rs"]
+        rs_1p: pd.Series = daily_payload["rs_1p"]
+        bench_label: str = str(daily_payload["benchmark"])
+        stage_series: pd.Series = daily_payload["stage_series"]
+        stage_blocks: list[dict] = daily_payload["stage_blocks"]
+        is_breakout: bool = bool(daily_payload.get("is_breakout", False))
+        brk_date_str = str(daily_payload.get("latest_breakout_date_str") or "")
+        brk_dt_marker = daily_payload.get("latest_breakout_date")
+        brk_px_marker = daily_payload.get("latest_breakout_price")
+        ma_name = daily_payload["ma_label"]
+        ma_short = daily_payload["ma_short_label"]
+        vol_ma_name = daily_payload["vol_ma_label"]
+        vol_ratio_lbl = daily_payload["vol_ratio_label"]
+        rs_1p_lbl = daily_payload["rs_1p_label"]
+        min_span = int(daily_payload.get("min_block_span", 15))
+        curr_px = float(daily_payload["curr_price"])
+        curr_ma = float(daily_payload["curr_ma"])
+        curr_mrs = float(daily_payload["curr_rs"])
+        dist_pct = float(daily_payload["dist_pct"])
+        vol_ratio = float(daily_payload.get("vol_ratio", 0.0))
+        price_unit_lbl = "일봉 종가"
+        vol_unit_lbl = "일봉 거래량"
+        chart_title_suffix = " · 일봉 (200일선)"
+    else:
+        s_close = item["weekly_close"]
+        vol_s = item.get("weekly_vol", pd.Series(0.0, index=s_close.index))
+        vol_ma_s = item.get("weekly_vol_ma4", pd.Series(0.0, index=s_close.index))
+        ma_line = item["ma30"]
+        mrs_trend = item["mrs"]
+        rs_1p = item.get("rs_1w", pd.Series(1.0, index=s_close.index))
+        bench_label = str(item.get("benchmark", "KOSPI"))
+        stage_series = item.get("stage_series", pd.Series(STAGE_NA, index=s_close.index))
+        stage_blocks = item.get("stage_blocks", [])
+        is_breakout = bool(item.get("is_breakout", False))
+        ma_name = "30주 이동평균선"
+        ma_short = "30주선"
+        vol_ma_name = "4주 평균 거래량"
+        vol_ratio_lbl = "거래량(4주평균비)"
+        rs_1p_lbl = "1주 등락률 비율"
+        min_span = 4
+        curr_px = float(item["curr_price"])
+        curr_ma = float(item["curr_ma30"])
+        curr_mrs = float(item["curr_mrs"])
+        dist_pct = float(item["dist_ma30_pct"])
+        vol_ratio = float(item.get("vol_ratio_4w", 0.0))
+        price_unit_lbl = "주봉 종가"
+        vol_unit_lbl = "주봉 거래량"
+        chart_title_suffix = ""
+        if is_breakout and len(s_close) > 0:
+            brk_dt_marker = s_close.index[-1]
+            brk_px_marker = float(s_close.iloc[-1])
+            brk_date_str = pd.Timestamp(brk_dt_marker).strftime("%Y-%m-%d")
+
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.055,
+        row_heights=[0.54, 0.20, 0.26],
+    )
+
+    for blk in stage_blocks:
+        st_label = blk["stage"]
+        style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE[STAGE_NA])
+        x0, x1 = blk["start_date"], blk["end_date"]
+        span_len = blk["end_idx"] - blk["start_idx"] + 1
+        fig.add_vrect(x0=x0, x1=x1, fillcolor=style["fill"], line_width=0, layer="below", row=1, col=1)
+        if span_len >= min_span:
+            fig.add_annotation(
+                x=x0 + (x1 - x0) / 2,
+                y=1.0,
+                yref="y domain",
+                text=style["short"],
+                showarrow=False,
+                yshift=8,
+                font=dict(size=9.5, color=style["line"]),
+            )
+
+    seen_stages: set[str] = set()
+    for blk in stage_blocks:
+        s_idx = blk["start_idx"]
+        e_idx = min(len(s_close) - 1, blk["end_idx"] + 1)
+        seg_slice = s_close.iloc[s_idx : e_idx + 1]
+        if seg_slice.empty:
+            continue
+        st_label = blk["stage"]
+        style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE[STAGE_NA])
+        show_leg = st_label not in seen_stages
+        seen_stages.add(st_label)
+        fig.add_trace(
+            go.Scatter(
+                x=seg_slice.index,
+                y=seg_slice.values,
+                mode="lines",
+                name=st_label,
+                legendgroup=st_label,
+                showlegend=show_leg,
+                line=dict(color=style["line"], width=2.2),
+                customdata=stage_series.iloc[s_idx : e_idx + 1].tolist(),
+                hovertemplate=(
+                    "날짜: %{x|%Y-%m-%d}<br>"
+                    f"{price_unit_lbl}: " + "%{y:,.0f}원<br>"
+                    "단계: %{customdata}<extra></extra>"
+                ),
+            ),
+            row=1,
+            col=1,
+        )
+
+    fig.add_trace(
+        go.Scatter(
+            x=ma_line.index,
+            y=ma_line.values,
+            mode="lines",
+            name=ma_name,
+            line=dict(color="#f97316", width=2.2, dash="dash"),
+            hovertemplate=f"날짜: %{{x|%Y-%m-%d}}<br>{ma_short}: %{{y:,.0f}}원<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+    if is_breakout and brk_dt_marker is not None and brk_px_marker is not None:
+        marker_name = f"최근 돌파 ({brk_date_str})" if (is_daily and brk_date_str) else "돌파 (Breakout)"
+        box_label = f"<b>최근돌파 · {brk_date_str}</b>" if (is_daily and brk_date_str) else "<b>돌파</b>"
+        fig.add_trace(
+            go.Scatter(
+                x=[brk_dt_marker],
+                y=[float(brk_px_marker)],
+                mode="markers",
+                name=marker_name,
+                marker=dict(symbol="triangle-up", size=14, color="#facc15", line=dict(color="#0f172a", width=1.3)),
+                hovertemplate=(
+                    "최근 돌파 시기: %{x|%Y-%m-%d}<br>"
+                    "돌파 시점 종가: %{y:,.0f}원<br>"
+                    f"당일 거래량(직전 20일평균비): {vol_ratio:.2f}배 ({ma_short} 상향돌파)<extra></extra>"
+                ),
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_vline(x=brk_dt_marker, line=dict(color="#facc15", width=1.1, dash="dot"), opacity=0.65, row=1, col=1)
+        fig.add_annotation(
+            x=0.015,
+            y=0.96,
+            xref="x domain",
+            yref="y domain",
+            text=box_label,
+            showarrow=False,
+            xanchor="left",
+            yanchor="top",
+            bgcolor="#f59e0b",
+            bordercolor="#fef08a",
+            borderwidth=1.2,
+            borderpad=4,
+            font=dict(size=12, color="#0f172a"),
+        )
+
+    vol_arr = vol_s.to_numpy(dtype=float)
+    close_arr = s_close.to_numpy(dtype=float)
+    prev_close_arr = np.roll(close_arr, 1)
+    prev_close_arr[0] = close_arr[0] if len(close_arr) > 0 else 0.0
+    vol_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(close_arr, prev_close_arr)]
+
+    fig.add_trace(
+        go.Bar(
+            x=vol_s.index,
+            y=vol_arr,
+            name=vol_unit_lbl,
+            marker=dict(color=vol_colors, opacity=0.75),
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>거래량: %{y:,.0f}주<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=vol_ma_s.index,
+            y=vol_ma_s.to_numpy(dtype=float),
+            mode="lines",
+            name=vol_ma_name,
+            line=dict(color="#38bdf8", width=1.5, dash="dot"),
+            hovertemplate=f"날짜: %{{x|%Y-%m-%d}}<br>{vol_ma_name}: %{{y:,.0f}}주<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+
+    mrs_arr = mrs_trend.to_numpy(dtype=float)
+    mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
+    if mrs_finite.size > 0:
+        abs_bound = max(abs(float(np.min(mrs_finite))), abs(float(np.max(mrs_finite))), 5.0)
+        mrs_y_min, mrs_y_max = -abs_bound * 1.15, abs_bound * 1.15
+        fig.add_hrect(y0=0.0, y1=mrs_y_max, fillcolor="rgba(16, 185, 129, 0.08)", line_width=0, row=3, col=1)
+        fig.add_hrect(y0=mrs_y_min, y1=0.0, fillcolor="rgba(239, 68, 68, 0.08)", line_width=0, row=3, col=1)
+        fig.add_hline(y=0.0, line=dict(color="#38bdf8", width=1.2, dash="solid"), row=3, col=1)
+    else:
+        mrs_y_min, mrs_y_max = -15.0, 15.0
+
+    fig.add_trace(
+        go.Scatter(
+            x=mrs_trend.index,
+            y=mrs_trend.values,
+            mode="lines",
+            name=f"Mansfield RS (vs {bench_label})",
+            line=dict(color="#eab308", width=2.0),
+            connectgaps=True,
+            customdata=rs_1p.reindex(mrs_trend.index).to_numpy(dtype=float),
+            hovertemplate=(
+                "날짜: %{x|%Y-%m-%d}<br>"
+                f"Mansfield RS (vs {bench_label}): " + "%{y:+.2f}%<br>"
+                f"{rs_1p_lbl}: " + "%{customdata:.2f}<extra></extra>"
+            ),
+        ),
+        row=3,
+        col=1,
+    )
+
+    ma_str = f"{curr_ma:,.0f}" if pd.notna(curr_ma) else "-"
+    mrs_str = f"{curr_mrs:+.2f}%" if pd.notna(curr_mrs) else "-"
+    brk_summary_part = ""
+    if is_daily:
+        if is_breakout and brk_date_str:
+            brk_summary_part = f" | 최근 돌파일: {brk_date_str} (당일 거래량 {vol_ratio:.2f}배)"
+        else:
+            brk_summary_part = " | 최근 200일선 돌파 이력: 없음"
+
+    footer_summary = (
+        f"시장: {item['market']} (기준: {bench_label}) | 현재가: {curr_px:,.0f}원 | "
+        f"{ma_short}: {ma_str}원 ({dist_pct:+.2f}%) | {vol_ratio_lbl}: {vol_ratio:.2f}배 | "
+        f"Mansfield RS: {mrs_str}{brk_summary_part}"
+    )
+    fig.add_annotation(
+        x=0.0,
+        y=-0.28,
+        xref="paper",
+        yref="paper",
+        text=footer_summary,
+        showarrow=False,
+        xanchor="left",
+        yanchor="top",
+        font=dict(size=11, color="#94a3b8"),
+    )
+
+    fig.update_layout(
+        title=dict(
+            text=f"<b>{item['name']}</b> ({item['code']}){chart_title_suffix}",
+            font=dict(size=15, color="#f8fafc"),
+            x=0.02,
+            y=0.97,
+        ),
+        paper_bgcolor="#0f172a",
+        plot_bgcolor="#0f172a",
+        height=540,
+        margin=dict(l=55, r=20, t=68, b=86),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=10, color="#e2e8f0")),
+        xaxis=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
+        xaxis2=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
+        xaxis3=dict(tickformat="%Y-%m-%d", tickangle=-30, showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
+        yaxis=dict(title=dict(text="가격 (원)", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", tickfont=dict(color="#cbd5e1", size=10)),
+        yaxis2=dict(title=dict(text="거래량", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", tickfont=dict(color="#cbd5e1", size=9.5)),
+        yaxis3=dict(title=dict(text="Mansfield RS (%)", font=dict(size=10, color="#facc15")), showgrid=True, gridcolor="#1e293b", ticksuffix="%", tickformat=".1f", autorange=False, range=[mrs_y_min, mrs_y_max], tickfont=dict(color="#facc15", size=9.5)),
+    )
+    return fig
+
+
+def _find_korean_font_path_13rs() -> str | None:
+    here = Path(__file__).resolve()
+    candidate_paths = [
+        here.parent / "fonts" / "NanumGothic.ttf",
+        here.parent.parent / "fonts" / "NanumGothic.ttf",
+        here.parent / "NanumGothic.ttf",
+        here.parent.parent / "NanumGothic.ttf",
+        here.parent / "fonts" / "NotoSansKR-Regular.ttf",
+        here.parent.parent / "fonts" / "NotoSansKR-Regular.ttf",
+        Path("C:/Windows/Fonts/malgun.ttf"),
+        Path("C:/Windows/Fonts/NanumGothic.ttf"),
+        Path("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
+        Path("/usr/share/fonts/truetype/nanum/NanumGothic.ttf"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+    ]
+    for p in candidate_paths:
+        if p.exists():
+            return str(p)
+
+    kr_keywords = ("nanum", "malgun", "noto sans cjk", "applegothic", "applesdgothic", "unbatang", "baekmuk")
+    for f in fm.fontManager.ttflist:
+        low_name = (f.name or "").lower()
+        if any(k in low_name for k in kr_keywords) and Path(f.fname).exists():
+            return f.fname
+
+    if sys.platform.startswith("linux"):
+        try:
+            subprocess.run(["apt-get", "update", "-qq"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+            subprocess.run(["apt-get", "install", "-y", "-qq", "fonts-nanum"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
+            for p in fm.findSystemFonts(fontpaths=["/usr/share/fonts"], fontext="ttf"):
+                if "nanum" in Path(p).name.lower():
+                    return p
+        except Exception:
+            pass
+    return None
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, report_title: str) -> bytes:
+    """13_RS.py 방식의 3단 차트(주봉 종가 & 30주선, 거래량 & 4주 평균, Mansfield RS) PDF 생성"""
+    font_path = _find_korean_font_path_13rs()
+    kr_prop = fm.FontProperties(fname=font_path) if font_path else None
+    if font_path:
+        try:
+            fm.fontManager.addfont(font_path)
+            plt.rcParams["font.family"] = fm.FontProperties(fname=font_path).get_name()
+        except Exception:
+            pass
+
+    plt.rcParams["axes.unicode_minus"] = False
+    buf = BytesIO()
+
+    with PdfPages(buf) as pdf:
+        per_page = 2
+        total_pages = max(1, (len(items_serializable) + per_page - 1) // per_page)
+
+        for page_idx in range(total_pages):
+            batch = items_serializable[page_idx * per_page : (page_idx + 1) * per_page]
+            fig = plt.figure(figsize=(11.69, 6.8))
+            fig.patch.set_facecolor("#ffffff")
+            outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.87, bottom=0.10)
+
+            title_text = f"{report_title}  |  기준일: {run_date_str}  ({page_idx + 1}/{total_pages})"
+            if kr_prop:
+                fig.suptitle(title_text, fontsize=11, fontweight="bold", y=0.96, fontproperties=kr_prop)
+            else:
+                fig.suptitle(title_text, fontsize=11, fontweight="bold", y=0.96)
+
+            for idx in range(2):
+                sub_gs = outer_gs[0, idx].subgridspec(3, 1, height_ratios=[2.2, 0.9, 1.1], hspace=0.14)
+                ax_top = fig.add_subplot(sub_gs[0, 0])
+                ax_vol = fig.add_subplot(sub_gs[1, 0], sharex=ax_top)
+                ax_bot = fig.add_subplot(sub_gs[2, 0], sharex=ax_top)
+
+                if idx >= len(batch):
+                    ax_top.axis("off")
+                    ax_vol.axis("off")
+                    ax_bot.axis("off")
+                    continue
+
+                item = batch[idx]
+                bench_label = str(item.get("benchmark", "KOSPI"))
+                dates = pd.to_datetime(item["dates"])
+                closes = np.array(item["closes"], dtype=float)
+                vols = np.array(item.get("vols", [0.0] * len(dates)), dtype=float)
+                vol_ma4 = np.array(item.get("vol_ma4", [0.0] * len(dates)), dtype=float)
+                ma30 = np.array(item["ma30"], dtype=float)
+                stages = item.get("stages", [STAGE_NA] * len(dates))
+                mrs_vals = (
+                    pd.Series(item.get("rs", [0.0] * len(dates)), dtype=float)
+                    .interpolate(method="linear", limit_direction="both")
+                    .to_numpy(dtype=float)
+                )
+
+                for i in range(len(dates) - 1):
+                    st_lbl = stages[i]
+                    style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE[STAGE_NA])
+                    ax_top.axvspan(dates[i], dates[i + 1], color=style["pdf_fill"], alpha=0.12, lw=0)
+                    ax_top.plot(dates[i : i + 2], closes[i : i + 2], color=style["pdf_fill"], linewidth=1.5)
+
+                ax_top.plot(dates, ma30, color="#ea580c", linewidth=1.4, linestyle="--", label="30주선")
+
+                if item.get("is_breakout") and len(dates) > 0:
+                    ax_top.scatter([dates[-1]], [closes[-1]], color="#f59e0b", edgecolor="#111827", s=36, zorder=5)
+                    brk_box = ax_top.text(
+                        0.03,
+                        0.84,
+                        "돌파",
+                        transform=ax_top.transAxes,
+                        fontsize=8,
+                        fontweight="bold",
+                        color="#111827",
+                        bbox=dict(boxstyle="round,pad=0.22", facecolor="#fbbf24", edgecolor="#b45309", lw=0.8),
+                    )
+                    if kr_prop and brk_box:
+                        brk_box.set_fontproperties(kr_prop)
+
+                ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item.get("curr_ma30", np.nan)) else "-"
+                mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item.get("curr_rs", np.nan)) else "-"
+                short_name = str(item["name"])[:14]
+                sub_title = (
+                    f"{short_name}({item['code']}) [{item['stage'][:4]}] "
+                    f"{item['curr_price']:,.0f}원 | 30주 {item['dist_ma30_pct']:+.1f}% | RS {mrs_str}"
+                )
+                if kr_prop:
+                    ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left", fontproperties=kr_prop)
+                else:
+                    ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left")
+
+                ax_top.tick_params(axis="x", labelbottom=False)
+                ax_top.tick_params(axis="y", labelsize=7)
+                ax_top.grid(True, linestyle="--", alpha=0.3)
+
+                leg = ax_top.legend(loc="upper right", fontsize=6.5, frameon=True)
+                if kr_prop and leg:
+                    for txt in leg.get_texts():
+                        txt.set_fontproperties(kr_prop)
+
+                prev_c = np.roll(closes, 1)
+                prev_c[0] = closes[0] if len(closes) > 0 else 0.0
+                bar_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(closes, prev_c)]
+                ax_vol.bar(dates, vols, width=4.2, color=bar_colors, alpha=0.68)
+                ax_vol.plot(dates, vol_ma4, color="#0284c7", linewidth=1.0, linestyle=":")
+                vol_lbl = ax_vol.set_ylabel("거래량", fontsize=7, color="#334155")
+                if kr_prop and vol_lbl:
+                    vol_lbl.set_fontproperties(kr_prop)
+                ax_vol.tick_params(axis="x", labelbottom=False)
+                ax_vol.tick_params(axis="y", labelsize=6.5)
+                ax_vol.grid(True, linestyle="--", alpha=0.25)
+
+                ax_bot.axhline(0.0, color="#2563eb", linewidth=0.8, linestyle="-", alpha=0.8)
+                ax_bot.plot(dates, mrs_vals, color="#b45309", linewidth=1.2, label=f"RS vs {bench_label}")
+                mrs_finite = mrs_vals[np.isfinite(mrs_vals)]
+                if mrs_finite.size > 0:
+                    abs_b = max(abs(float(np.min(mrs_finite))), abs(float(np.max(mrs_finite))), 5.0)
+                    ax_bot.set_ylim(-abs_b * 1.15, abs_b * 1.15)
+                ax_bot.set_ylabel("RS (%)", fontsize=7, color="#92400e")
+                ax_bot.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+                ax_bot.xaxis.set_major_locator(mdates.MonthLocator(interval=5))
+                ax_bot.tick_params(axis="x", labelsize=7, rotation=20)
+                ax_bot.tick_params(axis="y", labelsize=6.5)
+                ax_bot.grid(True, linestyle="--", alpha=0.25)
+
+                foot_txt = (
+                    f"{item['market']}(vs {bench_label}) | 30주선 {ma30_str}원 | "
+                    f"거래량 {item.get('vol_ratio_4w', 0.0):.1f}배"
+                )
+                foot_obj = ax_bot.text(0.0, -0.46, foot_txt, transform=ax_bot.transAxes, fontsize=6.8, color="#475569")
+                if kr_prop and foot_obj:
+                    foot_obj.set_fontproperties(kr_prop)
+
+            pdf.savefig(fig, dpi=150)
+            plt.close(fig)
+
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def _serialize_items_for_pdf(stock_items: list[dict]) -> list[dict]:
+    return [
+        {
+            "code": it["code"],
+            "name": it["name"],
+            "market": it["market"],
+            "benchmark": it["benchmark"],
+            "stage": it["stage"],
+            "stage_order": it["stage_order"],
+            "curr_price": it["curr_price"],
+            "curr_ma30": it["curr_ma30"],
+            "curr_rs": it["curr_mrs"],
+            "dist_ma30_pct": it["dist_ma30_pct"],
+            "is_breakout": it.get("is_breakout", False),
+            "vol_ratio_4w": it.get("vol_ratio_4w", 0.0),
+            "dates": [d.strftime("%Y-%m-%d") for d in it["weekly_close"].index],
+            "closes": it["weekly_close"].tolist(),
+            "vols": it.get("weekly_vol", pd.Series(0.0, index=it["weekly_close"].index)).tolist(),
+            "vol_ma4": [float(v) if pd.notna(v) else 0.0 for v in it.get("weekly_vol_ma4", pd.Series(0.0, index=it["weekly_close"].index)).tolist()],
+            "ma30": it["ma30"].tolist(),
+            "stages": it["stage_series"].tolist(),
+            "rs": [float(v) if pd.notna(v) else 0.0 for v in it["mrs"].tolist()],
+        }
+        for it in stock_items
+    ]
+
+
+def _render_13rs_stocks_and_pdf(
+    stock_items: list[dict],
+    section_title: str,
+    pdf_filename: str,
+    pdf_report_title: str,
+    run_date_str: str,
+    key_prefix: str,
+) -> None:
+    """선택된 종목들의 13_RS 주봉/일봉 차트 렌더링 및 PDF 다운로드 버튼 제공"""
+    st.markdown("---")
+    st.markdown(f"### {section_title} ({len(stock_items):,}개 종목)")
+    if not stock_items:
+        st.info("체크박스로 선택된 항목이 없습니다. 위에서 체크박스를 선택해 주세요.")
+        return
+
+    serializable = _serialize_items_for_pdf(stock_items)
+    pdf_bytes = _generate_pdf_bytes_13rs(serializable, run_date_str, pdf_report_title)
+
+    _, col_dl = st.columns([6.5, 3.5])
+    with col_dl:
+        st.download_button(
+            label=f"📥 PDF 다운로드 ({pdf_filename})",
+            data=pdf_bytes,
+            file_name=pdf_filename,
+            mime="application/pdf",
+            use_container_width=True,
+            key=f"{key_prefix}_pdf_btn",
+        )
+
+    for i in range(0, len(stock_items), 2):
+        cols = st.columns(2)
+        for col_idx in range(2):
+            idx = i + col_idx
+            if idx >= len(stock_items):
+                break
+            item = stock_items[idx]
+            with cols[col_idx]:
+                _render_company_header_13rs(item)
+                fig_w = _build_plotly_chart_13rs(item, daily_payload=None)
+                st.plotly_chart(fig_w, use_container_width=True, key=f"{key_prefix}_wk_{item['code']}_{idx}")
+
+                show_daily = st.checkbox(
+                    f"{item['name']} 일봉 차트 추가 (200일선)",
+                    value=False,
+                    key=f"{key_prefix}_dchk_{item['code']}_{idx}",
+                )
+                if show_daily:
+                    d_payload = item.get("daily_200ma")
+                    if d_payload is not None:
+                        _render_company_header_13rs(item, override_payload=d_payload)
+                        fig_d = _build_plotly_chart_13rs(item, daily_payload=d_payload)
+                        st.plotly_chart(fig_d, use_container_width=True, key=f"{key_prefix}_dy_{item['code']}_{idx}")
+                    else:
+                        st.info(f"{item['name']} ({item['code']}) 일봉 200일선 차트 데이터가 부족합니다.")
+
+
+def _classify_stage_sequence(weekly_close: pd.Series, ma30: pd.Series) -> list[str]:
+    return _classify_stage_sequence_13rs(weekly_close, ma30, slope_lookback=4, slope_threshold=0.15)
+
+
+def _build_stage_blocks(weekly_close: pd.Series, stages: list[str]) -> list[dict]:
+    return _build_stage_blocks_13rs(weekly_close, stages)
+
+
+def _compute_mansfield_rs(s_weekly: pd.Series, bench_daily: pd.Series) -> pd.Series:
+    mrs, _ = _compute_mansfield_rs_13rs(s_weekly, bench_daily)
+    return mrs
 
 
 def _analyze_single_stock(
@@ -357,11 +1174,15 @@ def _analyze_single_stock(
     name: str,
     market: str,
     sector: str,
-    s_daily: pd.Series,
+    ohlcv_df: pd.DataFrame,
     kospi_daily: pd.Series,
     kosdaq_daily: pd.Series,
 ) -> dict | None:
-    """개별 종목 주봉 4단계·Mansfield RS·돌파/눌림목 셋업 지표 산출"""
+    """개별 종목 주봉 4단계·Mansfield RS·돌파/눌림목 셋업 및 13_RS 차트 데이터 산출"""
+    if ohlcv_df is None or ohlcv_df.empty or len(ohlcv_df) < 30 or "Close" not in ohlcv_df.columns:
+        return None
+
+    s_daily = pd.to_numeric(ohlcv_df["Close"], errors="coerce").dropna()
     if s_daily.empty or len(s_daily) < 30:
         return None
 
@@ -376,8 +1197,6 @@ def _analyze_single_stock(
     ma30_full = s_weekly_full.rolling(window=30, min_periods=10).mean()
     mrs_full = _compute_mansfield_rs(s_weekly_full, bench_daily)
     stage_full = pd.Series(_classify_stage_sequence(s_weekly_full, ma30_full), index=s_weekly_full.index, dtype=str)
-
-    # 주간 수익률 기반 섹터 지수 합성을 위한 시계열 보관
     weekly_ret = s_weekly_full.pct_change().replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
     chart_cutoff = s_weekly_full.index.max() - pd.DateOffset(years=2)
@@ -441,7 +1260,7 @@ def _analyze_single_stock(
     entered_stage2 = stage_changed_today and (curr_stage == STAGE_2)
     exited_stage2_bad = stage_changed_today and (prev_stage == STAGE_2) and (curr_stage in {STAGE_3, STAGE_4})
 
-    return {
+    item = {
         "code": code,
         "name": name,
         "market": market,
@@ -471,62 +1290,38 @@ def _analyze_single_stock(
         "stage_series": stage_series,
         "stage_blocks": stage_blocks,
     }
+    return _enrich_item_with_13rs_payload(item, ohlcv_df, kospi_daily, kosdaq_daily)
 
 
-def _classify_rrg_quadrant(rs_ratio: float, rs_momentum: float) -> str:
-    """RRG 4사분면 명칭 반환"""
-    if rs_ratio >= 100.0 and rs_momentum >= 100.0:
-        return "Leading (주도)"
-    if rs_ratio >= 100.0 and rs_momentum < 100.0:
-        return "Weakening (둔화)"
-    if rs_ratio < 100.0 and rs_momentum >= 100.0:
-        return "Improving (개선)"
-    return "Lagging (약세)"
-
-
-def _compute_sector_rrg_points(
-    sector_groups: dict[str, list[dict]],
-    kospi_daily: pd.Series,
-    kosdaq_daily: pd.Series,
-    trail_weeks: int = 8,
-) -> list[dict]:
-    """
-    업로드 종목의 섹터별 주간 수익률 기반 섹터 지수를 구성하고,
-    벤치마크 대비 상대강도(RS-Ratio)와 상대강도 변화 모멘텀(RS-Momentum)을 100 기준으로 산출
-    """
+def _compute_sector_quadrant_map(sector_groups: dict[str, list[dict]], kospi_daily: pd.Series, kosdaq_daily: pd.Series) -> dict[str, str]:
+    """각 섹터의 현재 RRG 사분면 명칭 산출 (PDF 파일명 규칙용)"""
     bench_k = pd.to_numeric(kospi_daily, errors="coerce").ffill().bfill().resample("W-FRI").last().dropna()
     bench_q = pd.to_numeric(kosdaq_daily, errors="coerce").ffill().bfill().resample("W-FRI").last().dropna()
+    quad_map: dict[str, str] = {}
 
-    if bench_k.empty and bench_q.empty:
-        return []
-
-    rrg_list: list[dict] = []
     for sec_name, grp in sector_groups.items():
-        if not grp:
+        if not grp or (bench_k.empty and bench_q.empty):
+            quad_map[sec_name] = "순환국면"
             continue
 
         ret_series_map: dict[str, pd.Series] = {}
-        kosdaq_share = np.mean([1.0 if _is_kosdaq_market(it["market"]) else 0.0 for it in grp])
-
+        kosdaq_share = float(np.mean([1.0 if _is_kosdaq_market(it["market"]) else 0.0 for it in grp]))
         for idx, it in enumerate(grp):
             wr = it.get("weekly_ret")
             if isinstance(wr, pd.Series) and len(wr) >= 16:
                 ret_series_map[f"{it['code']}_{idx}"] = wr
 
         if not ret_series_map:
+            quad_map[sec_name] = "순환국면"
             continue
 
         ret_df = pd.DataFrame(ret_series_map).fillna(0.0).sort_index()
-        sec_mean_ret = ret_df.mean(axis=1).clip(-0.35, 0.35)
-        sec_index = (1.0 + sec_mean_ret).cumprod() * 100.0
+        sec_index = (1.0 + ret_df.mean(axis=1).clip(-0.35, 0.35)).cumprod() * 100.0
 
-        # 섹터 내 시장 구성에 따라 KOSPI/KOSDAQ 벤치마크 지수 조합
         if not bench_k.empty and not bench_q.empty:
             common_b = bench_k.index.union(bench_q.index).sort_values()
-            bk_re = bench_k.reindex(common_b).ffill().bfill()
-            bq_re = bench_q.reindex(common_b).ffill().bfill()
-            bk_norm = (bk_re / float(bk_re.iloc[0])) * 100.0
-            bq_norm = (bq_re / float(bq_re.iloc[0])) * 100.0
+            bk_norm = (bench_k.reindex(common_b).ffill().bfill() / float(bench_k.reindex(common_b).ffill().bfill().iloc[0])) * 100.0
+            bq_norm = (bench_q.reindex(common_b).ffill().bfill() / float(bench_q.reindex(common_b).ffill().bfill().iloc[0])) * 100.0
             bench_series = (1.0 - kosdaq_share) * bk_norm + kosdaq_share * bq_norm
         elif not bench_k.empty:
             bench_series = (bench_k / float(bench_k.iloc[0])) * 100.0
@@ -539,307 +1334,22 @@ def _compute_sector_rrg_points(
 
         s_sec = sec_index.reindex(common_idx).ffill().bfill()
         s_bnch = bench_series.reindex(common_idx).ffill().bfill().replace(0.0, np.nan)
-
-        # 상대강도(Relative Strength) 및 52주 기준선 대비 RS-Ratio (100 = 시장 수준)
         rs_raw = (s_sec / s_bnch).replace([np.inf, -np.inf], np.nan).ffill().bfill()
-        rs_baseline = rs_raw.rolling(window=52, min_periods=12).mean().replace(0.0, np.nan)
-        rs_ratio_series = ((rs_raw / rs_baseline) * 100.0).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0)
+        rs_base = rs_raw.rolling(window=52, min_periods=12).mean().replace(0.0, np.nan)
+        rs_ratio = float(((rs_raw / rs_base) * 100.0).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0).iloc[-1])
+        rs_ratio_s = ((rs_raw / rs_base) * 100.0).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0)
+        rs_mom = float((100.0 + ((rs_ratio_s / rs_ratio_s.shift(4).replace(0.0, np.nan)) - 1.0) * 100.0 * 1.5).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0).iloc[-1])
 
-        # RS-Ratio의 4주 변화율(ROC)을 100 중심으로 변환한 RS-Momentum
-        rs_mom_series = (
-            100.0 + ((rs_ratio_series / rs_ratio_series.shift(4).replace(0.0, np.nan)) - 1.0) * 100.0 * 1.5
-        ).replace([np.inf, -np.inf], np.nan).ffill().fillna(100.0)
+        if rs_ratio >= 100.0 and rs_mom >= 100.0:
+            quad_map[sec_name] = "Leading"
+        elif rs_ratio >= 100.0 and rs_mom < 100.0:
+            quad_map[sec_name] = "Weakening"
+        elif rs_ratio < 100.0 and rs_mom >= 100.0:
+            quad_map[sec_name] = "Improving"
+        else:
+            quad_map[sec_name] = "Lagging"
 
-        t_len = min(max(2, trail_weeks + 1), len(rs_ratio_series))
-        trail_dates = rs_ratio_series.index[-t_len:]
-        trail_x = [float(v) for v in rs_ratio_series.iloc[-t_len:].tolist()]
-        trail_y = [float(v) for v in rs_mom_series.iloc[-t_len:].tolist()]
-
-        curr_x = trail_x[-1]
-        curr_y = trail_y[-1]
-        cnt = len(grp)
-        s2_c = sum(1 for x in grp if x["stage"] == STAGE_2)
-        s2_pct = (s2_c / cnt * 100.0) if cnt > 0 else 0.0
-
-        rrg_list.append({
-            "sector": sec_name,
-            "stock_count": cnt,
-            "stage2_count": s2_c,
-            "stage2_pct": s2_pct,
-            "rs_ratio": curr_x,
-            "rs_momentum": curr_y,
-            "quadrant": _classify_rrg_quadrant(curr_x, curr_y),
-            "trail_dates": [d.strftime("%Y-%m-%d") for d in trail_dates],
-            "trail_x": trail_x,
-            "trail_y": trail_y,
-        })
-
-    rrg_list.sort(key=lambda x: (-x["rs_ratio"], -x["rs_momentum"], x["sector"]))
-    return rrg_list
-
-
-def _build_rrg_figure(
-    rrg_items: list[dict],
-    selected_sectors: list[str],
-    trail_weeks: int,
-    quadrant_filter: str,
-) -> go.Figure:
-    """Stage2Stocks RRG 기준 4사분면(Leading/Weakening/Lagging/Improving) 및 전체 섹터 동일 주수 Trail 차트"""
-    active_items = [it for it in rrg_items if it["sector"] in selected_sectors] if selected_sectors else rrg_items
-
-    all_x = [100.0]
-    all_y = [100.0]
-    for it in rrg_items:
-        all_x.extend(it["trail_x"])
-        all_y.extend(it["trail_y"])
-
-    x_span = max(max(all_x) - 100.0, 100.0 - min(all_x), 2.0)
-    y_span = max(max(all_y) - 100.0, 100.0 - min(all_y), 2.0)
-    x_min, x_max = 100.0 - x_span * 1.18, 100.0 + x_span * 1.18
-    y_min, y_max = 100.0 - y_span * 1.18, 100.0 + y_span * 1.18
-
-    fig = go.Figure()
-
-    fig.add_shape(type="rect", x0=100.0, x1=x_max, y0=100.0, y1=y_max, fillcolor="rgba(34, 197, 94, 0.09)", line_width=0, layer="below")
-    fig.add_shape(type="rect", x0=100.0, x1=x_max, y0=y_min, y1=100.0, fillcolor="rgba(245, 158, 11, 0.09)", line_width=0, layer="below")
-    fig.add_shape(type="rect", x0=x_min, x1=100.0, y0=y_min, y1=100.0, fillcolor="rgba(239, 68, 68, 0.09)", line_width=0, layer="below")
-    fig.add_shape(type="rect", x0=x_min, x1=100.0, y0=100.0, y1=y_max, fillcolor="rgba(56, 189, 248, 0.09)", line_width=0, layer="below")
-
-    fig.add_vline(x=100.0, line=dict(color="#94a3b8", width=1.3, dash="dash"))
-    fig.add_hline(y=100.0, line=dict(color="#94a3b8", width=1.3, dash="dash"))
-
-    x_pad = (x_max - x_min) * 0.02
-    y_pad = (y_max - y_min) * 0.025
-    fig.add_annotation(x=x_max - x_pad, y=y_max - y_pad, text="<b>LEADING (주도)</b>", showarrow=False, xanchor="right", yanchor="top", font=dict(size=11, color="#4ade80"))
-    fig.add_annotation(x=x_max - x_pad, y=y_min + y_pad, text="<b>WEAKENING (둔화)</b>", showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=11, color="#fbbf24"))
-    fig.add_annotation(x=x_min + x_pad, y=y_min + y_pad, text="<b>LAGGING (약세)</b>", showarrow=False, xanchor="left", yanchor="bottom", font=dict(size=11, color="#f87171"))
-    fig.add_annotation(x=x_min + x_pad, y=y_max - y_pad, text="<b>IMPROVING (개선)</b>", showarrow=False, xanchor="left", yanchor="top", font=dict(size=11, color="#38bdf8"))
-
-    for idx, it in enumerate(active_items):
-        color = RRG_PALETTE[idx % len(RRG_PALETTE)]
-        tx = it["trail_x"]
-        ty = it["trail_y"]
-        tdates = it["trail_dates"]
-        marker_size = max(12, min(30, 12 + it["stage2_pct"] * 0.2))
-
-        if len(tx) >= 2:
-            fig.add_trace(
-                go.Scatter(
-                    x=tx,
-                    y=ty,
-                    mode="lines+markers",
-                    name=f"{it['sector']} ({trail_weeks}주 궤적)",
-                    legendgroup=it["sector"],
-                    showlegend=False,
-                    line=dict(color=color, width=1.8),
-                    marker=dict(size=5, color=color, opacity=0.65),
-                    customdata=tdates,
-                    hovertemplate=(
-                        f"<b>{it['sector']}</b> (주봉: %{{customdata}})<br>"
-                        "RS-Ratio: %{x:.2f} | RS-Momentum: %{y:.2f}<extra></extra>"
-                    ),
-                )
-            )
-
-        fig.add_trace(
-            go.Scatter(
-                x=[tx[-1]],
-                y=[ty[-1]],
-                mode="markers+text",
-                name=it["sector"],
-                legendgroup=it["sector"],
-                showlegend=True,
-                text=[it["sector"]],
-                textposition="top center",
-                textfont=dict(size=10.5, color="#f8fafc"),
-                marker=dict(
-                    size=marker_size,
-                    color=color,
-                    line=dict(color="#ffffff", width=1.5),
-                ),
-                customdata=[[tdates[-1], it["quadrant"], it["stage2_pct"], it["stock_count"], trail_weeks]],
-                hovertemplate=(
-                    f"<b>{it['sector']}</b> (기준: %{{customdata[0]}} · 궤적 %{{customdata[4]}}주)<br>"
-                    "사분면: %{customdata[1]}<br>"
-                    "RS-Ratio: %{x:.2f} | RS-Momentum: %{y:.2f}<br>"
-                    "2단계 종목 비중: %{customdata[2]:.1f}% (%{customdata[3]}개)<extra></extra>"
-                ),
-            )
-        )
-
-    filter_label = f" · 조건: {quadrant_filter}" if quadrant_filter and quadrant_filter != "전체 사분면" else ""
-    fig.update_layout(
-        title=dict(
-            text=(
-                f"<b>섹터 순환매 RRG 차트 (전체 섹터 {trail_weeks}주 궤적 동일 적용{filter_label})</b><br>"
-                "<span style='font-size:11.5px; color:#94a3b8;'>"
-                "가로축: RS-Ratio (100=52주 상대강도 기준) | 세로축: RS-Momentum (100=상대강도 변화 모멘텀) | 점 크기: 2단계 종목 비중"
-                "</span>"
-            ),
-            font=dict(size=15, color="#f8fafc"),
-            x=0.02,
-            y=0.96,
-        ),
-        paper_bgcolor="#0f172a",
-        plot_bgcolor="#0f172a",
-        height=520,
-        margin=dict(l=55, r=25, t=78, b=50),
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=-0.22,
-            xanchor="center",
-            x=0.5,
-            font=dict(size=10, color="#e2e8f0"),
-        ),
-        xaxis=dict(
-            title=dict(text="RS-Ratio (상대강도 · 100 = 기준)", font=dict(size=11, color="#cbd5e1")),
-            range=[x_min, x_max],
-            showgrid=True,
-            gridcolor="#1e293b",
-            tickfont=dict(color="#cbd5e1", size=10),
-        ),
-        yaxis=dict(
-            title=dict(text="RS-Momentum (상대강도 모멘텀 · 100 = 기준)", font=dict(size=11, color="#cbd5e1")),
-            range=[y_min, y_max],
-            showgrid=True,
-            gridcolor="#1e293b",
-            tickfont=dict(color="#cbd5e1", size=10),
-        ),
-    )
-    return fig
-
-
-def _build_stock_chart(item: dict) -> go.Figure:
-    """종목 주봉 4단계 구간 + 30주선 + Mansfield RS 차트"""
-    s_weekly: pd.Series = item["weekly_close"]
-    ma30: pd.Series = item["ma30"]
-    mrs: pd.Series = item["mrs"]
-    stage_series: pd.Series = item["stage_series"]
-    stage_blocks: list[dict] = item["stage_blocks"]
-
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.07,
-        row_heights=[0.66, 0.34],
-    )
-
-    for blk in stage_blocks:
-        st_label = blk["stage"]
-        style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE[STAGE_NA])
-        x0, x1 = blk["start_date"], blk["end_date"]
-        span_weeks = blk["end_idx"] - blk["start_idx"] + 1
-        fig.add_vrect(x0=x0, x1=x1, fillcolor=style["fill"], line_width=0, layer="below", row=1, col=1)
-        if span_weeks >= 4:
-            fig.add_annotation(
-                x=x0 + (x1 - x0) / 2,
-                y=1.0,
-                yref="y domain",
-                text=style["short"],
-                showarrow=False,
-                yshift=8,
-                font=dict(size=9.5, color=style["line"]),
-            )
-
-    seen_stages: set[str] = set()
-    for blk in stage_blocks:
-        s_idx = blk["start_idx"]
-        e_idx = min(len(s_weekly) - 1, blk["end_idx"] + 1)
-        seg = s_weekly.iloc[s_idx : e_idx + 1]
-        if seg.empty:
-            continue
-        st_label = blk["stage"]
-        style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE[STAGE_NA])
-        show_leg = st_label not in seen_stages
-        seen_stages.add(st_label)
-        fig.add_trace(
-            go.Scatter(
-                x=seg.index,
-                y=seg.values,
-                mode="lines",
-                name=st_label,
-                legendgroup=st_label,
-                showlegend=show_leg,
-                line=dict(color=style["line"], width=2.2),
-                customdata=stage_series.iloc[s_idx : e_idx + 1].tolist(),
-                hovertemplate="날짜: %{x|%Y-%m-%d}<br>종가: %{y:,.0f}원<br>단계: %{customdata}<extra></extra>",
-            ),
-            row=1,
-            col=1,
-        )
-
-    fig.add_trace(
-        go.Scatter(
-            x=ma30.index,
-            y=ma30.values,
-            mode="lines",
-            name="30주 이동평균선",
-            line=dict(color="#f97316", width=2.1, dash="dash"),
-            hovertemplate="날짜: %{x|%Y-%m-%d}<br>30주선: %{y:,.0f}원<extra></extra>",
-        ),
-        row=1,
-        col=1,
-    )
-
-    mrs_arr = mrs.to_numpy(dtype=float)
-    mrs_fin = mrs_arr[np.isfinite(mrs_arr)]
-    abs_b = max(abs(float(np.min(mrs_fin))), abs(float(np.max(mrs_fin))), 5.0) if mrs_fin.size > 0 else 15.0
-    fig.add_hline(y=0.0, line=dict(color="#38bdf8", width=1.2), row=2, col=1)
-    fig.add_trace(
-        go.Scatter(
-            x=mrs.index,
-            y=mrs.values,
-            mode="lines",
-            name=f"Mansfield RS (vs {item['benchmark']})",
-            line=dict(color="#eab308", width=2.0),
-            hovertemplate="날짜: %{x|%Y-%m-%d}<br>Mansfield RS: %{y:+.2f}%<extra></extra>",
-        ),
-        row=2,
-        col=1,
-    )
-
-    fig.update_layout(
-        title=dict(
-            text=(
-                f"<b>{item['name']}</b> ({item['code']}) · [{item['sector']}]<br>"
-                f"<span style='font-size:12px; color:#94a3b8;'>"
-                f"{item['stage']} ({item['weeks_in_stage']}주째) | {item['setup_tag']} | "
-                f"현재가: {item['curr_price']:,.0f}원 | 30주선 이격: {item['dist_ma30_pct']:+.2f}% | "
-                f"Mansfield RS: {item['curr_mrs']:+.2f}%"
-                f"</span>"
-            ),
-            font=dict(size=14, color="#f8fafc"),
-            x=0.02,
-            y=0.96,
-        ),
-        paper_bgcolor="#0f172a",
-        plot_bgcolor="#0f172a",
-        height=440,
-        margin=dict(l=52, r=20, t=76, b=38),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0, font=dict(size=10, color="#e2e8f0")),
-        xaxis=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
-        xaxis2=dict(tickformat="%Y-%m-%d", tickangle=-25, showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
-        yaxis=dict(title=dict(text="가격 (원)", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", tickfont=dict(color="#cbd5e1", size=10)),
-        yaxis2=dict(title=dict(text="MRS (%)", font=dict(size=10, color="#facc15")), showgrid=True, gridcolor="#1e293b", range=[-abs_b * 1.15, abs_b * 1.15], tickfont=dict(color="#facc15", size=10)),
-    )
-    return fig
-
-
-def _extract_clicked_row_index(event) -> int | None:
-    """st.dataframe 행 선택 이벤트에서 선택된 행 인덱스 추출"""
-    if event is None:
-        return None
-    selection = getattr(event, "selection", None)
-    if selection is None and isinstance(event, dict):
-        selection = event.get("selection")
-    rows = getattr(selection, "rows", None) if selection is not None else None
-    if rows is None and isinstance(selection, dict):
-        rows = selection.get("rows")
-    if rows:
-        return int(rows[0])
-    return None
+    return quad_map
 
 
 def _run_batch_analysis(universe_df: pd.DataFrame) -> tuple[list[dict], list[str]]:
@@ -856,13 +1366,13 @@ def _run_batch_analysis(universe_df: pd.DataFrame) -> tuple[list[dict], list[str
     max_workers = min(12, max(2, total_n))
 
     def _process_row(r):
-        s_daily = _fetch_stock_daily_close(r.code, r.market)
+        ohlcv_df = _fetch_stock_daily_ohlcv(r.code, r.market)
         return r, _analyze_single_stock(
             code=r.code,
             name=r.name,
             market=r.market,
             sector=r.sector,
-            s_daily=s_daily,
+            ohlcv_df=ohlcv_df,
             kospi_daily=kospi_daily,
             kosdaq_daily=kosdaq_daily,
         )
@@ -930,7 +1440,7 @@ def render():
     with col_head:
         st.markdown("## 🌙 엑셀 기반 10분 저녁 루틴 점검 (보유종목 제외)")
         st.caption(
-            f"업로드한 전체 상장종목 일괄 점검: 시장 → 섹터(RRG) → 관심 종목 → 장 마감 요약 | 조회 시각: {run_timestamp}"
+            f"업로드한 전체 상장종목 일괄 점검: 시장 → 섹터 → 관심 종목 → 오늘의 주요 변화 요약 | 조회 시각: {run_timestamp}"
         )
     with col_refresh:
         if st.button("🔄 캐시 새로고침", use_container_width=True, key="refresh_evening_routine"):
@@ -948,7 +1458,7 @@ def render():
         st.session_state.pop("routine_batch_cache", None)
         st.info(
             "상장기업 목록 엑셀 파일을 업로드하면 **업로드된 전체 종목**을 대상으로 "
-            "**1. 시장 확인 → 2. 섹터 확인(RRG) → 3. 관심 종목 추리기 → 4. 장 마감 요약** 순서로 점검합니다. "
+            "**1. 시장 확인 → 2. 섹터 확인 → 3. 관심 종목 추리기 → 4. 장 마감 요약** 순서로 점검합니다. "
             "(엑셀 컬럼 예시: `종목코드`, `종목명`, `시장구분`, `섹터`)"
         )
         return
@@ -976,7 +1486,7 @@ def render():
         }
 
     total_n = len(universe_df)
-    st.caption(f"업로드 종목: **{total_n:,}개** | 분석 완료: **{len(analyzed_items):,}개** (종목 클릭 시 재분석 없이 해당 차트만 표시)")
+    st.caption(f"업로드 종목: **{total_n:,}개** | 분석 완료: **{len(analyzed_items):,}개**")
 
     if failed_codes:
         st.warning(
@@ -1043,9 +1553,11 @@ def render():
         ])
         st.dataframe(stage_dist_df, use_container_width=True, hide_index=True)
 
-    # --- 2단계: 섹터 확인 & RRG ---
+    # --- 2단계: 섹터 확인 (RRG 차트 제거, 섹터 테이블 체크박스 + 자금 유입 상위 섹터 체크박스) ---
     with tab2:
         kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
+        quad_map = _compute_sector_quadrant_map(sector_groups, kospi_daily, kosdaq_daily)
+
         sector_rows: list[dict] = []
         for sec_name, grp in sector_groups.items():
             cnt = len(grp)
@@ -1054,7 +1566,9 @@ def render():
             avg_mrs = float(np.mean([x["curr_mrs"] for x in grp])) if cnt > 0 else 0.0
             avg_mrs_delta_4w = float(np.mean([x["mrs_4w_delta"] for x in grp])) if cnt > 0 else 0.0
             sector_rows.append({
+                "선택": False,
                 "섹터": sec_name,
+                "RRG사분면": quad_map.get(sec_name, "순환국면"),
                 "종목 수": cnt,
                 "2단계 종목 수": s2_c,
                 "2단계 비중(%)": round(s2_pct, 1),
@@ -1065,80 +1579,67 @@ def render():
         sec_df = pd.DataFrame(sector_rows).sort_values(
             by=["2단계 비중(%)", "평균 Mansfield RS(%)", "4주 RS 개선폭(%p)"],
             ascending=[False, False, False],
-        )
+        ).reset_index(drop=True)
+
         top_sectors = sec_df.head(3)["섹터"].tolist() if not sec_df.empty else []
-        st.markdown(f"### 자금 유입 상위 섹터: **{', '.join(top_sectors) if top_sectors else '없음'}**")
-        st.dataframe(sec_df, use_container_width=True, hide_index=True)
+
+        st.markdown("### 📊 섹터 결과 테이블 (체크박스로 섹터 선택)")
+        edited_sec_df = st.data_editor(
+            sec_df,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["섹터", "RRG사분면", "종목 수", "2단계 종목 수", "2단계 비중(%)", "평균 Mansfield RS(%)", "4주 RS 개선폭(%p)"],
+            column_config={
+                "선택": st.column_config.CheckboxColumn("선택", default=False),
+            },
+            key="routine_tab2_sector_editor",
+        )
+
+        checked_sectors = edited_sec_df.loc[edited_sec_df["선택"] == True, "섹터"].tolist()
+        if checked_sectors:
+            sec_stocks = [it for it in analyzed_items if it["sector"] in checked_sectors]
+            sec_part = "_".join(_sanitize_filename_part(s) for s in checked_sectors)
+            quad_part = "_".join(
+                _sanitize_filename_part(quad_map.get(s, "순환국면")) for s in checked_sectors
+            )
+            sec_pdf_name = f"{sec_part}_{quad_part}_{file_date_str}.PDF"
+            _render_13rs_stocks_and_pdf(
+                stock_items=sec_stocks,
+                section_title=f"선택된 섹터 종목 차트 ({', '.join(checked_sectors)})",
+                pdf_filename=sec_pdf_name,
+                pdf_report_title=f"섹터({', '.join(checked_sectors)}) 주봉 4단계 & Mansfield RS 리포트",
+                run_date_str=run_date_str,
+                key_prefix="routine_tab2_sec_chk",
+            )
+        else:
+            st.caption("섹터 테이블에서 `선택` 체크박스를 체크하면 해당 섹터 기업들의 주봉/일봉 차트와 PDF 다운로드가 표시됩니다.")
 
         st.markdown("---")
-        st.markdown("### 🔄 섹터 상대순환 그래프 (RRG · Relative Rotation Graph)")
-        col_rrg1, col_rrg2, col_rrg3 = st.columns([2.5, 3, 4.5])
-        with col_rrg1:
-            trail_weeks = st.slider(
-                "궤적(Trail) 표시 주수 (전체 섹터 동일 적용)",
-                min_value=4,
-                max_value=12,
-                value=8,
-                step=1,
-                key="routine_tab2_rrg_trail",
-            )
-        with col_rrg2:
-            quadrant_filter = st.selectbox(
-                "RRG 사분면 조건 검색",
-                options=RRG_QUADRANT_OPTIONS,
-                index=0,
-                key="routine_tab2_rrg_quadrant",
-            )
+        st.markdown("### 💰 자금 유입 상위 섹터 (체크박스로 선택)")
+        if top_sectors:
+            top_cols = st.columns(len(top_sectors))
+            selected_top_sectors: list[str] = []
+            for idx_t, t_sec in enumerate(top_sectors):
+                with top_cols[idx_t]:
+                    if st.checkbox(f"{t_sec} ({quad_map.get(t_sec, '순환국면')})", value=False, key=f"routine_tab2_top_chk_{idx_t}_{t_sec}"):
+                        selected_top_sectors.append(t_sec)
 
-        all_rrg_items = _compute_sector_rrg_points(sector_groups, kospi_daily, kosdaq_daily, trail_weeks=trail_weeks)
-        quad_matched_items = (
-            all_rrg_items
-            if quadrant_filter == "전체 사분면"
-            else [it for it in all_rrg_items if it["quadrant"] == quadrant_filter]
-        )
-        quad_sector_names = [it["sector"] for it in quad_matched_items]
-
-        with col_rrg3:
-            selected_rrg_sectors = st.multiselect(
-                "표시할 섹터 선택 (선택한 사분면 기준 전체 섹터 적용)",
-                options=quad_sector_names,
-                default=quad_sector_names,
-                key="routine_tab2_rrg_sectors",
-            )
-
-        if all_rrg_items:
-            if not quad_matched_items:
-                st.info(f"현재 '{quadrant_filter}' 사분면에 해당하는 섹터가 없습니다.")
+            if selected_top_sectors:
+                top_stocks = [it for it in analyzed_items if it["sector"] in selected_top_sectors]
+                top_sec_part = "_".join(_sanitize_filename_part(s) for s in selected_top_sectors)
+                top_pdf_name = f"자금유입섹터_{top_sec_part}_{file_date_str}.PDF"
+                _render_13rs_stocks_and_pdf(
+                    stock_items=top_stocks,
+                    section_title=f"자금 유입 상위 섹터 종목 차트 ({', '.join(selected_top_sectors)})",
+                    pdf_filename=top_pdf_name,
+                    pdf_report_title=f"자금 유입 상위 섹터({', '.join(selected_top_sectors)}) 주봉 4단계 & Mansfield RS 리포트",
+                    run_date_str=run_date_str,
+                    key_prefix="routine_tab2_top_chk",
+                )
             else:
-                st.plotly_chart(
-                    _build_rrg_figure(
-                        all_rrg_items,
-                        selected_rrg_sectors,
-                        trail_weeks=trail_weeks,
-                        quadrant_filter=quadrant_filter,
-                    ),
-                    use_container_width=True,
-                    key="routine_tab2_rrg_chart",
-                )
-                shown_items = (
-                    [it for it in quad_matched_items if it["sector"] in selected_rrg_sectors]
-                    if selected_rrg_sectors
-                    else quad_matched_items
-                )
-                rrg_summary_df = pd.DataFrame([
-                    {
-                        "섹터": it["sector"],
-                        "RRG 사분면": it["quadrant"],
-                        "RS-Ratio": round(it["rs_ratio"], 2),
-                        "RS-Momentum": round(it["rs_momentum"], 2),
-                        "2단계 비중(%)": round(it["stage2_pct"], 1),
-                        "종목 수": it["stock_count"],
-                    }
-                    for it in shown_items
-                ])
-                st.dataframe(rrg_summary_df, use_container_width=True, hide_index=True)
+                st.caption("자금 유입 상위 섹터 체크박스를 선택하면 해당 섹터 기업들의 주봉/일봉 차트와 PDF 다운로드가 표시됩니다.")
         else:
-            st.caption("RRG 산출을 위한 벤치마크 또는 섹터 주봉 데이터가 충분하지 않습니다.")
+            st.caption("자금 유입 상위 섹터 데이터가 없습니다.")
 
     # --- 3단계: 관심 종목 추리기 ---
     with tab3:
@@ -1161,12 +1662,13 @@ def render():
         ]
         cand_items.sort(key=lambda x: (-int(x["is_early_stage2"]), -x["curr_mrs"], -x["dist_ma30_pct"]))
 
-        st.markdown(f"### 관심 종목 후보 ({len(cand_items):,}개) — 표에서 종목을 클릭하면 해당 종목 차트만 표시됩니다")
+        st.markdown(f"### 관심 종목 후보 ({len(cand_items):,}개) — 체크박스로 종목을 선택하세요")
         if not cand_items:
             st.info("현재 필터 조건에 해당하는 2단계 진입/관찰 후보가 없습니다. 체크박스를 해제해 전체 종목을 확인해 보세요.")
         else:
             cand_df = pd.DataFrame([
                 {
+                    "선택": False,
                     "종목코드": it["code"],
                     "종목명": it["name"],
                     "섹터": it["sector"],
@@ -1180,39 +1682,46 @@ def render():
                 }
                 for it in cand_items
             ])
-            tab3_event = st.dataframe(
+            edited_cand_df = st.data_editor(
                 cand_df,
                 use_container_width=True,
                 hide_index=True,
-                on_select="rerun",
-                selection_mode="single-row",
-                key="routine_tab3_table",
+                disabled=["종목코드", "종목명", "섹터", "현재단계", "단계지속(주)", "진입셋업", "현재가(원)", "30주선 이격(%)", "20주고점 대비(%)", "Mansfield RS(%)"],
+                column_config={
+                    "선택": st.column_config.CheckboxColumn("선택", default=False),
+                },
+                key="routine_tab3_table_editor",
             )
+            checked_codes_t3 = set(edited_cand_df.loc[edited_cand_df["선택"] == True, "종목코드"].astype(str).tolist())
+            selected_cand_items = [it for it in cand_items if it["code"] in checked_codes_t3]
 
-            clicked_idx = _extract_clicked_row_index(tab3_event)
-            if clicked_idx is not None and 0 <= clicked_idx < len(cand_items):
-                picked_item = cand_items[clicked_idx]
-                st.plotly_chart(
-                    _build_stock_chart(picked_item),
-                    use_container_width=True,
-                    key=f"routine_tab3_solo_chart_{picked_item['code']}",
+            if selected_cand_items:
+                _render_13rs_stocks_and_pdf(
+                    stock_items=selected_cand_items,
+                    section_title="선택된 관심 종목 후보 차트",
+                    pdf_filename=f"관심종목후보_{file_date_str}.PDF",
+                    pdf_report_title="관심 종목 후보 주봉 4단계 & Mansfield RS 리포트",
+                    run_date_str=run_date_str,
+                    key_prefix="routine_tab3_sel",
                 )
             else:
-                st.caption("표에서 종목 행을 클릭하면 해당 종목의 차트만 표시됩니다.")
+                st.caption("관심 종목 후보 표에서 `선택` 체크박스를 체크하면 주봉/일봉 차트와 PDF 다운로드가 표시됩니다.")
 
-    # --- 4단계: 장 마감 요약 ---
+    # --- 4단계: 오늘의 주요 변화 요약 ---
     with tab4:
         entered_s2 = [it for it in analyzed_items if it["entered_stage2"]]
         exited_s2 = [it for it in analyzed_items if it["exited_stage2_bad"]]
 
-        st.markdown("### 오늘의 주요 변화 요약 — 표에서 종목을 클릭하면 해당 종목 차트만 표시됩니다")
+        st.markdown("### 오늘의 주요 변화 요약 — 체크박스로 종목을 선택하세요")
         c_left, c_right = st.columns(2)
+        selected_change_codes: set[str] = set()
 
         with c_left:
             st.markdown(f"#### 🟢 2단계(상승) 신규 편입 ({len(entered_s2):,}개)")
             if entered_s2:
                 ent_df = pd.DataFrame([
                     {
+                        "선택": False,
                         "종목명": it["name"],
                         "코드": it["code"],
                         "섹터": it["sector"],
@@ -1222,22 +1731,17 @@ def render():
                     }
                     for it in entered_s2
                 ])
-                ent_event = st.dataframe(
+                edited_ent_df = st.data_editor(
                     ent_df,
                     use_container_width=True,
                     hide_index=True,
-                    on_select="rerun",
-                    selection_mode="single-row",
-                    key="routine_tab4_entered_table",
+                    disabled=["종목명", "코드", "섹터", "직전단계", "현재가(원)", "Mansfield RS(%)"],
+                    column_config={
+                        "선택": st.column_config.CheckboxColumn("선택", default=False),
+                    },
+                    key="routine_tab4_entered_editor",
                 )
-                ent_idx = _extract_clicked_row_index(ent_event)
-                if ent_idx is not None and 0 <= ent_idx < len(entered_s2):
-                    ent_item = entered_s2[ent_idx]
-                    st.plotly_chart(
-                        _build_stock_chart(ent_item),
-                        use_container_width=True,
-                        key=f"routine_tab4_entered_solo_chart_{ent_item['code']}",
-                    )
+                selected_change_codes.update(edited_ent_df.loc[edited_ent_df["선택"] == True, "코드"].astype(str).tolist())
             else:
                 st.caption("신규 2단계 진입 종목이 없습니다.")
 
@@ -1246,6 +1750,7 @@ def render():
             if exited_s2:
                 ext_df = pd.DataFrame([
                     {
+                        "선택": False,
                         "종목명": it["name"],
                         "코드": it["code"],
                         "섹터": it["sector"],
@@ -1255,21 +1760,31 @@ def render():
                     }
                     for it in exited_s2
                 ])
-                ext_event = st.dataframe(
+                edited_ext_df = st.data_editor(
                     ext_df,
                     use_container_width=True,
                     hide_index=True,
-                    on_select="rerun",
-                    selection_mode="single-row",
-                    key="routine_tab4_exited_table",
+                    disabled=["종목명", "코드", "섹터", "현재단계", "현재가(원)", "30주선 이격(%)"],
+                    column_config={
+                        "선택": st.column_config.CheckboxColumn("선택", default=False),
+                    },
+                    key="routine_tab4_exited_editor",
                 )
-                ext_idx = _extract_clicked_row_index(ext_event)
-                if ext_idx is not None and 0 <= ext_idx < len(exited_s2):
-                    ext_item = exited_s2[ext_idx]
-                    st.plotly_chart(
-                        _build_stock_chart(ext_item),
-                        use_container_width=True,
-                        key=f"routine_tab4_exited_solo_chart_{ext_item['code']}",
-                    )
+                selected_change_codes.update(edited_ext_df.loc[edited_ext_df["선택"] == True, "코드"].astype(str).tolist())
             else:
                 st.caption("2단계에서 3·4단계로 전환된 종목이 없습니다.")
+
+        change_pool = entered_s2 + [it for it in exited_s2 if it["code"] not in {x["code"] for x in entered_s2}]
+        selected_change_items = [it for it in change_pool if it["code"] in selected_change_codes]
+
+        if selected_change_items:
+            _render_13rs_stocks_and_pdf(
+                stock_items=selected_change_items,
+                section_title="선택된 주요 변화 종목 차트",
+                pdf_filename=f"오늘의 주요 변화 요약_{file_date_str}.PDF",
+                pdf_report_title="오늘의 주요 변화 요약 주봉 4단계 & Mansfield RS 리포트",
+                run_date_str=run_date_str,
+                key_prefix="routine_tab4_sel",
+            )
+        else:
+            st.caption("오늘의 주요 변화 요약 표에서 `선택` 체크박스를 체크하면 주봉/일봉 차트와 PDF 다운로드가 표시됩니다.")
