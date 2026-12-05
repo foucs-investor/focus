@@ -652,7 +652,7 @@ def _render_company_header_13rs(item: dict, override_payload: dict | None = None
 
 
 def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> go.Figure:
-    """13_RS.py 3단 차트(가격/이평선, 거래량/평균거래량, Mansfield RS) — 주봉/일봉 모두 최근 돌파 표시"""
+    """13_RS.py 3단 차트(가격/이평선, 거래량/평균거래량, Mansfield RS) — 주봉/일봉 모두 최근 돌파 및 세로 점선 표시"""
     is_daily = daily_payload is not None
 
     if is_daily:
@@ -806,7 +806,13 @@ def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> g
             row=1,
             col=1,
         )
-        fig.add_vline(x=brk_dt_marker, line=dict(color="#facc15", width=1.2, dash="dot"), opacity=0.70, row=1, col=1)
+        fig.add_vline(
+            x=brk_dt_marker,
+            line=dict(color="#facc15", width=1.2, dash="dot"),
+            opacity=0.75,
+            row="all",
+            col=1,
+        )
         fig.add_annotation(
             x=0.015,
             y=0.96,
@@ -968,7 +974,7 @@ def _find_korean_font_path_13rs() -> str | None:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, report_title: str) -> bytes:
-    """13_RS.py 방식의 3단 차트(주봉 종가 & 30주선, 거래량 & 4주 평균, Mansfield RS) PDF 생성 (최근 돌파 위치 표기)"""
+    """13_RS.py 방식의 3단 차트(주봉 종가 & 30주선, 거래량 & 4주 평균, Mansfield RS) PDF 생성 (최근 돌파 세로 점선 표기)"""
     font_path = _find_korean_font_path_13rs()
     kr_prop = fm.FontProperties(fname=font_path) if font_path else None
     if font_path:
@@ -1044,7 +1050,8 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
                         brk_d_str = pd.Timestamp(brk_dt).strftime("%Y-%m-%d")
 
                     ax_top.scatter([brk_dt], [float(brk_px)], marker="^", color="#f59e0b", edgecolor="#111827", s=44, zorder=5)
-                    ax_top.axvline(brk_dt, color="#d97706", linewidth=0.9, linestyle=":", alpha=0.75)
+                    for ax_sub in (ax_top, ax_vol, ax_bot):
+                        ax_sub.axvline(brk_dt, color="#d97706", linewidth=0.9, linestyle=":", alpha=0.75)
                     brk_box = ax_top.text(
                         0.03,
                         0.84,
