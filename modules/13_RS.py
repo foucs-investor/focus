@@ -595,59 +595,28 @@ def _render_company_header(item: dict) -> None:
     if item.get("is_breakout"):
         brk_d_str = str(item.get("latest_breakout_date_str") or "").strip()
         brk_txt = f"최근돌파: {brk_d_str}" if brk_d_str else "돌파"
-        breakout_badge = f"""
-        <span style="
-          background-color: #f59e0b;
-          color: #0f172a;
-          padding: 2px 8px;
-          border-radius: 10px;
-          font-size: 11px;
-          font-weight: 800;
-          flex-shrink: 0;
-          margin-left: 8px;
-        ">{brk_txt}</span>
-        """
+        breakout_badge = (
+            f'<span style="background-color:#f59e0b;color:#0f172a;padding:2px 8px;'
+            f'border-radius:10px;font-size:11px;font-weight:800;flex-shrink:0;margin-left:8px;">'
+            f"{brk_txt}</span>"
+        )
 
-    html = f"""
-    <div style="
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      background-color: #1e293b;
-      border-left: 5px solid {stage_color};
-      padding: 9px 14px;
-      border-radius: 8px;
-      margin-bottom: 6px;
-    ">
-      <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
-        <span style="color: #f8fafc; font-weight: 700; font-size: 14px;">
-          [{safe_mkt} · {safe_tf} · vs {safe_bench}] {safe_name} ({safe_code})
-        </span>
-        <a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" style="
-          color: #38bdf8;
-          background-color: rgba(56, 189, 248, 0.14);
-          border: 1px solid rgba(56, 189, 248, 0.45);
-          padding: 1px 7px;
-          border-radius: 6px;
-          font-size: 11px;
-          font-weight: 700;
-          text-decoration: none;
-          line-height: 1.4;
-        ">FnGuide ↗</a>
-        {breakout_badge}
-      </div>
-      <span style="
-        background-color: {stage_color};
-        color: #ffffff;
-        padding: 2px 10px;
-        border-radius: 12px;
-        font-size: 12px;
-        font-weight: 700;
-        flex-shrink: 0;
-        margin-left: 8px;
-      ">{safe_stage}</span>
-    </div>
-    """
+    html = (
+        f'<div style="display:flex;justify-content:space-between;align-items:center;'
+        f'background-color:#1e293b;border-left:5px solid {stage_color};padding:9px 14px;'
+        f'border-radius:8px;margin-bottom:6px;">'
+        f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">'
+        f'<span style="color:#f8fafc;font-weight:700;font-size:14px;">'
+        f"[{safe_mkt} · {safe_tf} · vs {safe_bench}] {safe_name} ({safe_code})</span>"
+        f'<a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" style="'
+        f"color:#38bdf8;background-color:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);"
+        f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">'
+        f"FnGuide ↗</a>"
+        f"{breakout_badge}</div>"
+        f'<span style="background-color:{stage_color};color:#ffffff;padding:2px 10px;'
+        f'border-radius:12px;font-size:12px;font-weight:700;flex-shrink:0;margin-left:8px;">'
+        f"{safe_stage}</span></div>"
+    )
     st.markdown(html, unsafe_allow_html=True)
 
 
