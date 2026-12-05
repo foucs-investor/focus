@@ -188,9 +188,9 @@ def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_benchmarks_daily() -> tuple[pd.Series, pd.Series]:
-    """벤치마크(KOSPI ^KS11, KOSDAQ ^KQ11) 최근 약 3.2년 일봉 종가 조회"""
+    """벤치마크(KOSPI ^KS11, KOSDAQ ^KQ11) 최근 약 4.5년 일봉 종가 조회"""
     end_dt = datetime.now(KST).replace(tzinfo=None)
-    start_dt = end_dt - timedelta(days=365 * 3 + 75)
+    start_dt = end_dt - timedelta(days=365 * 4 + 200)
 
     def _load_one(fdr_sym: str, yf_sym: str) -> pd.Series:
         try:
@@ -254,9 +254,9 @@ def _extract_close_and_volume(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
-    """개별 종목 최근 약 3.2년 일봉 종가 및 거래량 조회 (거래량 누락/0 보완 포함)"""
+    """개별 종목 최근 약 4.5년 일봉 종가 및 거래량 조회 (충분한 200일선 이력 및 거래량 보완 포함)"""
     end_dt = datetime.now(KST).replace(tzinfo=None)
-    start_dt = end_dt - timedelta(days=365 * 3 + 75)
+    start_dt = end_dt - timedelta(days=365 * 4 + 200)
 
     close_s = pd.Series(dtype=float)
     vol_s = pd.Series(dtype=float)
@@ -270,8 +270,9 @@ def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
         pass
 
     has_valid_vol = (not vol_s.empty) and (float(vol_s.fillna(0.0).sum()) > 0.0)
+    has_enough_daily = len(close_s) >= 240
 
-    if close_s.empty or not has_valid_vol:
+    if not has_enough_daily or not has_valid_vol:
         suffixes = [".KQ", ".KS"] if _is_kosdaq_market(market) else [".KS", ".KQ"]
         for sfx in suffixes:
             try:
@@ -284,12 +285,13 @@ def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
                 )
                 yf_c, yf_v = _extract_close_and_volume(yf_df)
                 if not yf_c.empty:
-                    if close_s.empty:
+                    if len(yf_c) > len(close_s):
                         close_s = yf_c
                     if not has_valid_vol and not yf_v.empty and float(yf_v.fillna(0.0).sum()) > 0.0:
                         vol_s = yf_v.reindex(close_s.index).fillna(0.0)
                         has_valid_vol = True
-                    break
+                    if len(close_s) >= 240 and has_valid_vol:
+                        break
             except Exception:
                 continue
 
@@ -339,7 +341,8 @@ def _compute_daily_mansfield_rs_13rs(s_daily: pd.Series, bench_daily: pd.Series)
     b_aligned = b_clean.reindex(s_clean.index).ffill().bfill()
 
     rs_ratio = (s_clean / b_aligned.replace(0.0, np.nan)).replace([np.inf, -np.inf], np.nan).ffill().bfill()
-    rs_ma200 = rs_ratio.rolling(window=200, min_periods=40).mean()
+    min_p = min(200, max(20, len(s_clean) // 2))
+    rs_ma200 = rs_ratio.rolling(window=200, min_periods=min_p).mean()
     mrs = ((rs_ratio / rs_ma200.replace(0.0, np.nan)) - 1.0) * 100.0
     mrs = mrs.replace([np.inf, -np.inf], np.nan).interpolate(method="linear", limit_direction="both").fillna(0.0)
 
@@ -487,12 +490,14 @@ def _find_most_recent_daily_breakout_13rs(s_daily: pd.Series, ma200: pd.Series, 
 def _prepare_daily_200ma_payload_13rs(
     s_daily_full: pd.Series, v_daily_full: pd.Series, bench_daily_full: pd.Series, bench_label: str
 ) -> dict | None:
-    if len(s_daily_full) < 20:
+    if s_daily_full is None or len(s_daily_full) < 20:
         return None
 
     v_aligned_full = pd.to_numeric(v_daily_full, errors="coerce").reindex(s_daily_full.index).fillna(0.0)
     d_vol_ma20_full = v_aligned_full.shift(1).rolling(window=20, min_periods=1).mean().fillna(0.0)
-    ma200_full = s_daily_full.rolling(window=200, min_periods=40).mean()
+
+    min_ma200_periods = min(200, max(20, len(s_daily_full) // 2))
+    ma200_full = s_daily_full.rolling(window=200, min_periods=min_ma200_periods).mean()
     mrs_full, rs_1d_full = _compute_daily_mansfield_rs_13rs(s_daily_full, bench_daily_full)
     stage_full = pd.Series(
         _classify_stage_sequence_13rs(s_daily_full, ma200_full, slope_lookback=20, slope_threshold=0.25),
@@ -560,7 +565,7 @@ def _prepare_daily_200ma_payload_13rs(
 def _enrich_item_with_13rs_payload(item: dict, ohlcv_df: pd.DataFrame, kospi_daily: pd.Series, kosdaq_daily: pd.Series) -> dict:
     """13_RS.py 차트 및 PDF 출력에 필요한 주봉 거래량·일봉 200일선 페이로드 보강"""
     s_daily_full, v_daily_full = _extract_close_and_volume(ohlcv_df)
-    if s_daily_full.empty or len(s_daily_full) < 30:
+    if s_daily_full.empty or len(s_daily_full) < 20:
         item.setdefault("weekly_vol", pd.Series(0.0, index=item["weekly_close"].index))
         item.setdefault("weekly_vol_ma4", pd.Series(0.0, index=item["weekly_close"].index))
         item.setdefault("rs_1w", pd.Series(1.0, index=item["weekly_close"].index))
@@ -578,11 +583,6 @@ def _enrich_item_with_13rs_payload(item: dict, ohlcv_df: pd.DataFrame, kospi_dai
     bench_label = "KOSDAQ" if use_kosdaq else "KOSPI"
 
     _, rs_1w_full = _compute_mansfield_rs_13rs(s_weekly_full, bench_daily)
-
-    chart_cutoff = s_weekly_full.index.max() - pd.DateOffset(years=2)
-    mask_2y = s_weekly_full.index >= chart_cutoff
-    if mask_2y.sum() < 8:
-        mask_2y = pd.Series(True, index=s_weekly_full.index)
 
     w_vol = w_vol_full.reindex(item["weekly_close"].index).fillna(0.0)
     w_vol_ma4 = w_vol_ma4_full.reindex(item["weekly_close"].index).fillna(0.0)
@@ -1130,6 +1130,48 @@ def _serialize_items_for_pdf(stock_items: list[dict]) -> list[dict]:
     ]
 
 
+def _render_editor_with_bulk_toggle(
+    df: pd.DataFrame,
+    disabled_cols: list[str],
+    state_key: str,
+    editor_key: str,
+) -> pd.DataFrame:
+    """체크박스 전체 선택 / 전체 해제 버튼을 포함한 data_editor 렌더링"""
+    if df.empty:
+        return df
+
+    if state_key not in st.session_state or len(st.session_state[state_key]) != len(df):
+        st.session_state[state_key] = [False] * len(df)
+
+    col_b1, col_b2, _ = st.columns([1.6, 1.6, 6.8])
+    with col_b1:
+        if st.button("✅ 전체 선택", key=f"{state_key}_all_on", use_container_width=True):
+            st.session_state[state_key] = [True] * len(df)
+            st.session_state.pop(editor_key, None)
+            st.rerun()
+    with col_b2:
+        if st.button("⬜ 전체 해제", key=f"{state_key}_all_off", use_container_width=True):
+            st.session_state[state_key] = [False] * len(df)
+            st.session_state.pop(editor_key, None)
+            st.rerun()
+
+    work_df = df.copy()
+    work_df["선택"] = st.session_state[state_key]
+
+    edited_df = st.data_editor(
+        work_df,
+        use_container_width=True,
+        hide_index=True,
+        disabled=disabled_cols,
+        column_config={
+            "선택": st.column_config.CheckboxColumn("선택", default=False),
+        },
+        key=editor_key,
+    )
+    st.session_state[state_key] = edited_df["선택"].astype(bool).tolist()
+    return edited_df
+
+
 def _render_13rs_stocks_and_pdf(
     stock_items: list[dict],
     section_title: str,
@@ -1178,7 +1220,7 @@ def _render_13rs_stocks_and_pdf(
                 )
                 if show_daily:
                     d_payload = item.get("daily_200ma")
-                    if d_payload is not None:
+                    if d_payload is not None and len(d_payload.get("close", [])) >= 20:
                         _render_company_header_13rs(item, override_payload=d_payload)
                         fig_d = _build_plotly_chart_13rs(item, daily_payload=d_payload)
                         st.plotly_chart(fig_d, use_container_width=True, key=f"{key_prefix}_dy_{item['code']}_{idx}")
@@ -1210,11 +1252,11 @@ def _analyze_single_stock(
 ) -> dict | None:
     """개별 종목 주봉 4단계·Mansfield RS·돌파/눌림목 셋업 및 13_RS 차트 데이터 산출"""
     s_daily, _ = _extract_close_and_volume(ohlcv_df)
-    if s_daily.empty or len(s_daily) < 30:
+    if s_daily.empty or len(s_daily) < 20:
         return None
 
     s_weekly_full = s_daily.resample("W-FRI").last().dropna()
-    if len(s_weekly_full) < 10:
+    if len(s_weekly_full) < 8:
         return None
 
     use_kosdaq = _is_kosdaq_market(market)
@@ -1611,18 +1653,14 @@ def render():
         top_sectors = sec_df.head(3)["섹터"].tolist() if not sec_df.empty else []
 
         st.markdown("### 📊 섹터 결과 테이블 (체크박스로 섹터 선택)")
-        edited_sec_df = st.data_editor(
-            sec_df,
-            use_container_width=True,
-            hide_index=True,
-            disabled=["섹터", "RRG사분면", "종목 수", "2단계 종목 수", "2단계 비중(%)", "평균 Mansfield RS(%)", "4주 RS 개선폭(%p)"],
-            column_config={
-                "선택": st.column_config.CheckboxColumn("선택", default=False),
-            },
-            key="routine_tab2_sector_editor",
+        edited_sec_df = _render_editor_with_bulk_toggle(
+            df=sec_df,
+            disabled_cols=["섹터", "RRG사분면", "종목 수", "2단계 종목 수", "2단계 비중(%)", "평균 Mansfield RS(%)", "4주 RS 개선폭(%p)"],
+            state_key="routine_tab2_sec_checks",
+            editor_key="routine_tab2_sector_editor",
         )
 
-        checked_sectors = edited_sec_df.loc[edited_sec_df["선택"] == True, "섹터"].tolist()
+        checked_sectors = edited_sec_df.loc[edited_sec_df["선택"] == True, "섹터"].tolist() if not edited_sec_df.empty else []
         if checked_sectors:
             sec_stocks = [it for it in analyzed_items if it["sector"] in checked_sectors]
             sec_part = "_".join(_sanitize_filename_part(s) for s in checked_sectors)
@@ -1644,12 +1682,38 @@ def render():
         st.markdown("---")
         st.markdown("### 💰 자금 유입 상위 섹터 (체크박스로 선택)")
         if top_sectors:
+            top_state_key = "routine_tab2_top_sec_checks"
+            if top_state_key not in st.session_state or len(st.session_state[top_state_key]) != len(top_sectors):
+                st.session_state[top_state_key] = [False] * len(top_sectors)
+
+            tb1, tb2, _ = st.columns([1.6, 1.6, 6.8])
+            with tb1:
+                if st.button("✅ 전체 선택", key="routine_tab2_top_all_on", use_container_width=True):
+                    st.session_state[top_state_key] = [True] * len(top_sectors)
+                    for k_i in range(len(top_sectors)):
+                        st.session_state[f"routine_tab2_top_chk_{k_i}"] = True
+                    st.rerun()
+            with tb2:
+                if st.button("⬜ 전체 해제", key="routine_tab2_top_all_off", use_container_width=True):
+                    st.session_state[top_state_key] = [False] * len(top_sectors)
+                    for k_i in range(len(top_sectors)):
+                        st.session_state[f"routine_tab2_top_chk_{k_i}"] = False
+                    st.rerun()
+
             top_cols = st.columns(len(top_sectors))
             selected_top_sectors: list[str] = []
             for idx_t, t_sec in enumerate(top_sectors):
+                chk_widget_key = f"routine_tab2_top_chk_{idx_t}"
+                if chk_widget_key not in st.session_state:
+                    st.session_state[chk_widget_key] = st.session_state[top_state_key][idx_t]
                 with top_cols[idx_t]:
-                    if st.checkbox(f"{t_sec} ({quad_map.get(t_sec, '순환국면')})", value=False, key=f"routine_tab2_top_chk_{idx_t}_{t_sec}"):
-                        selected_top_sectors.append(t_sec)
+                    checked_val = st.checkbox(
+                        f"{t_sec} ({quad_map.get(t_sec, '순환국면')})",
+                        key=chk_widget_key,
+                    )
+                st.session_state[top_state_key][idx_t] = bool(checked_val)
+                if checked_val:
+                    selected_top_sectors.append(t_sec)
 
             if selected_top_sectors:
                 top_stocks = [it for it in analyzed_items if it["sector"] in selected_top_sectors]
@@ -1709,15 +1773,11 @@ def render():
                 }
                 for it in cand_items
             ])
-            edited_cand_df = st.data_editor(
-                cand_df,
-                use_container_width=True,
-                hide_index=True,
-                disabled=["종목코드", "종목명", "섹터", "현재단계", "단계지속(주)", "진입셋업", "현재가(원)", "30주선 이격(%)", "20주고점 대비(%)", "Mansfield RS(%)"],
-                column_config={
-                    "선택": st.column_config.CheckboxColumn("선택", default=False),
-                },
-                key="routine_tab3_table_editor",
+            edited_cand_df = _render_editor_with_bulk_toggle(
+                df=cand_df,
+                disabled_cols=["종목코드", "종목명", "섹터", "현재단계", "단계지속(주)", "진입셋업", "현재가(원)", "30주선 이격(%)", "20주고점 대비(%)", "Mansfield RS(%)"],
+                state_key="routine_tab3_cand_checks",
+                editor_key="routine_tab3_table_editor",
             )
             checked_codes_t3 = set(edited_cand_df.loc[edited_cand_df["선택"] == True, "종목코드"].astype(str).tolist())
             selected_cand_items = [it for it in cand_items if it["code"] in checked_codes_t3]
@@ -1758,15 +1818,11 @@ def render():
                     }
                     for it in entered_s2
                 ])
-                edited_ent_df = st.data_editor(
-                    ent_df,
-                    use_container_width=True,
-                    hide_index=True,
-                    disabled=["종목명", "코드", "섹터", "직전단계", "현재가(원)", "Mansfield RS(%)"],
-                    column_config={
-                        "선택": st.column_config.CheckboxColumn("선택", default=False),
-                    },
-                    key="routine_tab4_entered_editor",
+                edited_ent_df = _render_editor_with_bulk_toggle(
+                    df=ent_df,
+                    disabled_cols=["종목명", "코드", "섹터", "직전단계", "현재가(원)", "Mansfield RS(%)"],
+                    state_key="routine_tab4_ent_checks",
+                    editor_key="routine_tab4_entered_editor",
                 )
                 selected_change_codes.update(edited_ent_df.loc[edited_ent_df["선택"] == True, "코드"].astype(str).tolist())
             else:
@@ -1787,15 +1843,11 @@ def render():
                     }
                     for it in exited_s2
                 ])
-                edited_ext_df = st.data_editor(
-                    ext_df,
-                    use_container_width=True,
-                    hide_index=True,
-                    disabled=["종목명", "코드", "섹터", "현재단계", "현재가(원)", "30주선 이격(%)"],
-                    column_config={
-                        "선택": st.column_config.CheckboxColumn("선택", default=False),
-                    },
-                    key="routine_tab4_exited_editor",
+                edited_ext_df = _render_editor_with_bulk_toggle(
+                    df=ext_df,
+                    disabled_cols=["종목명", "코드", "섹터", "현재단계", "현재가(원)", "30주선 이격(%)"],
+                    state_key="routine_tab4_ext_checks",
+                    editor_key="routine_tab4_exited_editor",
                 )
                 selected_change_codes.update(edited_ext_df.loc[edited_ext_df["선택"] == True, "코드"].astype(str).tolist())
             else:
