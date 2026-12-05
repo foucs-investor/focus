@@ -597,32 +597,78 @@ def _compute_stage_series_and_blocks(
     return stage_series, blocks
 
 
-def _evaluate_latest_breakout(
-    s_weekly: pd.Series, ma30: pd.Series, w_vol: pd.Series
-) -> tuple[bool, float, bool]:
-    """가장 최근 주봉 기준 Breakout(돌파) 조건 판별"""
-    if len(s_weekly) < 2 or w_vol.empty:
-        return False, 0.0, False
+def _find_most_recent_breakout(
+    s_weekly: pd.Series,
+    ma30: pd.Series,
+    w_vol: pd.Series,
+    vol_lookback: int = 4,
+    vol_mult: float = 2.0,
+) -> dict:
+    """가장 최근 30주선 상향 돌파 + 거래량 급증(기본 4주 평균 대비 2.0배 이상) 시점 탐색"""
+    n = len(s_weekly)
+    curr_vol_last = float(w_vol.iloc[-1]) if n > 0 and not w_vol.empty else 0.0
+    prior_vol_last = w_vol.iloc[-(vol_lookback + 1) : -1] if n >= (vol_lookback + 1) else w_vol.iloc[:-1]
+    avg_prior_last = float(prior_vol_last.mean()) if not prior_vol_last.empty else 0.0
+    last_ratio = (curr_vol_last / avg_prior_last) if avg_prior_last > 0 else 0.0
 
-    curr_close = float(s_weekly.iloc[-1])
-    prev_close = float(s_weekly.iloc[-2])
+    last_crossed = False
+    if n >= 2:
+        c_last = float(s_weekly.iloc[-1])
+        c_prev = float(s_weekly.iloc[-2])
+        m_last = float(ma30.iloc[-1]) if pd.notna(ma30.iloc[-1]) else np.nan
+        m_prev = float(ma30.iloc[-2]) if pd.notna(ma30.iloc[-2]) else np.nan
+        last_crossed = bool(np.isfinite(m_last) and np.isfinite(m_prev) and c_prev <= m_prev and c_last >= m_last)
 
-    curr_ma = float(ma30.iloc[-1]) if pd.notna(ma30.iloc[-1]) else np.nan
-    prev_ma = float(ma30.iloc[-2]) if pd.notna(ma30.iloc[-2]) else np.nan
-    crossed_ma30 = bool(
-        np.isfinite(curr_ma)
-        and np.isfinite(prev_ma)
-        and prev_close <= prev_ma
-        and curr_close >= curr_ma
-    )
+    if n < 2 or w_vol.empty:
+        return {
+            "has_recent_breakout": False,
+            "latest_breakout_date": None,
+            "latest_breakout_date_str": None,
+            "latest_breakout_price": None,
+            "vol_ratio_4w": float(last_ratio),
+            "crossed_ma30": last_crossed,
+        }
 
-    curr_vol = float(w_vol.iloc[-1])
-    prior_4w_vol = w_vol.iloc[-5:-1] if len(w_vol) >= 5 else w_vol.iloc[:-1]
-    avg_4w_vol = float(prior_4w_vol.mean()) if not prior_4w_vol.empty else 0.0
-    vol_ratio = (curr_vol / avg_4w_vol) if avg_4w_vol > 0 else 0.0
-    vol_2x = bool(vol_ratio >= 2.0)
+    for pos in range(n - 1, 0, -1):
+        curr_close = float(s_weekly.iloc[pos])
+        prev_close = float(s_weekly.iloc[pos - 1])
+        curr_ma = float(ma30.iloc[pos]) if pd.notna(ma30.iloc[pos]) else np.nan
+        prev_ma = float(ma30.iloc[pos - 1]) if pd.notna(ma30.iloc[pos - 1]) else np.nan
 
-    return bool(vol_2x and crossed_ma30), float(vol_ratio), crossed_ma30
+        crossed_ma30 = bool(
+            np.isfinite(curr_ma)
+            and np.isfinite(prev_ma)
+            and prev_close <= prev_ma
+            and curr_close >= curr_ma
+        )
+        if not crossed_ma30:
+            continue
+
+        curr_vol = float(w_vol.iloc[pos])
+        prior_start = max(0, pos - vol_lookback)
+        prior_vol = w_vol.iloc[prior_start:pos]
+        avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
+        vol_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
+
+        if vol_ratio >= vol_mult:
+            dt_obj = pd.Timestamp(s_weekly.index[pos])
+            return {
+                "has_recent_breakout": True,
+                "latest_breakout_date": dt_obj,
+                "latest_breakout_date_str": dt_obj.strftime("%Y-%m-%d"),
+                "latest_breakout_price": curr_close,
+                "vol_ratio_4w": float(vol_ratio),
+                "crossed_ma30": True,
+            }
+
+    return {
+        "has_recent_breakout": False,
+        "latest_breakout_date": None,
+        "latest_breakout_date_str": None,
+        "latest_breakout_price": None,
+        "vol_ratio_4w": float(last_ratio),
+        "crossed_ma30": last_crossed,
+    }
 
 
 def _prepare_weekly_stage_items(
@@ -715,7 +761,7 @@ def _prepare_weekly_stage_items(
         curr_rs_1w = float(rs_1w.iloc[-1]) if not rs_1w.empty else np.nan
         dist_pct = ((curr_price - curr_ma30) / curr_ma30 * 100.0) if (np.isfinite(curr_ma30) and curr_ma30 > 0) else 0.0
 
-        is_breakout, vol_ratio_4w, crossed_ma30 = _evaluate_latest_breakout(s_weekly, ma30, w_vol)
+        recent_brk = _find_most_recent_breakout(s_weekly, ma30, w_vol, vol_lookback=4, vol_mult=2.0)
 
         items.append({
             "ticker": ticker,
@@ -732,9 +778,12 @@ def _prepare_weekly_stage_items(
             "curr_rs": curr_mrs,
             "curr_rs_1w": curr_rs_1w,
             "dist_pct": dist_pct,
-            "is_breakout": is_breakout,
-            "vol_ratio_4w": vol_ratio_4w,
-            "crossed_ma30": crossed_ma30,
+            "is_breakout": bool(recent_brk["has_recent_breakout"]),
+            "latest_breakout_date": recent_brk["latest_breakout_date"],
+            "latest_breakout_date_str": recent_brk.get("latest_breakout_date_str"),
+            "latest_breakout_price": recent_brk["latest_breakout_price"],
+            "vol_ratio_4w": float(recent_brk["vol_ratio_4w"]),
+            "crossed_ma30": bool(recent_brk["crossed_ma30"]),
             "weekly_close": s_weekly,
             "weekly_vol": w_vol,
             "weekly_vol_ma4": w_vol_ma4,
@@ -1038,7 +1087,7 @@ def _prepare_company_item(
     curr_rs_1w = float(rs_1w.iloc[-1]) if not rs_1w.empty else np.nan
     dist_pct = ((curr_price - curr_ma30) / curr_ma30 * 100.0) if (np.isfinite(curr_ma30) and curr_ma30 > 0) else 0.0
 
-    is_breakout, vol_ratio_4w, crossed_ma30 = _evaluate_latest_breakout(s_weekly, ma30, w_vol)
+    recent_brk = _find_most_recent_breakout(s_weekly, ma30, w_vol, vol_lookback=4, vol_mult=2.0)
 
     return {
         "code": code,
@@ -1055,9 +1104,12 @@ def _prepare_company_item(
         "curr_rs": curr_mrs,
         "curr_rs_1w": curr_rs_1w,
         "dist_pct": dist_pct,
-        "is_breakout": is_breakout,
-        "vol_ratio_4w": vol_ratio_4w,
-        "crossed_ma30": crossed_ma30,
+        "is_breakout": bool(recent_brk["has_recent_breakout"]),
+        "latest_breakout_date": recent_brk["latest_breakout_date"],
+        "latest_breakout_date_str": recent_brk.get("latest_breakout_date_str"),
+        "latest_breakout_price": recent_brk["latest_breakout_price"],
+        "vol_ratio_4w": float(recent_brk["vol_ratio_4w"]),
+        "crossed_ma30": bool(recent_brk["crossed_ma30"]),
         "weekly_close": s_weekly,
         "weekly_vol": w_vol,
         "weekly_vol_ma4": w_vol_ma4,
@@ -1081,7 +1133,9 @@ def _render_company_header(item: dict) -> None:
 
     breakout_badge = ""
     if item.get("is_breakout"):
-        breakout_badge = """
+        brk_d_str = str(item.get("latest_breakout_date_str") or "").strip()
+        brk_txt = f"최근돌파: {brk_d_str}" if brk_d_str else "돌파"
+        breakout_badge = f"""
         <span style="
           background-color: #f59e0b;
           color: #0f172a;
@@ -1091,7 +1145,7 @@ def _render_company_header(item: dict) -> None:
           font-weight: 800;
           flex-shrink: 0;
           margin-left: 8px;
-        ">돌파</span>
+        ">{brk_txt}</span>
         """
 
     html = f"""
@@ -1139,7 +1193,7 @@ def _render_company_header(item: dict) -> None:
 
 def _build_plotly_weekly_chart(item: dict, is_company: bool = False) -> go.Figure:
     """
-    상단: 2년 주봉 종가(단계별 색상 & 구간 음영·라벨) + 30주 이동평균선 + 최근 Breakout '돌파' 표시
+    상단: 2년 주봉 종가(단계별 색상 & 구간 음영·라벨) + 30주 이동평균선 + 최근 Breakout 세로 점선·표시
     중단: 주봉 거래량 + 직전 4주 평균 거래량
     하단: Mansfield Relative Strength (52주 이동평균 대비 상대강도 %) 추세 패널 + X축 날짜 하단 요약 문구
     """
@@ -1153,6 +1207,13 @@ def _build_plotly_weekly_chart(item: dict, is_company: bool = False) -> go.Figur
     stage_series: pd.Series = item.get("stage_series", pd.Series("데이터 부족", index=s_weekly.index))
     stage_blocks: list[dict] = item.get("stage_blocks", [])
     is_breakout: bool = bool(item.get("is_breakout", False))
+    brk_date_str: str = str(item.get("latest_breakout_date_str") or "")
+    brk_dt_marker = item.get("latest_breakout_date")
+    brk_px_marker = item.get("latest_breakout_price")
+    if is_breakout and brk_dt_marker is None and len(s_weekly) > 0:
+        brk_dt_marker = s_weekly.index[-1]
+        brk_px_marker = float(s_weekly.iloc[-1])
+        brk_date_str = pd.Timestamp(brk_dt_marker).strftime("%Y-%m-%d")
 
     fig = make_subplots(
         rows=3,
@@ -1237,31 +1298,47 @@ def _build_plotly_weekly_chart(item: dict, is_company: bool = False) -> go.Figur
         col=1,
     )
 
-    if is_breakout and len(s_weekly) > 0:
-        last_dt = s_weekly.index[-1]
-        last_px = float(s_weekly.iloc[-1])
+    if is_breakout and brk_dt_marker is not None and brk_px_marker is not None:
+        brk_ts = pd.Timestamp(brk_dt_marker)
+        brk_x_val = brk_ts.to_pydatetime()
+        marker_name = f"최근 돌파 ({brk_date_str})" if brk_date_str else "돌파 (Breakout)"
+        box_label = f"<b>최근돌파 · {brk_date_str}</b>" if brk_date_str else "<b>돌파</b>"
         fig.add_trace(
             go.Scatter(
-                x=[last_dt],
-                y=[last_px],
+                x=[brk_x_val],
+                y=[float(brk_px_marker)],
                 mode="markers",
-                name="돌파 (Breakout)",
-                marker=dict(symbol="triangle-up", size=13, color="#facc15", line=dict(color="#0f172a", width=1.2)),
+                name=marker_name,
+                marker=dict(symbol="triangle-up", size=14, color="#facc15", line=dict(color="#0f172a", width=1.3)),
                 hovertemplate=(
-                    "날짜: %{x|%Y-%m-%d}<br>"
-                    "종가: %{y:,.0f}원<br>"
+                    "최근 돌파 시기: %{x|%Y-%m-%d}<br>"
+                    "돌파 시점 종가: %{y:,.0f}원<br>"
                     f"4주 평균 거래량 대비: {item.get('vol_ratio_4w', 0.0):.2f}배 (30주선 돌파)<extra></extra>"
                 ),
             ),
             row=1,
             col=1,
         )
+        # 1단(가격), 2단(거래량), 3단(Mansfield RS) 전체에 세로 점선 표시
+        for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain"), ("x3", "y3 domain")]:
+            fig.add_shape(
+                type="line",
+                x0=brk_x_val,
+                x1=brk_x_val,
+                y0=0,
+                y1=1,
+                xref=xref_name,
+                yref=yref_name,
+                line=dict(color="#facc15", width=1.3, dash="dot"),
+                opacity=0.85,
+                layer="above",
+            )
         fig.add_annotation(
             x=0.015,
             y=0.96,
             xref="x domain",
             yref="y domain",
-            text="<b>돌파</b>",
+            text=box_label,
             showarrow=False,
             xanchor="left",
             yanchor="top",
@@ -1361,18 +1438,23 @@ def _build_plotly_weekly_chart(item: dict, is_company: bool = False) -> go.Figur
     ma30_str = f"{item['curr_ma30']:,.0f}" if pd.notna(item["curr_ma30"]) else "-"
     mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item["curr_rs"]) else "-"
     vol_ratio_str = f"{item.get('vol_ratio_4w', 0.0):.2f}배"
+    brk_summary_part = (
+        f" | 최근 돌파일: {brk_date_str} (거래량 {vol_ratio_str})"
+        if (is_breakout and brk_date_str)
+        else ""
+    )
     if is_company:
         footer_summary = (
             f"시장: {item['market']} (기준: {bench_label}) | 현재가: {item['curr_price']:,.0f}원 | "
             f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | 거래량(4주평균비): {vol_ratio_str} | "
-            f"Mansfield RS: {mrs_str}"
+            f"Mansfield RS: {mrs_str}{brk_summary_part}"
         )
         title_txt = f"<b>{item['name']}</b> ({item['code']})"
     else:
         footer_summary = (
             f"시장/섹터: {item['sector']} | 현재가: {item['curr_price']:,.0f}원 | "
             f"30주선: {ma30_str}원 ({item['dist_pct']:+.2f}%) | 거래량(4주평균비): {vol_ratio_str} | "
-            f"Mansfield RS: {mrs_str}"
+            f"Mansfield RS: {mrs_str}{brk_summary_part}"
         )
         title_txt = f"<b>{item['name']}</b> ({item['code']})"
 
@@ -1470,7 +1552,9 @@ def _render_etf_title_with_bubble(item: dict) -> None:
 
     breakout_badge = ""
     if item.get("is_breakout"):
-        breakout_badge = """
+        brk_d_str = str(item.get("latest_breakout_date_str") or "").strip()
+        brk_txt = f"최근돌파: {brk_d_str}" if brk_d_str else "돌파"
+        breakout_badge = f"""
         <span style="
           background-color: #f59e0b;
           color: #0f172a;
@@ -1480,7 +1564,7 @@ def _render_etf_title_with_bubble(item: dict) -> None:
           font-weight: 800;
           flex-shrink: 0;
           margin-left: 8px;
-        ">돌파</span>
+        ">{brk_txt}</span>
         """
 
     html = f"""
@@ -1629,7 +1713,7 @@ def _find_or_install_korean_font_path() -> str | None:
 def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str, report_title: str) -> bytes:
     """
     PDF 각 항목에 상단(주봉 종가 & 30주선), 중단(거래량 & 4주 평균 거래량),
-    하단(Mansfield RS) 3단 차트와 겹치지 않는 크기의 제목 및 '돌파' 표시를 렌더링
+    하단(Mansfield RS) 3단 차트와 빨간색 세로 점선·'돌파' 표시를 렌더링
     """
     font_path = _find_or_install_korean_font_path()
     kr_prop = fm.FontProperties(fname=font_path) if font_path else None
@@ -1704,16 +1788,29 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str, repor
                 ax_top.plot(dates, ma30, color="#ea580c", linewidth=1.4, linestyle="--", label="30주선")
 
                 if item.get("is_breakout") and len(dates) > 0:
-                    ax_top.scatter([dates[-1]], [closes[-1]], color="#f59e0b", edgecolor="#111827", s=36, zorder=5)
+                    brk_d_str = str(item.get("latest_breakout_date_str") or "").strip()
+                    brk_px = item.get("latest_breakout_price")
+                    if brk_d_str:
+                        brk_dt = pd.to_datetime(brk_d_str)
+                        if brk_px is None:
+                            brk_px = float(closes[-1])
+                    else:
+                        brk_dt = dates[-1]
+                        brk_px = float(closes[-1])
+                        brk_d_str = pd.Timestamp(brk_dt).strftime("%Y-%m-%d")
+
+                    ax_top.scatter([brk_dt], [float(brk_px)], marker="^", color="#ef4444", edgecolor="#111827", s=44, zorder=5)
+                    for ax_sub in (ax_top, ax_vol, ax_bot):
+                        ax_sub.axvline(brk_dt, color="#ef4444", linewidth=1.0, linestyle=":", alpha=0.85)
                     brk_box = ax_top.text(
                         0.03,
                         0.84,
-                        "돌파",
+                        f"최근돌파: {brk_d_str}",
                         transform=ax_top.transAxes,
-                        fontsize=8,
+                        fontsize=7.5,
                         fontweight="bold",
-                        color="#111827",
-                        bbox=dict(boxstyle="round,pad=0.22", facecolor="#fbbf24", edgecolor="#b45309", lw=0.8),
+                        color="#ffffff",
+                        bbox=dict(boxstyle="round,pad=0.22", facecolor="#ef4444", edgecolor="#991b1b", lw=0.8),
                     )
                     if kr_prop and brk_box:
                         brk_box.set_fontproperties(kr_prop)
@@ -1770,15 +1867,16 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str, repor
                 ax_bot.tick_params(axis="y", labelsize=6.5)
                 ax_bot.grid(True, linestyle="--", alpha=0.25)
 
+                brk_foot = f" | 최근돌파 {item['latest_breakout_date_str']}" if item.get("is_breakout") and item.get("latest_breakout_date_str") else ""
                 if "market" in item:
                     foot_txt = (
                         f"{item['market']}(vs {bench_label}) | 30주선 {ma30_str}원 | "
-                        f"거래량 {item.get('vol_ratio_4w', 0.0):.1f}배"
+                        f"거래량 {item.get('vol_ratio_4w', 0.0):.1f}배{brk_foot}"
                     )
                 else:
                     foot_txt = (
                         f"{item.get('sector', '')} | 30주선 {ma30_str}원 | "
-                        f"거래량 {item.get('vol_ratio_4w', 0.0):.1f}배"
+                        f"거래량 {item.get('vol_ratio_4w', 0.0):.1f}배{brk_foot}"
                     )
                 foot_obj = ax_bot.text(
                     0.0,
@@ -1875,6 +1973,8 @@ def _render_holdings_rs_section(
             "curr_rs": it["curr_rs"],
             "dist_pct": it["dist_pct"],
             "is_breakout": it["is_breakout"],
+            "latest_breakout_date_str": it.get("latest_breakout_date_str"),
+            "latest_breakout_price": it.get("latest_breakout_price"),
             "vol_ratio_4w": it["vol_ratio_4w"],
             "dates": [d.strftime("%Y-%m-%d") for d in it["weekly_close"].index],
             "closes": it["weekly_close"].tolist(),
@@ -1916,7 +2016,11 @@ def _render_holdings_rs_section(
             "소속 시장": it["market"],
             "RS 기준지수": it["benchmark"],
             "주식 단계": it["stage"],
-            "돌파 여부": "돌파" if it.get("is_breakout") else "-",
+            "돌파 여부": (
+                f"돌파 ({it['latest_breakout_date_str']})"
+                if it.get("is_breakout") and it.get("latest_breakout_date_str")
+                else ("돌파" if it.get("is_breakout") else "-")
+            ),
             "현재가(원)": f"{it['curr_price']:,.0f}",
             "30주 이동평균(원)": f"{it['curr_ma30']:,.0f}" if pd.notna(it["curr_ma30"]) else "-",
             "30주선 대비(%)": f"{it['dist_pct']:+.2f}%",
@@ -2020,6 +2124,8 @@ def render():
             "curr_rs": it["curr_rs"],
             "dist_pct": it["dist_pct"],
             "is_breakout": it["is_breakout"],
+            "latest_breakout_date_str": it.get("latest_breakout_date_str"),
+            "latest_breakout_price": it.get("latest_breakout_price"),
             "vol_ratio_4w": it["vol_ratio_4w"],
             "dates": [d.strftime("%Y-%m-%d") for d in it["weekly_close"].index],
             "closes": it["weekly_close"].tolist(),
@@ -2058,7 +2164,11 @@ def render():
         summary_df = pd.DataFrame([
             {
                 "주식 단계": it["stage"],
-                "돌파 여부": "돌파" if it.get("is_breakout") else "-",
+                "돌파 여부": (
+                    f"돌파 ({it['latest_breakout_date_str']})"
+                    if it.get("is_breakout") and it.get("latest_breakout_date_str")
+                    else ("돌파" if it.get("is_breakout") else "-")
+                ),
                 "대분류 섹터": it["sector"],
                 "ETF명": it["name"],
                 "주요 구성 기업": it["holdings"],
