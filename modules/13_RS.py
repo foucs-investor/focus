@@ -17,7 +17,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 import yfinance as yf
 
-MENU_NAME = "기업별 RS"
+MENU_NAME = "30주선 & Mansfield RS"
 KST = ZoneInfo("Asia/Seoul")
 
 STAGE_1 = "1단계 (바닥/기초)"
@@ -60,9 +60,142 @@ STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
 }
 
 
+def _normalize_market_label(raw_market: str) -> str:
+    m = (raw_market or "").strip().upper()
+    if "KOSDAQ GLOBAL" in m:
+        return "KOSDAQ GLOBAL"
+    if "KOSDAQ" in m or m in {"KQ", "코스닥"}:
+        return "KOSDAQ"
+    if "KOSPI" in m or m in {"KS", "STK", "코스피", "유가증권"}:
+        return "KOSPI"
+    return "KOSPI"
+
+
 def _is_kosdaq_market(market: str) -> bool:
     m = (market or "").strip().upper()
     return "KOSDAQ" in m or m in {"KQ", "코스닥"}
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _load_krx_listing() -> pd.DataFrame:
+    """KRX 전체 상장종목(종목코드, 종목명, 시장구분) 조회"""
+    try:
+        import FinanceDataReader as fdr
+
+        df = fdr.StockListing("KRX")
+        if isinstance(df, pd.DataFrame) and not df.empty:
+            cols = {str(c).strip().lower(): c for c in df.columns}
+            code_col = cols.get("code") or cols.get("symbol") or cols.get("종목코드")
+            name_col = cols.get("name") or cols.get("종목명")
+            mkt_col = cols.get("market") or cols.get("시장구분") or cols.get("시장")
+
+            if code_col and name_col:
+                out = pd.DataFrame({
+                    "code": df[code_col].astype(str).str.strip().str.zfill(6),
+                    "name": df[name_col].astype(str).str.strip(),
+                    "market": (
+                        df[mkt_col].astype(str).map(_normalize_market_label)
+                        if mkt_col
+                        else "KOSPI"
+                    ),
+                })
+                out = out[out["code"].str.len() == 6].drop_duplicates(subset=["code"], keep="first")
+                if not out.empty:
+                    return out.reset_index(drop=True)
+    except Exception:
+        pass
+
+    try:
+        from pykrx import stock as pykrx_stock
+
+        today_str = datetime.now(KST).strftime("%Y%m%d")
+        rows: list[dict] = []
+        for mkt_code, mkt_label in [("KOSPI", "KOSPI"), ("KOSDAQ", "KOSDAQ")]:
+            tickers = pykrx_stock.get_market_ticker_list(today_str, market=mkt_code)
+            for t in tickers:
+                t_str = str(t).strip().zfill(6)
+                t_name = str(pykrx_stock.get_market_ticker_name(t_str) or "").strip()
+                if t_str and t_name:
+                    rows.append({"code": t_str, "name": t_name, "market": mkt_label})
+        if rows:
+            return pd.DataFrame(rows).drop_duplicates(subset=["code"], keep="first").reset_index(drop=True)
+    except Exception:
+        pass
+
+    return pd.DataFrame(columns=["code", "name", "market"])
+
+
+def _resolve_target_entry(raw_part: str, listing_df: pd.DataFrame) -> tuple[str, str, str] | None:
+    """
+    입력 토큰을 (종목코드, 종목명, 시장구분)으로 변환
+    지원 형식:
+      - 종목명만 입력: "삼성전자", "SK하이닉스"
+      - 종목코드만 입력: "005930", "000660"
+      - 기존 콜론 형식: "005930:삼성전자:KOSPI" 또는 "삼성전자:KOSDAQ"
+    """
+    part = (raw_part or "").strip()
+    if not part:
+        return None
+
+    segs = [s.strip() for s in part.split(":")]
+
+    # 콜론(:)으로 구분된 명시적 입력 처리
+    if len(segs) >= 2:
+        first_clean = "".join(ch for ch in segs[0] if ch.isalnum())
+        if first_clean.isdigit() or len(first_clean) == 6:
+            code = first_clean.zfill(6) if first_clean.isdigit() else first_clean.upper()
+            name = segs[1] if segs[1] else code
+            market = _normalize_market_label(segs[2]) if len(segs) >= 3 and segs[2] else "KOSPI"
+            if not listing_df.empty:
+                matched = listing_df[listing_df["code"] == code]
+                if not matched.empty:
+                    if not segs[1]:
+                        name = str(matched.iloc[0]["name"])
+                    if not (len(segs) >= 3 and segs[2]):
+                        market = str(matched.iloc[0]["market"])
+            return code, name, market
+
+        # 첫 번째가 종목명이고 두 번째가 시장구분인 경우 (예: "알테오젠:KOSDAQ")
+        name_token = segs[0]
+        market_token = _normalize_market_label(segs[1]) if segs[1] else "KOSPI"
+        if not listing_df.empty and name_token:
+            exact = listing_df[listing_df["name"].str.lower() == name_token.lower()]
+            if not exact.empty:
+                row = exact.iloc[0]
+                return str(row["code"]), str(row["name"]), _normalize_market_label(segs[1] or str(row["market"]))
+
+    # 6자리 코드 입력인 경우
+    alnum_only = "".join(ch for ch in part if ch.isalnum())
+    if (part.isdigit() and len(part) <= 6) or (len(alnum_only) == 6 and alnum_only.isalnum()):
+        code = alnum_only.zfill(6) if alnum_only.isdigit() else alnum_only.upper()
+        name = code
+        market = "KOSPI"
+        if not listing_df.empty:
+            matched = listing_df[listing_df["code"] == code]
+            if not matched.empty:
+                name = str(matched.iloc[0]["name"])
+                market = str(matched.iloc[0]["market"])
+        return code, name, market
+
+    # 종목명 입력 매칭 (1순위: 완전 일치, 2순위: 공백 제거 완전 일치, 3순위: 부분 포함 일치)
+    if not listing_df.empty:
+        q_low = part.lower().strip()
+        q_nospace = q_low.replace(" ", "")
+
+        exact = listing_df[listing_df["name"].str.lower().str.strip() == q_low]
+        if exact.empty:
+            exact = listing_df[listing_df["name"].str.lower().str.replace(" ", "", regex=False) == q_nospace]
+        if not exact.empty:
+            row = exact.iloc[0]
+            return str(row["code"]), str(row["name"]), str(row["market"])
+
+        contains = listing_df[listing_df["name"].str.lower().str.contains(q_low, regex=False, na=False)]
+        if not contains.empty:
+            contains_sorted = contains.assign(_len=contains["name"].str.len()).sort_values("_len")
+            row = contains_sorted.iloc[0]
+            return str(row["code"]), str(row["name"]), str(row["market"])
+
+    return None
 
 
 def _extract_close_and_volume(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
@@ -1062,27 +1195,35 @@ def render():
 
     st.markdown("## 📈 30주선 & Mansfield RS 차트")
     raw_input = st.text_input(
-        "종목코드 또는 종목코드:종목명:시장구분 입력 (쉼표/줄바꿈 구분)",
-        value="005930:삼성전자:KOSPI, 000660:SK하이닉스:KOSPI",
+        "종목명 입력 (쉼표/줄바꿈 구분 — 종목코드도 지원)",
+        value="삼성전자, SK하이닉스",
         key="rs13_ticker_input",
     )
 
+    listing_df = _load_krx_listing()
+
     targets: list[tuple[str, str, str]] = []
+    unmatched: list[str] = []
+    seen_codes: set[str] = set()
+
     for token in raw_input.replace("\n", ",").split(","):
         part = token.strip()
         if not part:
             continue
-        segs = [s.strip() for s in part.split(":")]
-        raw_code = "".join(ch for ch in segs[0] if ch.isalnum())
-        if not raw_code:
+        resolved = _resolve_target_entry(part, listing_df)
+        if resolved is None:
+            unmatched.append(part)
             continue
-        code = raw_code.zfill(6) if raw_code.isdigit() else raw_code.upper()
-        name = segs[1] if len(segs) >= 2 and segs[1] else code
-        market = segs[2] if len(segs) >= 3 and segs[2] else "KOSPI"
-        targets.append((code, name, market))
+        code, name, market = resolved
+        if code not in seen_codes:
+            seen_codes.add(code)
+            targets.append((code, name, market))
+
+    if unmatched:
+        st.warning(f"종목명을 찾지 못한 항목: {', '.join(unmatched)}")
 
     if not targets:
-        st.info("조회할 종목코드를 입력해 주세요.")
+        st.info("조회할 종목명을 입력해 주세요. (예: 삼성전자, SK하이닉스)")
         return
 
     kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
