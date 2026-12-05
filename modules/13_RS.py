@@ -17,7 +17,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 import yfinance as yf
 
-MENU_NAME = "30주선 & Mansfield RS"
+MENU_NAME = "기업별 RS"
 KST = ZoneInfo("Asia/Seoul")
 
 STAGE_1 = "1단계 (바닥/기초)"
