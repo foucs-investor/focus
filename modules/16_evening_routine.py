@@ -687,7 +687,6 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
         for b in item_chart_dict.get("stage_blocks", [])
     ]
 
-    # 범례에서 STAGE_2가 가장 왼쪽에 오도록 블록 정렬 순서 조정
     ordered_blocks = sorted(stage_blocks, key=lambda b: 0 if b["stage"] == STAGE_2 else 1)
 
     bench_label = str(item_chart_dict.get("benchmark", "KOSPI"))
@@ -1769,6 +1768,7 @@ def render():
             st.cache_data.clear()
             st.session_state.pop("routine_batch_cache", None)
             st.session_state.pop("routine_tab3_generated_bundle", None)
+            st.session_state.pop("routine_tab4_generated_bundle", None)
             st.rerun()
 
     uploaded_file = st.file_uploader(
@@ -1780,6 +1780,7 @@ def render():
     if uploaded_file is None:
         st.session_state.pop("routine_batch_cache", None)
         st.session_state.pop("routine_tab3_generated_bundle", None)
+        st.session_state.pop("routine_tab4_generated_bundle", None)
         st.info(
             "상장기업 목록 엑셀 파일을 업로드하면 **업로드된 전체 종목**을 대상으로 "
             "**1. 시장 확인 → 2. 섹터 확인 → 3. 관심 종목 추리기 → 4. 장 마감 요약** 순서로 점검합니다. "
@@ -1809,6 +1810,7 @@ def render():
             "failed_codes": failed_codes,
         }
         st.session_state.pop("routine_tab3_generated_bundle", None)
+        st.session_state.pop("routine_tab4_generated_bundle", None)
 
     total_n = len(universe_df)
     st.caption(f"업로드 종목: **{total_n:,}개** | 분석 완료: **{len(analyzed_items):,}개**")
@@ -2120,8 +2122,6 @@ def render():
 
         st.markdown("### 오늘의 주요 변화 요약 — 체크박스로 종목을 선택하세요")
         c_left, c_right = st.columns(2)
-        selected_change_items: list[dict] = []
-        seen_change_codes: set[str] = set()
 
         with c_left:
             st.markdown(f"#### 🟢 2단계(상승) 신규 편입 ({len(entered_s2):,}개)")
@@ -2131,6 +2131,7 @@ def render():
                         "선택": False,
                         "코드": it["code"],
                         "종목명": it["name"],
+                        "섹터": it["sector"],
                         "URL": _build_fnguide_url(it["code"]),
                         "전단계": it["prev_stage"][:4],
                         "현재가": f"{it['curr_price']:,.0f}",
@@ -2141,6 +2142,7 @@ def render():
                 ent_col_cfg = {
                     "코드": st.column_config.TextColumn("코드", width="small"),
                     "종목명": st.column_config.TextColumn("종목명", width="medium", help="마우스를 올리면 전체 종목명이 표시됩니다."),
+                    "섹터": st.column_config.TextColumn("섹터", width="small", help="마우스를 올리면 전체 섹터명이 표시됩니다."),
                     "URL": st.column_config.LinkColumn("FnGuide", display_text="보기", width="small", help="FnGuide 기업정보 페이지 열기"),
                     "전단계": st.column_config.TextColumn("전단계", width="small", help="직전 주봉 단계"),
                     "현재가": st.column_config.TextColumn("현재가", width="small"),
@@ -2148,24 +2150,13 @@ def render():
                 }
                 _render_stable_checkbox_table_fragment(
                     df=ent_df,
-                    disabled_cols=["코드", "종목명", "URL", "전단계", "현재가", "RS(%)"],
+                    disabled_cols=["코드", "종목명", "섹터", "URL", "전단계", "현재가", "RS(%)"],
                     state_key="routine_tab4_ent_checks",
                     editor_key="routine_tab4_entered_editor",
                     bulk_version_key="routine_tab4_ent_bulk_ver",
                     info_label="체크된 편입 종목",
                     column_config=ent_col_cfg,
                 )
-                ent_idx_list = _get_checked_row_indices(
-                    len(entered_s2),
-                    "routine_tab4_ent_checks",
-                    "routine_tab4_entered_editor",
-                    "routine_tab4_ent_bulk_ver",
-                )
-                for idx_e in ent_idx_list:
-                    it_e = entered_s2[idx_e]
-                    if it_e["code"] not in seen_change_codes:
-                        seen_change_codes.add(it_e["code"])
-                        selected_change_items.append(it_e)
             else:
                 st.caption("신규 2단계 진입 종목이 없습니다.")
 
@@ -2177,6 +2168,7 @@ def render():
                         "선택": False,
                         "코드": it["code"],
                         "종목명": it["name"],
+                        "섹터": it["sector"],
                         "URL": _build_fnguide_url(it["code"]),
                         "단계": it["stage"][:4],
                         "현재가": f"{it['curr_price']:,.0f}",
@@ -2187,6 +2179,7 @@ def render():
                 ext_col_cfg = {
                     "코드": st.column_config.TextColumn("코드", width="small"),
                     "종목명": st.column_config.TextColumn("종목명", width="medium", help="마우스를 올리면 전체 종목명이 표시됩니다."),
+                    "섹터": st.column_config.TextColumn("섹터", width="small", help="마우스를 올리면 전체 섹터명이 표시됩니다."),
                     "URL": st.column_config.LinkColumn("FnGuide", display_text="보기", width="small", help="FnGuide 기업정보 페이지 열기"),
                     "단계": st.column_config.TextColumn("단계", width="small", help="현재 주봉 단계"),
                     "현재가": st.column_config.TextColumn("현재가", width="small"),
@@ -2194,37 +2187,81 @@ def render():
                 }
                 _render_stable_checkbox_table_fragment(
                     df=ext_df,
-                    disabled_cols=["코드", "종목명", "URL", "단계", "현재가", "30주선(%)"],
+                    disabled_cols=["코드", "종목명", "섹터", "URL", "단계", "현재가", "30주선(%)"],
                     state_key="routine_tab4_ext_checks",
                     editor_key="routine_tab4_exited_editor",
                     bulk_version_key="routine_tab4_ext_bulk_ver",
                     info_label="체크된 전환 종목",
                     column_config=ext_col_cfg,
                 )
-                ext_idx_list = _get_checked_row_indices(
-                    len(exited_s2),
-                    "routine_tab4_ext_checks",
-                    "routine_tab4_exited_editor",
-                    "routine_tab4_ext_bulk_ver",
-                )
-                for idx_x in ext_idx_list:
-                    it_x = exited_s2[idx_x]
-                    if it_x["code"] not in seen_change_codes:
-                        seen_change_codes.add(it_x["code"])
-                        selected_change_items.append(it_x)
             else:
                 st.caption("2단계에서 3·4단계로 전환된 종목이 없습니다.")
 
-        if selected_change_items:
-            _render_13rs_stocks_and_pdf(
-                stock_items=selected_change_items,
-                section_title="선택된 주요 변화 종목 차트",
-                pdf_base_name="오늘의 주요 변화 요약",
-                pdf_report_title="오늘의 주요 변화 요약 4단계 & Mansfield RS 리포트",
-                run_date_str=run_date_str,
-                file_date_str=file_date_str,
-                key_prefix="routine_tab4_sel",
-                bundle_id="_".join(x["code"] for x in selected_change_items),
+        col_t4_info, col_t4_btn = st.columns([6.8, 3.2])
+        with col_t4_info:
+            st.caption(
+                "체크 후 오른쪽 **'🚀 선택 종목 차트·PDF 생성'** 버튼을 클릭해야 차트와 PDF가 생성됩니다. "
+                "(체크만 할 때는 생성되지 않습니다.)"
             )
+        with col_t4_btn:
+            gen_t4_clicked = st.button(
+                "🚀 선택 종목 차트·PDF 생성",
+                use_container_width=True,
+                type="primary",
+                key="routine_tab4_generate_charts_btn",
+            )
+
+        if gen_t4_clicked:
+            selected_change_items: list[dict] = []
+            seen_change_codes: set[str] = set()
+
+            ent_idx_list = _get_checked_row_indices(
+                len(entered_s2),
+                "routine_tab4_ent_checks",
+                "routine_tab4_entered_editor",
+                "routine_tab4_ent_bulk_ver",
+            )
+            for idx_e in ent_idx_list:
+                it_e = entered_s2[idx_e]
+                if it_e["code"] not in seen_change_codes:
+                    seen_change_codes.add(it_e["code"])
+                    selected_change_items.append(it_e)
+
+            ext_idx_list = _get_checked_row_indices(
+                len(exited_s2),
+                "routine_tab4_ext_checks",
+                "routine_tab4_exited_editor",
+                "routine_tab4_ext_bulk_ver",
+            )
+            for idx_x in ext_idx_list:
+                it_x = exited_s2[idx_x]
+                if it_x["code"] not in seen_change_codes:
+                    seen_change_codes.add(it_x["code"])
+                    selected_change_items.append(it_x)
+
+            next_seq_t4 = st.session_state.get("routine_tab4_gen_seq", 0) + 1
+            st.session_state["routine_tab4_gen_seq"] = next_seq_t4
+            st.session_state["routine_tab4_generated_bundle"] = {
+                "items": selected_change_items,
+                "codes": [x["code"] for x in selected_change_items],
+                "seq": next_seq_t4,
+            }
+
+        generated_t4_bundle = st.session_state.get("routine_tab4_generated_bundle")
+        if isinstance(generated_t4_bundle, dict) and "items" in generated_t4_bundle:
+            gen_t4_items = generated_t4_bundle["items"]
+            if gen_t4_items:
+                _render_13rs_stocks_and_pdf(
+                    stock_items=gen_t4_items,
+                    section_title="선택된 주요 변화 종목 차트",
+                    pdf_base_name="오늘의 주요 변화 요약",
+                    pdf_report_title="오늘의 주요 변화 요약 4단계 & Mansfield RS 리포트",
+                    run_date_str=run_date_str,
+                    file_date_str=file_date_str,
+                    key_prefix="routine_tab4_sel",
+                    bundle_id=f"seq{generated_t4_bundle.get('seq', 0)}_{'_'.join(generated_t4_bundle.get('codes', []))}",
+                )
+            else:
+                st.info("선택된 종목이 없는 상태에서 생성 버튼을 눌렀습니다. 1개 이상 체크한 뒤 다시 눌러주세요.")
         else:
-            st.caption("오늘의 주요 변화 요약 표에서 `선택` 체크박스를 체크하면 차트와 PDF 다운로드가 표시됩니다.")
+            st.caption("체크박스를 선택한 뒤 **'🚀 선택 종목 차트·PDF 생성'** 버튼을 누르면 차트와 PDF 다운로드가 표시됩니다.")
