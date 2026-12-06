@@ -1249,12 +1249,13 @@ def _find_or_install_korean_font_path() -> str | None:
     return None
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes(
     items_serializable: list[dict],
     run_date_str: str,
     timeframe: str,
     report_header_title: str,
+    progress_bar=None,
+    status_label=None,
 ) -> bytes:
     font_path = _find_or_install_korean_font_path()
     kr_prop = fm.FontProperties(fname=font_path) if font_path else None
@@ -1275,6 +1276,15 @@ def _generate_pdf_bytes(
 
         for page_idx in range(total_pages):
             batch = items_serializable[page_idx * per_page : (page_idx + 1) * per_page]
+            batch_names = ", ".join(str(it.get("name", "")) for it in batch)
+
+            if status_label is not None:
+                status_label.markdown(
+                    f"📄 **PDF 생성 중:** `{page_idx + 1} / {total_pages} 페이지` — *{batch_names}*"
+                )
+            if progress_bar is not None:
+                progress_bar.progress((page_idx + 1) / total_pages)
+
             fig = plt.figure(figsize=(11.69, 6.8))
             fig.patch.set_facecolor("#ffffff")
             outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.87, bottom=0.10)
@@ -1418,49 +1428,64 @@ def _build_rs_chart_items(
     target_stocks: list[tuple[str, str, str]],
     timeframe: str,
 ) -> tuple[list[dict], list[str]]:
-    """화면 결과 테이블에 표시된 기업 목록을 13_RS.py 기준으로 병렬 조회 및 분석"""
+    """화면 결과 테이블에 표시된 기업 목록을 13_RS.py 기준으로 조회 및 분석하며 실시간 진행상황을 표시"""
     if not target_stocks:
         return [], []
 
-    kospi_daily = _fetch_index_history("KS11", "^KS11")
-    kosdaq_daily = _fetch_index_history("KQ11", "^KQ11")
-
+    total_n = len(target_stocks)
     results_by_idx: dict[int, dict] = {}
     failed_list: list[str] = []
-    total_n = len(target_stocks)
 
-    prog_bar = st.progress(0, text=f"13_RS 기준 {timeframe} 차트 데이터를 불러오는 중... (0/{total_n})")
+    with st.status(f"⏳ 13_RS 기준 {timeframe} 차트 분석 진행 중... (총 {total_n}개 종목)", expanded=True) as status_box:
+        step_txt = st.empty()
+        prog_bar = st.progress(0.0)
 
-    def _worker(idx: int, code: str, name: str, market: str):
-        ohlcv_df = _fetch_stock_ohlcv_history(code, market)
-        item = _prepare_company_item(code, name, market, ohlcv_df, kospi_daily, kosdaq_daily, timeframe)
-        return idx, name, code, item
+        step_txt.markdown("1/3 단계: **KOSPI / KOSDAQ 지수 데이터 조회 중...**")
+        kospi_daily = _fetch_index_history("KS11", "^KS11")
+        kosdaq_daily = _fetch_index_history("KQ11", "^KQ11")
+        prog_bar.progress(0.05)
 
-    max_workers = min(10, max(2, total_n))
-    done_cnt = 0
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [
-            executor.submit(_worker, idx, code, name, market)
-            for idx, (code, name, market) in enumerate(target_stocks)
-        ]
-        for fut in as_completed(futures):
-            done_cnt += 1
-            try:
-                idx, name, code, item = fut.result()
-                if item is not None:
-                    results_by_idx[idx] = item
-                else:
-                    failed_list.append(f"{name}({code})")
-            except Exception:
-                failed_list.append("조회오류")
+        step_txt.markdown(f"2/3 단계: **종목별 주가·이평선·Mansfield RS 계산 중...** (`0 / {total_n}`)")
 
-            prog_bar.progress(
-                done_cnt / max(1, total_n),
-                text=f"13_RS 기준 {timeframe} 차트 분석 진행 중... ({done_cnt}/{total_n})",
-            )
+        def _worker(idx: int, code: str, name: str, market: str):
+            ohlcv_df = _fetch_stock_ohlcv_history(code, market)
+            item = _prepare_company_item(code, name, market, ohlcv_df, kospi_daily, kosdaq_daily, timeframe)
+            return idx, name, code, item
 
-    prog_bar.empty()
-    ordered_items = [results_by_idx[i] for i in sorted(results_by_idx.keys())]
+        max_workers = min(8, max(2, total_n))
+        done_cnt = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(_worker, idx, code, name, market)
+                for idx, (code, name, market) in enumerate(target_stocks)
+            ]
+            for fut in as_completed(futures):
+                done_cnt += 1
+                curr_name = ""
+                curr_code = ""
+                try:
+                    idx, curr_name, curr_code, item = fut.result()
+                    if item is not None:
+                        results_by_idx[idx] = item
+                    else:
+                        failed_list.append(f"{curr_name}({curr_code})")
+                except Exception:
+                    failed_list.append("조회오류")
+
+                ratio = min(1.0, done_cnt / max(1, total_n))
+                prog_bar.progress(0.05 + ratio * 0.95)
+                label_tail = f" — 최근 완료: **{curr_name}**(`{curr_code}`)" if curr_name else ""
+                step_txt.markdown(
+                    f"2/3 단계: **종목별 RS & 4단계 분석 중...** (`{done_cnt} / {total_n}` 완료, {ratio * 100:.0f}%){label_tail}"
+                )
+
+        ordered_items = [results_by_idx[i] for i in sorted(results_by_idx.keys())]
+        status_box.update(
+            label=f"✅ 13_RS 기준 {timeframe} 차트 분석 완료 ({len(ordered_items)}/{total_n}개 종목)",
+            state="complete",
+            expanded=False,
+        )
+
     return ordered_items, failed_list
 
 
@@ -1728,12 +1753,23 @@ def render():
         for it in rs_items
     ]
 
-    pdf_bytes = _generate_pdf_bytes(
-        serializable_for_pdf,
-        run_date_str=run_date_str,
-        timeframe=chart_timeframe,
-        report_header_title=report_header_title,
-    )
+    total_pdf_pages = max(1, (len(serializable_for_pdf) + 1) // 2)
+    with st.status(f"🖨️ PDF 리포트 생성 중... (총 {total_pdf_pages}페이지)", expanded=True) as pdf_status:
+        pdf_step_txt = st.empty()
+        pdf_prog_bar = st.progress(0.0)
+        pdf_bytes = _generate_pdf_bytes(
+            serializable_for_pdf,
+            run_date_str=run_date_str,
+            timeframe=chart_timeframe,
+            report_header_title=report_header_title,
+            progress_bar=pdf_prog_bar,
+            status_label=pdf_step_txt,
+        )
+        pdf_status.update(
+            label=f"✅ PDF 리포트 생성 완료 (`{pdf_filename}` · {total_pdf_pages}페이지)",
+            state="complete",
+            expanded=False,
+        )
 
     with col_pdf_box:
         st.download_button(
