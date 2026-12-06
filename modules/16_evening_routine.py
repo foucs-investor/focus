@@ -15,6 +15,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import plotly.io as pio
 from plotly.subplots import make_subplots
 import streamlit as st
 import yfinance as yf
@@ -922,7 +923,7 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
         yaxis2=dict(title=dict(text="거래량", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", rangemode="tozero", tickfont=dict(color="#cbd5e1", size=9.5)),
         yaxis3=dict(title=dict(text="Mansfield RS (%)", font=dict(size=10, color="#facc15")), showgrid=True, gridcolor="#1e293b", ticksuffix="%", tickformat=".1f", autorange=False, range=[mrs_y_min, mrs_y_max], tickfont=dict(color="#facc15", size=9.5)),
     )
-    return fig.to_json()
+    return pio.to_json(fig)
 
 
 def _find_korean_font_path_13rs() -> str | None:
@@ -1281,7 +1282,6 @@ def _render_stable_checkbox_table_fragment(
 
     active_editor_key = f"{editor_key}_v{st.session_state[bulk_version_key]}"
 
-    # 현재 fragment 렌더 시점의 기준 데이터프레임 생성 (version이 바뀔 때만 전체 체크값 변경)
     init_df = df.copy()
     init_df["선택"] = list(st.session_state[state_key])
 
@@ -1431,7 +1431,7 @@ def _render_13rs_stocks_and_pdf(
                 else:
                     _render_company_header_13rs(item, override_payload=None)
 
-                fig_obj = go.Figure(json_str=fig_json) if hasattr(go.Figure, "json_str") else go.io.from_json(fig_json)
+                fig_obj = pio.from_json(fig_json)
                 st.plotly_chart(
                     fig_obj,
                     use_container_width=True,
