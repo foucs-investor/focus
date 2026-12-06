@@ -24,6 +24,15 @@ INVESTOR_ORDER: list[str] = ["금융투자", "투신", "사모", "연기금", "�
 MARKET_CAP_CODE = "2209"
 
 
+def _parse_display_limit(raw_text: str, default: int = 50) -> int:
+    """텍스트 박스에 입력된 문자열을 양의 정수로 변환 (유효하지 않으면 기본값 50 반환)"""
+    cleaned = "".join(ch for ch in str(raw_text or "").strip() if ch.isdigit())
+    if not cleaned:
+        return default
+    val = int(cleaned)
+    return val if val >= 1 else default
+
+
 def _read_excel_bytes(raw_bytes: bytes, file_name: str = "") -> pd.DataFrame:
     """엑셀(.xlsx, .xls) 및 CSV 폴백을 안전하게 DataFrame으로 로드"""
     low_name = (file_name or "").lower()
@@ -435,7 +444,7 @@ def render():
 
     st.markdown(f"## 📊 {MENU_NAME}")
 
-    col_m1, col_m2, col_m3, col_m4 = st.columns([2.5, 3.3, 2.7, 1.5])
+    col_m1, col_m2, col_m3, col_m4 = st.columns([2.4, 3.3, 2.7, 1.6])
     with col_m1:
         mode = st.radio(
             "1️⃣ 집계 기준 선택",
@@ -461,16 +470,12 @@ def render():
             key="top_buys_sort_metric_radio",
         )
     with col_m4:
-        display_limit = int(
-            st.number_input(
-                "4️⃣ 출력 갯수",
-                min_value=1,
-                max_value=5000,
-                value=50,
-                step=10,
-                key="top_buys_display_limit",
-            )
+        raw_limit_text = st.text_input(
+            "4️⃣ 출력 갯수 (기본 50)",
+            value="50",
+            key="top_buys_display_limit_text",
         )
+        display_limit = _parse_display_limit(raw_limit_text, default=50)
 
     col_name_used = "G열 (거래대금_매수)" if mode == "매수상위" else "H열 (거래대금_순매수)"
     output_filename = (
@@ -592,7 +597,6 @@ def render():
         st.error("집계할 유효한 데이터가 없습니다.")
         return
 
-    # 지정된 출력 갯수만큼만 슬라이싱 (화면 및 엑셀 동일)
     sliced_result_df = full_result_df.head(display_limit).reset_index(drop=True)
     xlsx_bytes = _export_grouped_header_xlsx(sliced_result_df, mode=mode)
 
