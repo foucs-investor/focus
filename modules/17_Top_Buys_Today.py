@@ -33,6 +33,7 @@ INVESTOR_FILE_SPECS: list[tuple[str, str]] = [
     ("2104", "외국인"),
 ]
 INVESTOR_ORDER: list[str] = ["금융투자", "투신", "사모", "연기금", "외국인"]
+RANK_COLUMNS_WITH_TOTAL: list[str] = [*INVESTOR_ORDER, "합계"]
 MARKET_CAP_CODE = "2209"
 
 STAGE_SORT_ORDER: dict[str, int] = {
@@ -276,8 +277,8 @@ def _build_rank_dataframe(
 ) -> tuple[pd.DataFrame, dict[str, str]]:
     """
     1. 종목 기본정보: 종목코드, 종목명, 업종, 시가총액(억원)
-    2. 시가총액 대비 (순)매수 순위: 금융투자, 투신, 사모, 연기금, 외국인
-    3. (순)매수대금 순위: 금융투자, 투신, 사모, 연기금, 외국인
+    2. 시가총액 대비 (순)매수 순위: 금융투자, 투신, 사모, 연기금, 외국인, 합계
+    3. (순)매수대금 순위: 금융투자, 투신, 사모, 연기금, 외국인, 합계
     선택된 투자자 및 순위 기준 오름차순(1위부터) 정렬
     반환: (순위 DataFrame, 종목코드 -> 시장구분 딕셔너리)
     """
@@ -308,6 +309,8 @@ def _build_rank_dataframe(
             merged[c_name] = 0.0
         else:
             merged[c_name] = merged[c_name].fillna(0.0)
+
+    merged["합계_val"] = sum(merged[f"{inv}_val"] for inv in INVESTOR_ORDER)
 
     if all_stocks_df is not None and not all_stocks_df.empty:
         merged = pd.merge(merged, all_stocks_df, on="종목코드", how="left")
@@ -345,10 +348,10 @@ def _build_rank_dataframe(
         ("종목 기본정보", "업종"),
         ("종목 기본정보", "시가총액(억원)"),
     ]
-    for inv in INVESTOR_ORDER:
-        col_tuples.append((mcap_rank_group, inv))
-    for inv in INVESTOR_ORDER:
-        col_tuples.append((amt_rank_group, inv))
+    for col_lbl in RANK_COLUMNS_WITH_TOTAL:
+        col_tuples.append((mcap_rank_group, col_lbl))
+    for col_lbl in RANK_COLUMNS_WITH_TOTAL:
+        col_tuples.append((amt_rank_group, col_lbl))
 
     res = pd.DataFrame(index=merged.index)
     res[("종목 기본정보", "종목코드")] = merged["종목코드"]
@@ -364,8 +367,17 @@ def _build_rank_dataframe(
         )
         res[(mcap_rank_group, inv)] = _compute_desc_rank(pd.Series(ratio_s, index=merged.index))
 
+    total_ratio_s = np.where(
+        merged["시가총액"] > 0,
+        merged["합계_val"] / merged["시가총액"],
+        np.nan,
+    )
+    res[(mcap_rank_group, "합계")] = _compute_desc_rank(pd.Series(total_ratio_s, index=merged.index))
+
     for inv in INVESTOR_ORDER:
         res[(amt_rank_group, inv)] = _compute_desc_rank(merged[f"{inv}_val"])
+
+    res[(amt_rank_group, "합계")] = _compute_desc_rank(merged["합계_val"])
 
     res.columns = pd.MultiIndex.from_tuples(col_tuples)
 
@@ -398,8 +410,8 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
 
     group_specs = [
         (1, 4, "종목 기본정보", "164E63"),
-        (5, 9, mcap_rank_group, "0F766E"),
-        (10, 14, amt_rank_group, "15803D"),
+        (5, 10, mcap_rank_group, "0F766E"),
+        (11, 16, amt_rank_group, "15803D"),
     ]
     thin_side = Side(border_style="thin", color="CBD5E1")
     med_divider = Side(border_style="medium", color="475569")
@@ -417,7 +429,7 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
             cell.font = font
             cell.alignment = Alignment(horizontal="center", vertical="center")
             cell.border = Border(
-                left=med_divider if c_idx in {5, 10} else thin_side,
+                left=med_divider if c_idx in {5, 11} else thin_side,
                 right=thin_side,
                 top=thin_side,
                 bottom=thin_side,
@@ -427,12 +439,12 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
     ws.row_dimensions[2].height = 22
     for c_idx, h_text in enumerate(sub_headers, start=1):
         cell = ws.cell(row=2, column=c_idx, value=h_text)
-        bg_hex = "1E293B" if c_idx <= 9 else "1D4ED8"
+        bg_hex = "1E293B" if c_idx <= 10 else "1D4ED8"
         cell.fill = PatternFill(start_color=bg_hex, end_color=bg_hex, fill_type="solid")
         cell.font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
         cell.alignment = Alignment(horizontal="center", vertical="center")
         cell.border = Border(
-            left=med_divider if c_idx in {5, 10} else thin_side,
+            left=med_divider if c_idx in {5, 11} else thin_side,
             right=thin_side,
             top=thin_side,
             bottom=med_divider,
@@ -452,7 +464,7 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
                 cell.fill = zebra_fill
 
             cell.border = Border(
-                left=med_divider if c_idx in {5, 10} else thin_side,
+                left=med_divider if c_idx in {5, 11} else thin_side,
                 right=thin_side,
                 top=thin_side,
                 bottom=thin_side,
@@ -1546,7 +1558,7 @@ def render():
     with col_m2:
         sort_investor = st.radio(
             "2️⃣ 정렬 기준 투자자 (오름차순)",
-            options=INVESTOR_ORDER,
+            options=RANK_COLUMNS_WITH_TOTAL,
             index=0,
             horizontal=True,
             key="top_buys_sort_investor_radio",
