@@ -1212,27 +1212,32 @@ def _render_editor_with_bulk_toggle(
     state_key: str,
     editor_key: str,
 ) -> pd.DataFrame:
-    """체크박스 전체 선택 / 전체 해제 버튼을 포함한 data_editor 렌더링"""
+    """체크박스 전체 선택 / 전체 해제 및 깜빡임 최소화를 고려한 data_editor 렌더링"""
     if df.empty:
         return df
 
-    if state_key not in st.session_state or len(st.session_state[state_key]) != len(df):
-        st.session_state[state_key] = [False] * len(df)
+    n_rows = len(df)
+    if state_key not in st.session_state or len(st.session_state[state_key]) != n_rows:
+        st.session_state[state_key] = [False] * n_rows
 
     col_b1, col_b2, _ = st.columns([1.6, 1.6, 6.8])
     with col_b1:
-        if st.button("✅ 전체 선택", key=f"{state_key}_all_on", use_container_width=True):
-            st.session_state[state_key] = [True] * len(df)
-            st.session_state.pop(editor_key, None)
-            st.rerun()
+        all_on_clicked = st.button("✅ 전체 선택", key=f"{state_key}_all_on", use_container_width=True)
     with col_b2:
-        if st.button("⬜ 전체 해제", key=f"{state_key}_all_off", use_container_width=True):
-            st.session_state[state_key] = [False] * len(df)
-            st.session_state.pop(editor_key, None)
-            st.rerun()
+        all_off_clicked = st.button("⬜ 전체 해제", key=f"{state_key}_all_off", use_container_width=True)
+
+    base_checks = list(st.session_state[state_key])
+    if all_on_clicked:
+        base_checks = [True] * n_rows
+        st.session_state[state_key] = base_checks
+        st.session_state[editor_key] = {"edited_rows": {i: {"선택": True} for i in range(n_rows)}}
+    elif all_off_clicked:
+        base_checks = [False] * n_rows
+        st.session_state[state_key] = base_checks
+        st.session_state[editor_key] = {"edited_rows": {i: {"선택": False} for i in range(n_rows)}}
 
     work_df = df.copy()
-    work_df["선택"] = st.session_state[state_key]
+    work_df["선택"] = base_checks
 
     edited_df = st.data_editor(
         work_df,
