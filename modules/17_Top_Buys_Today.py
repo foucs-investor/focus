@@ -484,6 +484,16 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
     return buf.getvalue()
 
 
+def _format_sector_stats_summary(df: pd.DataFrame) -> str:
+    """표시된 종목들의 업종별 종목 수 통계를 '업종명 N' 형태로 요약"""
+    if df is None or df.empty:
+        return "업종 정보 없음"
+    sector_s = df[("종목 기본정보", "업종")].astype(str).str.strip().replace("", "미분류")
+    counts = sector_s.value_counts()
+    parts = [f"{sec} {int(cnt)}" for sec, cnt in counts.items()]
+    return " · ".join(parts)
+
+
 # ==============================================================================
 # 13_RS.py 기준 Mansfield RS & 스탠 와인스타인 4단계 차트 및 PDF 생성 로직
 # ==============================================================================
@@ -1416,24 +1426,14 @@ def _generate_pdf_bytes(
     return buf.getvalue()
 
 
-def _get_or_build_pdf_with_progress(
+def _build_pdf_with_progress(
     items_serializable: list[dict],
     run_date_str: str,
     timeframe: str,
     report_header_title: str,
     pdf_filename: str,
 ) -> bytes:
-    """세션에 동일 조건 PDF가 이미 준비되어 있으면 재생성하지 않고 즉시 반환"""
-    sig_key = (
-        run_date_str,
-        timeframe,
-        report_header_title,
-        tuple((it["code"], it["curr_price"], len(it["dates"])) for it in items_serializable),
-    )
-    cache_dict: dict = st.session_state.setdefault("top_buys_pdf_ready_store", {})
-    if sig_key in cache_dict:
-        return cache_dict[sig_key]
-
+    """버튼 클릭 시 PDF 생성 진행상황을 표시하고 바이트 반환"""
     total_pdf_pages = max(1, (len(items_serializable) + 1) // 2)
     with st.status(f"🖨️ PDF 리포트 생성 중... (총 {total_pdf_pages}페이지)", expanded=True) as pdf_status:
         pdf_step_txt = st.empty()
@@ -1452,9 +1452,6 @@ def _get_or_build_pdf_with_progress(
             state="complete",
             expanded=False,
         )
-
-    cache_dict.clear()
-    cache_dict[sig_key] = pdf_bytes
     return pdf_bytes
 
 
@@ -1532,6 +1529,8 @@ def render():
         st.session_state["top_buys_file_store"] = {}
     if "top_buys_uploader_gen" not in st.session_state:
         st.session_state["top_buys_uploader_gen"] = 0
+    if "top_buys_generated_bundle" not in st.session_state:
+        st.session_state["top_buys_generated_bundle"] = None
 
     st.markdown(f"## 📊 {MENU_NAME}")
 
@@ -1611,7 +1610,7 @@ def render():
         st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
         if st.button("🗑️ 업로드 초기화", use_container_width=True, key="clear_top_buys_files"):
             st.session_state["top_buys_file_store"] = {}
-            st.session_state["top_buys_pdf_ready_store"] = {}
+            st.session_state["top_buys_generated_bundle"] = None
             st.session_state["top_buys_uploader_gen"] += 1
             st.rerun()
 
@@ -1623,6 +1622,7 @@ def render():
                 st.session_state["top_buys_file_store"][fname] = f_item.getvalue()
                 added_any = True
         if added_any:
+            st.session_state["top_buys_generated_bundle"] = None
             st.session_state["top_buys_uploader_gen"] += 1
             st.rerun()
 
@@ -1695,14 +1695,15 @@ def render():
 
     sliced_result_df = full_result_df.head(display_limit).reset_index(drop=True)
     xlsx_bytes = _export_grouped_header_xlsx(sliced_result_df, mode=mode)
+    sector_stats_str = _format_sector_stats_summary(sliced_result_df)
 
-    col_info, col_btn = st.columns([6, 4])
+    col_info, col_btn = st.columns([6.5, 3.5])
     with col_info:
-        top_name = sliced_result_df.iloc[0][("종목 기본정보", "종목명")]
         st.metric(
-            f"표시 종목 수 (전체 {len(full_result_df):,}개 중) / {sort_investor}({sort_metric}) 1위",
-            f"{len(sliced_result_df):,}개 / {top_name}",
+            f"표시 종목 수 (전체 {len(full_result_df):,}개 중) / 업종별 통계(종목 수)",
+            f"{len(sliced_result_df):,}개",
         )
+        st.caption(f"**업종별 통계:** {sector_stats_str}")
     with col_btn:
         st.download_button(
             label=f"📥 {xlsx_filename} 다운로드 ({len(sliced_result_df):,}개)",
@@ -1719,20 +1720,10 @@ def render():
     st.dataframe(display_df, use_container_width=True, height=520)
 
     # ==========================================================================
-    # 하단: 화면에 표시된 기업들의 13_RS.py 기준 차트 및 PDF 다운로드
+    # 하단: 버튼 클릭 시에만 작동하는 13_RS.py 기준 차트 및 PDF 생성/다운로드
     # ==========================================================================
     st.markdown("---")
     st.markdown(f"### 📈 화면 결과 기업 상대강도(Mansfield RS) & 4단계 차트 ({len(sliced_result_df):,}개 종목)")
-
-    col_tf, col_pdf_box = st.columns([3.5, 6.5])
-    with col_tf:
-        chart_timeframe = st.radio(
-            "차트 및 PDF 주기 선택 (13_RS 기준)",
-            options=["일봉", "주봉"],
-            index=0,
-            horizontal=True,
-            key="top_buys_rs_timeframe_radio",
-        )
 
     target_stocks: list[tuple[str, str, str]] = []
     for _, r in sliced_result_df.iterrows():
@@ -1741,7 +1732,108 @@ def render():
         c_mkt = market_map.get(c_code, "KRX")
         target_stocks.append((c_code, c_name, c_mkt))
 
-    rs_items, failed_rs = _build_rs_chart_items(target_stocks, timeframe=chart_timeframe)
+    current_sig = (
+        mode,
+        sort_investor,
+        sort_metric,
+        run_date_str,
+        tuple(target_stocks),
+    )
+
+    col_tf, col_gen_btn, col_pdf_box = st.columns([3.0, 3.0, 4.0])
+    with col_tf:
+        chart_timeframe = st.radio(
+            "차트 및 PDF 주기 선택 (13_RS 기준)",
+            options=["일봉", "주봉"],
+            index=0,
+            horizontal=True,
+            key="top_buys_rs_timeframe_radio",
+        )
+    with col_gen_btn:
+        st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
+        generate_clicked = st.button(
+            "🚀 차트 및 PDF 생성",
+            use_container_width=True,
+            type="primary",
+            key="generate_top_buys_rs_bundle_btn",
+        )
+
+    if generate_clicked:
+        rs_items, failed_rs = _build_rs_chart_items(target_stocks, timeframe=chart_timeframe)
+        report_header_title = (
+            f"투자자별 매수상위 ({sort_investor} 기준)"
+            if mode == "매수상위"
+            else f"투자자별 순매수상위 ({sort_investor} 기준)"
+        )
+        serializable_for_pdf = [
+            {
+                "timeframe": it["timeframe"],
+                "ma_label": it["ma_label"],
+                "code": it["code"],
+                "name": it["name"],
+                "market": it["market"],
+                "benchmark": it["benchmark"],
+                "stage": it["stage"],
+                "stage_order": it["stage_order"],
+                "curr_price": it["curr_price"],
+                "curr_ma": it["curr_ma"],
+                "curr_rs": it["curr_rs"],
+                "dist_pct": it["dist_pct"],
+                "is_breakout": it["is_breakout"],
+                "latest_breakout_date_str": it.get("latest_breakout_date_str"),
+                "latest_breakout_price": it.get("latest_breakout_price"),
+                "vol_ratio_4p": it["vol_ratio_4p"],
+                "dates": [d.strftime("%Y-%m-%d") for d in it["series_close"].index],
+                "closes": it["series_close"].tolist(),
+                "vols": it["series_vol"].tolist(),
+                "vol_ma4": [float(v) if pd.notna(v) else 0.0 for v in it["series_vol_ma4"].tolist()],
+                "ma": it["series_ma"].tolist(),
+                "stages": it["stage_series"].tolist(),
+                "rs": [float(v) if pd.notna(v) else 0.0 for v in it["rs"].tolist()],
+            }
+            for it in rs_items
+        ]
+        pdf_bytes = (
+            _build_pdf_with_progress(
+                items_serializable=serializable_for_pdf,
+                run_date_str=run_date_str,
+                timeframe=chart_timeframe,
+                report_header_title=report_header_title,
+                pdf_filename=pdf_filename,
+            )
+            if serializable_for_pdf
+            else b""
+        )
+        st.session_state["top_buys_generated_bundle"] = {
+            "sig": (*current_sig, chart_timeframe),
+            "rs_items": rs_items,
+            "failed_rs": failed_rs,
+            "pdf_bytes": pdf_bytes,
+            "pdf_filename": pdf_filename,
+        }
+
+    bundle = st.session_state.get("top_buys_generated_bundle")
+    is_bundle_valid = (
+        isinstance(bundle, dict)
+        and bundle.get("sig") == (*current_sig, chart_timeframe)
+    )
+
+    if not is_bundle_valid:
+        with col_pdf_box:
+            st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
+            st.button(
+                f"📥 PDF 다운로드 ({pdf_filename})",
+                disabled=True,
+                use_container_width=True,
+                key="download_top_buys_rs_pdf_disabled",
+            )
+        st.info("상위 조건과 주기를 확인한 뒤 **'🚀 차트 및 PDF 생성'** 버튼을 누르면 차트 분석과 PDF가 생성됩니다.")
+        return
+
+    rs_items: list[dict] = bundle.get("rs_items", [])
+    failed_rs: list[str] = bundle.get("failed_rs", [])
+    pdf_bytes: bytes = bundle.get("pdf_bytes", b"")
+    saved_pdf_filename: str = bundle.get("pdf_filename", pdf_filename)
 
     if failed_rs:
         st.warning(
@@ -1753,54 +1845,12 @@ def render():
         st.info("차트를 표시할 수 있는 유효한 주가 데이터가 없습니다.")
         return
 
-    report_header_title = (
-        f"투자자별 매수상위 ({sort_investor} 기준)"
-        if mode == "매수상위"
-        else f"투자자별 순매수상위 ({sort_investor} 기준)"
-    )
-
-    serializable_for_pdf = [
-        {
-            "timeframe": it["timeframe"],
-            "ma_label": it["ma_label"],
-            "code": it["code"],
-            "name": it["name"],
-            "market": it["market"],
-            "benchmark": it["benchmark"],
-            "stage": it["stage"],
-            "stage_order": it["stage_order"],
-            "curr_price": it["curr_price"],
-            "curr_ma": it["curr_ma"],
-            "curr_rs": it["curr_rs"],
-            "dist_pct": it["dist_pct"],
-            "is_breakout": it["is_breakout"],
-            "latest_breakout_date_str": it.get("latest_breakout_date_str"),
-            "latest_breakout_price": it.get("latest_breakout_price"),
-            "vol_ratio_4p": it["vol_ratio_4p"],
-            "dates": [d.strftime("%Y-%m-%d") for d in it["series_close"].index],
-            "closes": it["series_close"].tolist(),
-            "vols": it["series_vol"].tolist(),
-            "vol_ma4": [float(v) if pd.notna(v) else 0.0 for v in it["series_vol_ma4"].tolist()],
-            "ma": it["series_ma"].tolist(),
-            "stages": it["stage_series"].tolist(),
-            "rs": [float(v) if pd.notna(v) else 0.0 for v in it["rs"].tolist()],
-        }
-        for it in rs_items
-    ]
-
-    pdf_bytes = _get_or_build_pdf_with_progress(
-        items_serializable=serializable_for_pdf,
-        run_date_str=run_date_str,
-        timeframe=chart_timeframe,
-        report_header_title=report_header_title,
-        pdf_filename=pdf_filename,
-    )
-
     with col_pdf_box:
+        st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
         st.download_button(
-            label=f"📥 PDF 다운로드 ({pdf_filename} · {len(rs_items):,}개 기업)",
+            label=f"📥 PDF 다운로드 ({saved_pdf_filename} · {len(rs_items):,}개 기업)",
             data=pdf_bytes,
-            file_name=pdf_filename,
+            file_name=saved_pdf_filename,
             mime="application/pdf",
             use_container_width=True,
             type="primary",
