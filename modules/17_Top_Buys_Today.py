@@ -20,6 +20,7 @@ INVESTOR_FILE_SPECS: list[tuple[str, str]] = [
     ("2011", "연기금"),
     ("2104", "외국인"),
 ]
+INVESTOR_ORDER: list[str] = ["금융투자", "투신", "사모", "연기금", "외국인"]
 MARKET_CAP_CODE = "2209"
 
 
@@ -183,27 +184,48 @@ def _classify_uploaded_files(uploaded_files: list) -> tuple[dict[str, object], o
     return investor_files, mcap_file, all_stocks_file, unmatched
 
 
-def _build_result_dataframe(
+def _compute_desc_rank(values: pd.Series) -> pd.Series:
+    """
+    내림차순 순위(1, 2, 3...) 계산.
+    값이 0 이하이거나 결측(NaN)인 항목은 유효 순위 뒤쪽(최하위 동일 순위)으로 배정.
+    """
+    s = pd.to_numeric(values, errors="coerce")
+    valid_mask = s.notna() & (s > 0)
+    ranks = pd.Series(np.nan, index=s.index, dtype=float)
+    if valid_mask.any():
+        ranks.loc[valid_mask] = s.loc[valid_mask].rank(ascending=False, method="min")
+        max_valid_rank = int(ranks.loc[valid_mask].max())
+        ranks.loc[~valid_mask] = max_valid_rank + 1
+    else:
+        ranks[:] = 1
+    return ranks.astype(int)
+
+
+def _build_rank_dataframe(
     investor_dfs: dict[str, pd.DataFrame],
     mcap_df: pd.DataFrame | None,
     all_stocks_df: pd.DataFrame | None,
     mode: str,
+    sort_investor: str,
+    sort_metric: str,
     unit_divisor: float = 100_000_000.0,
 ) -> pd.DataFrame:
     """
-    선택된 모드('매수상위' -> G열 거래대금_매수 / '순매수상위' -> H열 거래대금_순매수)에 따라
-    5개 투자자 데이터, 전종목시세(M열 시가총액), 전종목(C열 시장구분, D열 섹터->업종)을 병합
+    1. 종목 기본정보: 종목코드, 종목명, 업종, 시가총액(억원)
+    2. 시가총액 대비 (순)매수 순위: 금융투자, 투신, 사모, 연기금, 외국인
+    3. (순)매수대금 순위: 금융투자, 투신, 사모, 연기금, 외국인
+    선택된 투자자 및 순위 기준 오름차순(1위부터) 정렬
     """
     value_col = "거래대금_매수" if mode == "매수상위" else "거래대금_순매수"
-    metric_label = "매수" if mode == "매수상위" else "순매수"
-    investor_names = [inv for _, inv in INVESTOR_FILE_SPECS]
+    mcap_rank_group = "시가총액 대비 매수 순위" if mode == "매수상위" else "시가총액 대비 순매수 순위"
+    amt_rank_group = "매수대금 순위" if mode == "매수상위" else "순매수대금 순위"
 
     merged: pd.DataFrame | None = None
-    for inv in investor_names:
+    for inv in INVESTOR_ORDER:
         sub = investor_dfs.get(inv)
         if sub is None or sub.empty:
             continue
-        slim = sub[["종목코드", "종목명", value_col]].rename(columns={value_col: f"{inv}_{value_col}"})
+        slim = sub[["종목코드", "종목명", value_col]].rename(columns={value_col: f"{inv}_val"})
         if merged is None:
             merged = slim.copy()
         else:
@@ -215,8 +237,8 @@ def _build_result_dataframe(
     if merged is None or merged.empty:
         return pd.DataFrame()
 
-    for inv in investor_names:
-        c_name = f"{inv}_{value_col}"
+    for inv in INVESTOR_ORDER:
+        c_name = f"{inv}_val"
         if c_name not in merged.columns:
             merged[c_name] = 0.0
         else:
@@ -230,10 +252,8 @@ def _build_result_dataframe(
             .replace("", np.nan)
             .fillna(merged["전종목_종목명"])
         )
-        merged["시장구분"] = merged["시장구분"].fillna("")
         merged["업종"] = merged["업종"].fillna("")
     else:
-        merged["시장구분"] = ""
         merged["업종"] = ""
 
     if mcap_df is not None and not mcap_df.empty:
@@ -250,97 +270,160 @@ def _build_result_dataframe(
         merged["종목명"] = merged["종목명"].fillna("").replace("", np.nan).fillna(merged["종목코드"])
         merged["시가총액"] = 0.0
 
-    inv_raw_cols = [f"{inv}_{value_col}" for inv in investor_names]
-    merged["합계_원"] = merged[inv_raw_cols].sum(axis=1)
-    merged["기관합계_원"] = merged[[f"{inv}_{value_col}" for inv in ["금융투자", "투신", "사모", "연기금"]]].sum(axis=1)
+    # 2단 MultiIndex 컬럼 구성
+    col_tuples: list[tuple[str, str]] = [
+        ("종목 기본정보", "종목코드"),
+        ("종목 기본정보", "종목명"),
+        ("종목 기본정보", "업종"),
+        ("종목 기본정보", "시가총액(억원)"),
+    ]
+    for inv in INVESTOR_ORDER:
+        col_tuples.append((mcap_rank_group, inv))
+    for inv in INVESTOR_ORDER:
+        col_tuples.append((amt_rank_group, inv))
 
-    res = pd.DataFrame()
-    res["순위"] = 0
-    res["종목코드"] = merged["종목코드"]
-    res["종목명"] = merged["종목명"]
-    res["시장구분"] = merged["시장구분"]
-    res["업종"] = merged["업종"]
-    res["시가총액(억원)"] = (merged["시가총액"] / unit_divisor).round(1)
-    res[f"합계_{metric_label}(억원)"] = (merged["합계_원"] / unit_divisor).round(2)
-    res[f"기관합계_{metric_label}(억원)"] = (merged["기관합계_원"] / unit_divisor).round(2)
+    res = pd.DataFrame(index=merged.index)
+    res[("종목 기본정보", "종목코드")] = merged["종목코드"]
+    res[("종목 기본정보", "종목명")] = merged["종목명"]
+    res[("종목 기본정보", "업종")] = merged["업종"]
+    res[("종목 기본정보", "시가총액(억원)")] = (merged["시가총액"] / unit_divisor).round(0).astype(int)
 
-    for inv in investor_names:
-        res[f"{inv}_{metric_label}(억원)"] = (merged[f"{inv}_{value_col}"] / unit_divisor).round(2)
+    # 1) 시가총액 대비 (순)매수 순위 (투자자별)
+    for inv in INVESTOR_ORDER:
+        ratio_s = np.where(
+            merged["시가총액"] > 0,
+            merged[f"{inv}_val"] / merged["시가총액"],
+            np.nan,
+        )
+        res[(mcap_rank_group, inv)] = _compute_desc_rank(pd.Series(ratio_s, index=merged.index))
 
-    res[f"시총대비_{metric_label}(%)"] = np.where(
-        merged["시가총액"] > 0,
-        (merged["합계_원"] / merged["시가총액"] * 100.0).round(3),
-        0.0,
-    )
+    # 2) (순)매수대금 순위 (투자자별)
+    for inv in INVESTOR_ORDER:
+        res[(amt_rank_group, inv)] = _compute_desc_rank(merged[f"{inv}_val"])
 
-    sort_col = f"합계_{metric_label}(억원)"
-    res = res.sort_values(by=[sort_col, f"시총대비_{metric_label}(%)"], ascending=[False, False]).reset_index(drop=True)
-    res["순위"] = np.arange(1, len(res) + 1)
+    res.columns = pd.MultiIndex.from_tuples(col_tuples)
+
+    # 선택된 투자자 및 기준 지표로 오름차순 정렬 (1위 -> 2위 -> 3위...)
+    primary_group = amt_rank_group if sort_metric == "대금 순위" else mcap_rank_group
+    secondary_group = mcap_rank_group if sort_metric == "대금 순위" else amt_rank_group
+
+    res = res.sort_values(
+        by=[
+            (primary_group, sort_investor),
+            (secondary_group, sort_investor),
+            ("종목 기본정보", "시가총액(억원)"),
+        ],
+        ascending=[True, True, False],
+    ).reset_index(drop=True)
+
     return res
 
 
-def _to_formatted_xlsx_bytes(df: pd.DataFrame, sheet_name: str = "투자자별_순매수상위") -> bytes:
-    """결과 DataFrame을 서식이 적용된 XLSX 바이트로 변환"""
+def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
+    """
+    첨부 이미지와 동일한 2단 병합 헤더 구조로 엑셀 파일 생성:
+    1행: [종목 기본정보 (A1:D1)] | [시가총액 대비 (순)매수 순위 (E1:I1)] | [(순)매수대금 순위 (J1:N1)]
+    2행: 종목코드 | 종목명 | 업종 | 시가총액(억원) | 금융투자 | 투신 | 사모 | 연기금 | 외국인 | 금융투자 | 투신 | 사모 | 연기금 | 외국인
+    """
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = sheet_name[:31]
-    ws.freeze_panes = "A2"
+    ws.title = "투자자별_순매수상위" if mode == "순매수상위" else "투자자별_매수상위"
+    ws.freeze_panes = "E3"
 
-    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
-    header_font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
-    body_font = Font(name="맑은 고딕", size=10, color="111827")
-    pos_font = Font(name="맑은 고딕", size=10, bold=True, color="B91C1C")
-    neg_font = Font(name="맑은 고딕", size=10, color="1D4ED8")
-    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    mcap_rank_group = "시가총액 대비 매수 순위" if mode == "매수상위" else "시가총액 대비 순매수 순위"
+    amt_rank_group = "매수대금 순위" if mode == "매수상위" else "순매수대금 순위"
+
+    # 1행 그룹 병합 및 스타일
+    group_specs = [
+        (1, 4, "종목 기본정보", "164E63"),
+        (5, 9, mcap_rank_group, "0F766E"),
+        (10, 14, amt_rank_group, "15803D"),
+    ]
     thin_side = Side(border_style="thin", color="CBD5E1")
-    border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    med_divider = Side(border_style="medium", color="475569")
+    border_std = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
-    headers = list(df.columns)
-    ws.append(headers)
     ws.row_dimensions[1].height = 24
-    for col_idx in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-        cell.border = border
+    for start_col, end_col, title_text, hex_bg in group_specs:
+        ws.merge_cells(start_row=1, start_column=start_col, end_row=1, end_column=end_col)
+        fill = PatternFill(start_color=hex_bg, end_color=hex_bg, fill_type="solid")
+        font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
+        for c_idx in range(start_col, end_col + 1):
+            cell = ws.cell(row=1, column=c_idx)
+            if c_idx == start_col:
+                cell.value = title_text
+            cell.fill = fill
+            cell.font = font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = Border(
+                left=med_divider if c_idx in {5, 10} else thin_side,
+                right=thin_side,
+                top=thin_side,
+                bottom=thin_side,
+            )
 
-    for row_idx, row_vals in enumerate(df.itertuples(index=False), start=2):
-        ws.append(list(row_vals))
-        ws.row_dimensions[row_idx].height = 20
-        for col_idx, (col_name, val) in enumerate(zip(headers, row_vals), start=1):
-            cell = ws.cell(row=row_idx, column=col_idx)
+    # 2행 세부 컬럼 헤더
+    sub_headers = [col_tuple[1] for col_tuple in df.columns]
+    ws.row_dimensions[2].height = 22
+    for c_idx, h_text in enumerate(sub_headers, start=1):
+        cell = ws.cell(row=2, column=c_idx, value=h_text)
+        bg_hex = "1E293B" if c_idx <= 9 else "1D4ED8"
+        cell.fill = PatternFill(start_color=bg_hex, end_color=bg_hex, fill_type="solid")
+        cell.font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = Border(
+            left=med_divider if c_idx in {5, 10} else thin_side,
+            right=thin_side,
+            top=thin_side,
+            bottom=med_divider,
+        )
+
+    # 데이터 행
+    body_font = Font(name="맑은 고딕", size=10, color="111827")
+    top_rank_fill = PatternFill(start_color="FEF9C3", end_color="FEF9C3", fill_type="solid")
+    top_rank_font = Font(name="맑은 고딕", size=10, bold=True, color="B91C1C")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+
+    for r_offset, row_vals in enumerate(df.itertuples(index=False), start=3):
+        ws.row_dimensions[r_offset].height = 20
+        for c_idx, val in enumerate(row_vals, start=1):
+            cell = ws.cell(row=r_offset, column=c_idx, value=val)
             cell.font = body_font
-            cell.border = border
-            if row_idx % 2 == 1:
+            if r_offset % 2 == 0:
                 cell.fill = zebra_fill
 
-            if col_name in {"순위", "종목코드", "시장구분"}:
+            cell.border = Border(
+                left=med_divider if c_idx in {5, 10} else thin_side,
+                right=thin_side,
+                top=thin_side,
+                bottom=thin_side,
+            )
+
+            if c_idx == 1:
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-                if col_name == "순위":
-                    cell.number_format = "#,##0"
-            elif col_name in {"종목명", "업종"}:
+                cell.number_format = "@"
+            elif c_idx in {2, 3}:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
-            else:
+            elif c_idx == 4:
                 cell.alignment = Alignment(horizontal="right", vertical="center")
-                if "(%)" in col_name:
-                    cell.number_format = "0.000"
-                elif "시가총액" in col_name:
-                    cell.number_format = "#,##0.0"
-                else:
-                    cell.number_format = "#,##0.00"
+                cell.number_format = "#,##0"
+            else:
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.number_format = "#,##0"
+                if isinstance(val, (int, float)) and 1 <= val <= 10:
+                    cell.fill = top_rank_fill
+                    cell.font = top_rank_font
 
-                if isinstance(val, (int, float)) and ("매수" in col_name or "순매수" in col_name):
-                    if val > 0:
-                        cell.font = pos_font
-                    elif val < 0:
-                        cell.font = neg_font
-
-    for col_idx, col_name in enumerate(headers, start=1):
-        col_letter = get_column_letter(col_idx)
-        sample_vals = [str(col_name)] + [str(v) for v in df[col_name].head(100).tolist()]
-        max_len = max(len(s) for s in sample_vals)
-        ws.column_dimensions[col_letter].width = min(34, max(11, int(max_len * 1.35) + 3))
+    # 열 너비 조정
+    col_widths = {
+        1: 12,
+        2: 20,
+        3: 18,
+        4: 15,
+    }
+    for c_idx in range(1, len(sub_headers) + 1):
+        col_letter = get_column_letter(c_idx)
+        ws.column_dimensions[col_letter].width = col_widths.get(c_idx, 11)
 
     buf = BytesIO()
     wb.save(buf)
@@ -354,13 +437,31 @@ def render():
 
     st.markdown(f"## 📊 {MENU_NAME}")
 
-    mode = st.radio(
-        "집계 기준 선택",
-        options=["매수상위", "순매수상위"],
-        index=0,
-        horizontal=True,
-        key="top_buys_mode_radio",
-    )
+    col_m1, col_m2, col_m3 = st.columns([3.2, 3.8, 3.0])
+    with col_m1:
+        mode = st.radio(
+            "1️⃣ 집계 기준 선택",
+            options=["매수상위", "순매수상위"],
+            index=0,
+            horizontal=True,
+            key="top_buys_mode_radio",
+        )
+    with col_m2:
+        sort_investor = st.radio(
+            "2️⃣ 정렬 기준 투자자 (오름차순)",
+            options=INVESTOR_ORDER,
+            index=0,
+            horizontal=True,
+            key="top_buys_sort_investor_radio",
+        )
+    with col_m3:
+        sort_metric = st.radio(
+            "3️⃣ 정렬 순위 기준",
+            options=["대금 순위", "시가총액 대비 순위"],
+            index=0,
+            horizontal=True,
+            key="top_buys_sort_metric_radio",
+        )
 
     col_name_used = "G열 (거래대금_매수)" if mode == "매수상위" else "H열 (거래대금_순매수)"
     output_filename = (
@@ -370,11 +471,12 @@ def render():
     )
 
     st.caption(
-        f"선택 기준: **{mode}** → 투자자 5개 엑셀의 **{col_name_used}** 사용 | "
+        f"집계 기준: **{mode}** ({col_name_used}) | "
+        f"정렬 기준: **{sort_investor} · {sort_metric} 오름차순(1위→)** | "
         f"다운로드 파일명: **`{output_filename}`**"
     )
 
-    with st.expander("📁 업로드 파일 구조 안내", expanded=True):
+    with st.expander("📁 업로드 파일 구조 안내", expanded=False):
         st.markdown(
             """
             * **금융투자**: `data_1828_날짜.XLSX` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
@@ -395,7 +497,7 @@ def render():
     )
 
     if not uploaded_files:
-        st.info("엑셀 파일들을 업로드하면 자동으로 분류 및 집계 후 다운로드 버튼을 제공합니다.")
+        st.info("엑셀 파일들을 업로드하면 투자자별 시가총액 대비 순위 및 (순)매수대금 순위를 계산하고 다운로드 버튼을 표시합니다.")
         return
 
     investor_files, mcap_file, all_stocks_file, unmatched = _classify_uploaded_files(uploaded_files)
@@ -444,23 +546,28 @@ def render():
         st.error(f"엑셀 처리 중 오류가 발생했습니다: {exc}")
         return
 
-    result_df = _build_result_dataframe(
+    result_df = _build_rank_dataframe(
         investor_dfs=investor_dfs,
         mcap_df=mcap_df,
         all_stocks_df=all_stocks_df,
         mode=mode,
+        sort_investor=sort_investor,
+        sort_metric=sort_metric,
     )
 
     if result_df.empty:
         st.error("집계할 유효한 데이터가 없습니다.")
         return
 
-    xlsx_bytes = _to_formatted_xlsx_bytes(result_df, sheet_name="투자자별_순매수상위")
+    xlsx_bytes = _export_grouped_header_xlsx(result_df, mode=mode)
 
     col_info, col_btn = st.columns([6, 4])
     with col_info:
-        top_name = result_df.iloc[0]["종목명"]
-        st.metric("집계 종목 수 / 1위 종목", f"{len(result_df):,}개 / {top_name}")
+        top_name = result_df.iloc[0][("종목 기본정보", "종목명")]
+        st.metric(
+            f"집계 종목 수 / {sort_investor}({sort_metric}) 1위",
+            f"{len(result_df):,}개 / {top_name}",
+        )
     with col_btn:
         st.download_button(
             label=f"📥 {output_filename} 다운로드",
@@ -472,4 +579,7 @@ def render():
             key="download_top_buys_today_xlsx",
         )
 
-    st.dataframe(result_df, use_container_width=True, hide_index=True, height=620)
+    # 화면 미리보기용 DataFrame (MultiIndex 컬럼 그대로 2단 헤더 표시)
+    display_df = result_df.copy()
+    display_df[("종목 기본정보", "시가총액(억원)")] = display_df[("종목 기본정보", "시가총액(억원)")].map(lambda x: f"{x:,}")
+    st.dataframe(display_df, use_container_width=True, height=640)
