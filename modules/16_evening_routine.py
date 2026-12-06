@@ -1261,7 +1261,7 @@ def _render_13rs_stocks_and_pdf(
     st.markdown("---")
     st.markdown(f"### {section_title} ({len(stock_items):,}개 종목)")
     if not stock_items:
-        st.info("체크박스로 선택된 항목이 없습니다. 위에서 체크박스를 선택해 주세요.")
+        st.info("체크박스로 선택된 항목이 없습니다. 위에서 체크박스를 선택한 뒤 생성 버튼을 눌러주세요.")
         return
 
     col_tf_sel, _ = st.columns([3.5, 6.5])
@@ -1622,6 +1622,7 @@ def render():
         if st.button("🔄 캐시 새로고침", use_container_width=True, key="refresh_evening_routine"):
             st.cache_data.clear()
             st.session_state.pop("routine_batch_cache", None)
+            st.session_state.pop("routine_tab3_generated_bundle", None)
             st.rerun()
 
     uploaded_file = st.file_uploader(
@@ -1632,6 +1633,7 @@ def render():
 
     if uploaded_file is None:
         st.session_state.pop("routine_batch_cache", None)
+        st.session_state.pop("routine_tab3_generated_bundle", None)
         st.info(
             "상장기업 목록 엑셀 파일을 업로드하면 **업로드된 전체 종목**을 대상으로 "
             "**1. 시장 확인 → 2. 섹터 확인 → 3. 관심 종목 추리기 → 4. 장 마감 요약** 순서로 점검합니다. "
@@ -1660,6 +1662,7 @@ def render():
             "analyzed_items": analyzed_items,
             "failed_codes": failed_codes,
         }
+        st.session_state.pop("routine_tab3_generated_bundle", None)
 
     total_n = len(universe_df)
     st.caption(f"업로드 종목: **{total_n:,}개** | 분석 완료: **{len(analyzed_items):,}개**")
@@ -1683,12 +1686,22 @@ def render():
         key="download_evening_routine_xlsx",
     )
 
-    tab1, tab2, tab3, tab4 = st.tabs([
+    tab_options = [
         "1️⃣ 시장 확인",
         "2️⃣ 섹터 확인",
         "3️⃣ 관심 종목 추리기",
         "4️⃣ 장 마감 요약",
-    ])
+    ]
+    if "routine_active_tab" not in st.session_state or st.session_state["routine_active_tab"] not in tab_options:
+        st.session_state["routine_active_tab"] = tab_options[0]
+
+    active_tab = st.radio(
+        "점검 단계 탭 선택",
+        options=tab_options,
+        key="routine_active_tab",
+        horizontal=True,
+        label_visibility="collapsed",
+    )
 
     total_valid = len(analyzed_items)
     s1_count = sum(1 for x in analyzed_items if x["stage"] == STAGE_1)
@@ -1705,7 +1718,7 @@ def render():
         sector_groups.setdefault(it["sector"], []).append(it)
 
     # --- 1단계: 시장 확인 ---
-    with tab1:
+    if active_tab == "1️⃣ 시장 확인":
         if stage2_ratio >= 35.0:
             regime_msg = "강세장 우위 — 주도 섹터의 돌파·눌림목 셋업에 적극 대응 가능"
         elif stage2_ratio >= 18.0:
@@ -1730,7 +1743,7 @@ def render():
         st.dataframe(stage_dist_df, use_container_width=True, hide_index=True)
 
     # --- 2단계: 섹터 확인 ---
-    with tab2:
+    elif active_tab == "2️⃣ 섹터 확인":
         kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
         quad_map = _compute_sector_quadrant_map(sector_groups, kospi_daily, kosdaq_daily)
 
@@ -1840,7 +1853,7 @@ def render():
             st.caption("자금 유입 상위 섹터 데이터가 없습니다.")
 
     # --- 3단계: 관심 종목 추리기 ---
-    with tab3:
+    elif active_tab == "3️⃣ 관심 종목 추리기":
         sec_filter_opts = ["전체 섹터"] + sorted(list(sector_groups.keys()))
         col_f1, col_f2 = st.columns([4, 6])
         with col_f1:
@@ -1889,21 +1902,46 @@ def render():
             checked_codes_t3 = set(edited_cand_df.loc[edited_cand_df["선택"] == True, "종목코드"].astype(str).tolist())
             selected_cand_items = [it for it in cand_items if it["code"] in checked_codes_t3]
 
-            if selected_cand_items:
-                _render_13rs_stocks_and_pdf(
-                    stock_items=selected_cand_items,
-                    section_title="선택된 관심 종목 후보 차트",
-                    pdf_base_name="관심종목후보",
-                    pdf_report_title="관심 종목 후보 4단계 & Mansfield RS 리포트",
-                    run_date_str=run_date_str,
-                    file_date_str=file_date_str,
-                    key_prefix="routine_tab3_sel",
+            col_gen_info, col_gen_btn = st.columns([6.8, 3.2])
+            with col_gen_info:
+                st.caption(
+                    f"현재 체크된 종목: **{len(selected_cand_items):,}개** — "
+                    "체크 후 오른쪽 **'🚀 선택 종목 차트 생성'** 버튼을 클릭해야 차트가 생성됩니다."
                 )
+            with col_gen_btn:
+                gen_chart_clicked = st.button(
+                    "🚀 선택 종목 차트 생성",
+                    use_container_width=True,
+                    type="primary",
+                    key="routine_tab3_generate_charts_btn",
+                )
+
+            if gen_chart_clicked:
+                st.session_state["routine_tab3_generated_bundle"] = {
+                    "items": selected_cand_items,
+                    "codes": [it["code"] for it in selected_cand_items],
+                }
+
+            generated_bundle = st.session_state.get("routine_tab3_generated_bundle")
+            if isinstance(generated_bundle, dict) and "items" in generated_bundle:
+                gen_items = generated_bundle["items"]
+                if gen_items:
+                    _render_13rs_stocks_and_pdf(
+                        stock_items=gen_items,
+                        section_title="생성된 관심 종목 차트",
+                        pdf_base_name="관심종목후보",
+                        pdf_report_title="관심 종목 후보 4단계 & Mansfield RS 리포트",
+                        run_date_str=run_date_str,
+                        file_date_str=file_date_str,
+                        key_prefix="routine_tab3_sel",
+                    )
+                else:
+                    st.info("선택된 종목이 없는 상태에서 차트 생성을 눌렀습니다. 1개 이상 체크한 뒤 다시 눌러주세요.")
             else:
-                st.caption("관심 종목 후보 표에서 `선택` 체크박스를 체크하면 차트와 PDF 다운로드가 표시됩니다.")
+                st.caption("체크박스를 선택한 뒤 **'🚀 선택 종목 차트 생성'** 버튼을 누르면 차트와 PDF 다운로드가 표시됩니다.")
 
     # --- 4단계: 오늘의 주요 변화 요약 ---
-    with tab4:
+    elif active_tab == "4️⃣ 장 마감 요약":
         entered_s2 = [it for it in analyzed_items if it["entered_stage2"]]
         exited_s2 = [it for it in analyzed_items if it["exited_stage2_bad"]]
 
