@@ -82,6 +82,14 @@ SECTOR_KEYWORDS: list[tuple[str, list[str]]] = [
 ]
 
 
+def _build_fnguide_url(code: str) -> str:
+    """종목코드 기준 FnGuide 기업정보 URL 생성"""
+    clean_code = "".join(ch for ch in str(code or "").strip().split(".")[0] if ch.isalnum())
+    if clean_code.isdigit():
+        clean_code = clean_code.zfill(6)
+    return f"https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={clean_code}"
+
+
 def _sanitize_filename_part(text: str) -> str:
     """파일명에 사용할 수 없는 문자를 안전하게 치환"""
     cleaned = "".join(
@@ -1248,12 +1256,13 @@ def _render_stable_checkbox_table_fragment(
     state_key: str,
     editor_key: str,
     bulk_version_key: str,
-    info_label: str = "체크된 종목",
+    info_label: str = "체크된 항목",
+    column_config: dict | None = None,
 ) -> None:
     """
     @st.fragment로 격리된 안정형 체크박스 테이블:
     - 체크박스 클릭 시 전체 앱이나 주변 영역을 다시 그리지 않음
-    - data_editor에 매번 새 DataFrame을 넘기지 않아 깜빡임을 최소화
+    - 가로 스크롤이 생기지 않도록 column_config로 폭 및 말줄임/툴팁(help) 제어
     """
     if df.empty:
         st.session_state[state_key] = []
@@ -1285,14 +1294,18 @@ def _render_stable_checkbox_table_fragment(
     init_df = df.copy()
     init_df["선택"] = list(st.session_state[state_key])
 
+    merged_col_config = {
+        "선택": st.column_config.CheckboxColumn("선택", default=False, width="small"),
+    }
+    if column_config:
+        merged_col_config.update(column_config)
+
     st.data_editor(
         init_df,
         use_container_width=True,
         hide_index=True,
         disabled=disabled_cols,
-        column_config={
-            "선택": st.column_config.CheckboxColumn("선택", default=False),
-        },
+        column_config=merged_col_config,
         key=active_editor_key,
     )
 
@@ -1686,6 +1699,7 @@ def _build_excel_report_bytes(analyzed_items: list[dict], run_date_str: str) -> 
             "기준일": run_date_str,
             "종목코드": it["code"],
             "종목명": it["name"],
+            "FnGuide_URL": _build_fnguide_url(it["code"]),
             "시장구분": it["market"],
             "섹터": it["sector"],
             "현재단계": it["stage"],
@@ -1863,29 +1877,39 @@ def render():
             sector_rows.append({
                 "선택": False,
                 "섹터": sec_name,
-                "RRG사분면": quad_map.get(sec_name, "순환국면"),
-                "종목 수": cnt,
-                "2단계 종목 수": s2_c,
-                "2단계 비중(%)": round(s2_pct, 1),
-                "평균 Mansfield RS(%)": round(avg_mrs, 2),
-                "4주 RS 개선폭(%p)": round(avg_mrs_delta_4w, 2),
+                "사분면": quad_map.get(sec_name, "순환국면"),
+                "종목수": cnt,
+                "2단계수": s2_c,
+                "2단계(%)": round(s2_pct, 1),
+                "RS(%)": round(avg_mrs, 2),
+                "4주RS(%p)": round(avg_mrs_delta_4w, 2),
             })
 
         sec_df = pd.DataFrame(sector_rows).sort_values(
-            by=["2단계 비중(%)", "평균 Mansfield RS(%)", "4주 RS 개선폭(%p)"],
+            by=["2단계(%)", "RS(%)", "4주RS(%p)"],
             ascending=[False, False, False],
         ).reset_index(drop=True)
 
         top_sectors = sec_df.head(3)["섹터"].tolist() if not sec_df.empty else []
 
         st.markdown("### 📊 섹터 결과 테이블 (체크박스로 섹터 선택)")
+        sec_col_cfg = {
+            "섹터": st.column_config.TextColumn("섹터", width="medium", help="마우스를 올리면 전체 섹터명이 표시됩니다."),
+            "사분면": st.column_config.TextColumn("사분면", width="small", help="RRG 상대강도 사분면 (Leading / Weakening / Improving / Lagging)"),
+            "종목수": st.column_config.NumberColumn("종목수", width="small"),
+            "2단계수": st.column_config.NumberColumn("2단계수", width="small"),
+            "2단계(%)": st.column_config.NumberColumn("2단계(%)", format="%.1f%%", width="small"),
+            "RS(%)": st.column_config.NumberColumn("RS(%)", format="%+.2f%%", width="small"),
+            "4주RS(%p)": st.column_config.NumberColumn("4주RS(%p)", format="%+.2f", width="small"),
+        }
         _render_stable_checkbox_table_fragment(
             df=sec_df,
-            disabled_cols=["섹터", "RRG사분면", "종목 수", "2단계 종목 수", "2단계 비중(%)", "평균 Mansfield RS(%)", "4주 RS 개선폭(%p)"],
+            disabled_cols=["섹터", "사분면", "종목수", "2단계수", "2단계(%)", "RS(%)", "4주RS(%p)"],
             state_key="routine_tab2_sec_checks",
             editor_key="routine_tab2_sector_editor",
             bulk_version_key="routine_tab2_sec_bulk_ver",
             info_label="체크된 섹터",
+            column_config=sec_col_cfg,
         )
         checked_sec_indices = _get_checked_row_indices(
             len(sec_df),
@@ -1982,26 +2006,37 @@ def render():
             cand_df = pd.DataFrame([
                 {
                     "선택": False,
-                    "종목코드": it["code"],
+                    "코드": it["code"],
                     "종목명": it["name"],
+                    "URL": _build_fnguide_url(it["code"]),
                     "섹터": it["sector"],
-                    "현재단계": it["stage"],
-                    "단계지속(주)": it["weeks_in_stage"],
-                    "진입셋업": it["setup_tag"],
-                    "현재가(원)": f"{it['curr_price']:,.0f}",
-                    "30주선 이격(%)": f"{it['dist_ma30_pct']:+.2f}%",
-                    "20주고점 대비(%)": f"{it['dist_high_20w_pct']:+.2f}%",
-                    "Mansfield RS(%)": f"{it['curr_mrs']:+.2f}%",
+                    "단계": it["stage"][:4],
+                    "셋업": it["setup_tag"],
+                    "현재가": f"{it['curr_price']:,.0f}",
+                    "30주선(%)": f"{it['dist_ma30_pct']:+.1f}%",
+                    "RS(%)": f"{it['curr_mrs']:+.1f}%",
                 }
                 for it in cand_items
             ])
+            cand_col_cfg = {
+                "코드": st.column_config.TextColumn("코드", width="small"),
+                "종목명": st.column_config.TextColumn("종목명", width="medium", help="마우스를 올리면 전체 종목명이 표시됩니다."),
+                "URL": st.column_config.LinkColumn("FnGuide", display_text="보기", width="small", help="FnGuide 기업정보 페이지 열기"),
+                "섹터": st.column_config.TextColumn("섹터", width="small", help="마우스를 올리면 전체 섹터명이 표시됩니다."),
+                "단계": st.column_config.TextColumn("단계", width="small", help="1단계(바닥) / 2단계(상승) / 3단계(천장) / 4단계(하락)"),
+                "셋업": st.column_config.TextColumn("셋업", width="medium", help="마우스를 올리면 전체 진입셋업 구분이 표시됩니다."),
+                "현재가": st.column_config.TextColumn("현재가", width="small"),
+                "30주선(%)": st.column_config.TextColumn("30주선(%)", width="small"),
+                "RS(%)": st.column_config.TextColumn("RS(%)", width="small"),
+            }
             _render_stable_checkbox_table_fragment(
                 df=cand_df,
-                disabled_cols=["종목코드", "종목명", "섹터", "현재단계", "단계지속(주)", "진입셋업", "현재가(원)", "30주선 이격(%)", "20주고점 대비(%)", "Mansfield RS(%)"],
+                disabled_cols=["코드", "종목명", "URL", "섹터", "단계", "셋업", "현재가", "30주선(%)", "RS(%)"],
                 state_key="routine_tab3_cand_checks",
                 editor_key="routine_tab3_table_editor",
                 bulk_version_key="routine_tab3_cand_bulk_ver",
                 info_label="체크된 종목",
+                column_config=cand_col_cfg,
             )
 
             col_gen_info, col_gen_btn = st.columns([6.8, 3.2])
@@ -2068,22 +2103,31 @@ def render():
                 ent_df = pd.DataFrame([
                     {
                         "선택": False,
-                        "종목명": it["name"],
                         "코드": it["code"],
-                        "섹터": it["sector"],
-                        "직전단계": it["prev_stage"],
-                        "현재가(원)": f"{it['curr_price']:,.0f}",
-                        "Mansfield RS(%)": f"{it['curr_mrs']:+.2f}%",
+                        "종목명": it["name"],
+                        "URL": _build_fnguide_url(it["code"]),
+                        "전단계": it["prev_stage"][:4],
+                        "현재가": f"{it['curr_price']:,.0f}",
+                        "RS(%)": f"{it['curr_mrs']:+.1f}%",
                     }
                     for it in entered_s2
                 ])
+                ent_col_cfg = {
+                    "코드": st.column_config.TextColumn("코드", width="small"),
+                    "종목명": st.column_config.TextColumn("종목명", width="medium", help="마우스를 올리면 전체 종목명이 표시됩니다."),
+                    "URL": st.column_config.LinkColumn("FnGuide", display_text="보기", width="small", help="FnGuide 기업정보 페이지 열기"),
+                    "전단계": st.column_config.TextColumn("전단계", width="small", help="직전 주봉 단계"),
+                    "현재가": st.column_config.TextColumn("현재가", width="small"),
+                    "RS(%)": st.column_config.TextColumn("RS(%)", width="small"),
+                }
                 _render_stable_checkbox_table_fragment(
                     df=ent_df,
-                    disabled_cols=["종목명", "코드", "섹터", "직전단계", "현재가(원)", "Mansfield RS(%)"],
+                    disabled_cols=["코드", "종목명", "URL", "전단계", "현재가", "RS(%)"],
                     state_key="routine_tab4_ent_checks",
                     editor_key="routine_tab4_entered_editor",
                     bulk_version_key="routine_tab4_ent_bulk_ver",
                     info_label="체크된 편입 종목",
+                    column_config=ent_col_cfg,
                 )
                 ent_idx_list = _get_checked_row_indices(
                     len(entered_s2),
@@ -2105,22 +2149,31 @@ def render():
                 ext_df = pd.DataFrame([
                     {
                         "선택": False,
-                        "종목명": it["name"],
                         "코드": it["code"],
-                        "섹터": it["sector"],
-                        "현재단계": it["stage"],
-                        "현재가(원)": f"{it['curr_price']:,.0f}",
-                        "30주선 이격(%)": f"{it['dist_ma30_pct']:+.2f}%",
+                        "종목명": it["name"],
+                        "URL": _build_fnguide_url(it["code"]),
+                        "단계": it["stage"][:4],
+                        "현재가": f"{it['curr_price']:,.0f}",
+                        "30주선(%)": f"{it['dist_ma30_pct']:+.1f}%",
                     }
                     for it in exited_s2
                 ])
+                ext_col_cfg = {
+                    "코드": st.column_config.TextColumn("코드", width="small"),
+                    "종목명": st.column_config.TextColumn("종목명", width="medium", help="마우스를 올리면 전체 종목명이 표시됩니다."),
+                    "URL": st.column_config.LinkColumn("FnGuide", display_text="보기", width="small", help="FnGuide 기업정보 페이지 열기"),
+                    "단계": st.column_config.TextColumn("단계", width="small", help="현재 주봉 단계"),
+                    "현재가": st.column_config.TextColumn("현재가", width="small"),
+                    "30주선(%)": st.column_config.TextColumn("30주선(%)", width="small"),
+                }
                 _render_stable_checkbox_table_fragment(
                     df=ext_df,
-                    disabled_cols=["종목명", "코드", "섹터", "현재단계", "현재가(원)", "30주선 이격(%)"],
+                    disabled_cols=["코드", "종목명", "URL", "단계", "현재가", "30주선(%)"],
                     state_key="routine_tab4_ext_checks",
                     editor_key="routine_tab4_exited_editor",
                     bulk_version_key="routine_tab4_ext_bulk_ver",
                     info_label="체크된 전환 종목",
+                    column_config=ext_col_cfg,
                 )
                 ext_idx_list = _get_checked_row_indices(
                     len(exited_s2),
