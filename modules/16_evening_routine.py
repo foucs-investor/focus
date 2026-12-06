@@ -654,72 +654,52 @@ def _render_company_header_13rs(item: dict, override_payload: dict | None = None
     st.markdown(html, unsafe_allow_html=True)
 
 
-def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> go.Figure:
-    """13_RS.py 3단 차트(가격/이평선, 거래량/평균거래량, Mansfield RS) — 주봉/일봉 모두 최근 돌파 및 세로 점선 표시"""
-    is_daily = daily_payload is not None
+@st.cache_data(ttl=1800, show_spinner=False)
+def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
+    """직렬화된 단일 차트 데이터로부터 Plotly JSON 생성 (다운로드 클릭 시 재계산 방지)"""
+    is_daily = bool(item_chart_dict.get("is_daily", False))
+    dates = pd.to_datetime(item_chart_dict["dates"])
+    s_close = pd.Series(item_chart_dict["closes"], index=dates, dtype=float)
+    vol_s = pd.Series(item_chart_dict["vols"], index=dates, dtype=float)
+    vol_ma_s = pd.Series(item_chart_dict["vol_ma"], index=dates, dtype=float)
+    ma_line = pd.Series(item_chart_dict["ma"], index=dates, dtype=float)
+    mrs_trend = pd.Series(item_chart_dict["rs"], index=dates, dtype=float)
+    rs_1p = pd.Series(item_chart_dict["rs_1p"], index=dates, dtype=float)
+    stage_series = pd.Series(item_chart_dict["stages"], index=dates, dtype=str)
 
-    if is_daily:
-        s_close: pd.Series = daily_payload["close"]
-        vol_s: pd.Series = pd.to_numeric(daily_payload["vol"], errors="coerce").reindex(s_close.index).fillna(0.0)
-        vol_ma_s: pd.Series = pd.to_numeric(daily_payload["vol_ma"], errors="coerce").reindex(s_close.index).fillna(0.0)
-        ma_line: pd.Series = daily_payload["ma"]
-        mrs_trend: pd.Series = daily_payload["rs"]
-        rs_1p: pd.Series = daily_payload["rs_1p"]
-        bench_label: str = str(daily_payload["benchmark"])
-        stage_series: pd.Series = daily_payload["stage_series"]
-        stage_blocks: list[dict] = daily_payload["stage_blocks"]
-        is_breakout: bool = bool(daily_payload.get("is_breakout", False))
-        brk_date_str: str = str(daily_payload.get("latest_breakout_date_str") or "")
-        brk_dt_marker = daily_payload.get("latest_breakout_date")
-        brk_px_marker = daily_payload.get("latest_breakout_price")
-        ma_name = daily_payload["ma_label"]
-        ma_short = daily_payload["ma_short_label"]
-        vol_ma_name = daily_payload["vol_ma_label"]
-        vol_ratio_lbl = daily_payload["vol_ratio_label"]
-        vol_prior_desc = "직전 20일평균비"
-        rs_1p_lbl = daily_payload["rs_1p_label"]
-        min_span = int(daily_payload.get("min_block_span", 15))
-        curr_px = float(daily_payload["curr_price"])
-        curr_ma = float(daily_payload["curr_ma"])
-        curr_mrs = float(daily_payload["curr_rs"])
-        dist_pct = float(daily_payload["dist_pct"])
-        vol_ratio = float(daily_payload.get("vol_ratio", 0.0))
-        price_unit_lbl = "일봉 종가"
-        vol_unit_lbl = "일봉 거래량"
-        chart_title_suffix = " · 일봉 (200일선)"
-    else:
-        s_close = item["weekly_close"]
-        vol_s = pd.to_numeric(item.get("weekly_vol", pd.Series(0.0, index=s_close.index)), errors="coerce").reindex(s_close.index).fillna(0.0)
-        vol_ma_s = pd.to_numeric(item.get("weekly_vol_ma4", pd.Series(0.0, index=s_close.index)), errors="coerce").reindex(s_close.index).fillna(0.0)
-        ma_line = item["ma30"]
-        mrs_trend = item["mrs"]
-        rs_1p = item.get("rs_1w", pd.Series(1.0, index=s_close.index))
-        bench_label = str(item.get("benchmark", "KOSPI"))
-        stage_series = item.get("stage_series", pd.Series(STAGE_NA, index=s_close.index))
-        stage_blocks = item.get("stage_blocks", [])
-        is_breakout = bool(item.get("is_breakout", False))
-        brk_date_str = str(item.get("latest_breakout_date_str") or "")
-        brk_dt_marker = item.get("latest_breakout_date")
-        brk_px_marker = item.get("latest_breakout_price")
-        if is_breakout and brk_dt_marker is None and len(s_close) > 0:
-            brk_dt_marker = s_close.index[-1]
-            brk_px_marker = float(s_close.iloc[-1])
-            brk_date_str = pd.Timestamp(brk_dt_marker).strftime("%Y-%m-%d")
-        ma_name = "30주 이동평균선"
-        ma_short = "30주선"
-        vol_ma_name = "4주 평균 거래량"
-        vol_ratio_lbl = "거래량(4주평균비)"
-        vol_prior_desc = "직전 4주평균비"
-        rs_1p_lbl = "1주 등락률 비율"
-        min_span = 4
-        curr_px = float(item["curr_price"])
-        curr_ma = float(item["curr_ma30"])
-        curr_mrs = float(item["curr_mrs"])
-        dist_pct = float(item["dist_ma30_pct"])
-        vol_ratio = float(item.get("vol_ratio_4w", 0.0))
-        price_unit_lbl = "주봉 종가"
-        vol_unit_lbl = "주봉 거래량"
-        chart_title_suffix = " · 주봉 (30주선)"
+    stage_blocks = [
+        {
+            "stage": b["stage"],
+            "start_idx": int(b["start_idx"]),
+            "end_idx": int(b["end_idx"]),
+            "start_date": pd.Timestamp(b["start_date"]),
+            "end_date": pd.Timestamp(b["end_date"]),
+        }
+        for b in item_chart_dict.get("stage_blocks", [])
+    ]
+
+    bench_label = str(item_chart_dict.get("benchmark", "KOSPI"))
+    is_breakout = bool(item_chart_dict.get("is_breakout", False))
+    brk_date_str = str(item_chart_dict.get("latest_breakout_date_str") or "")
+    brk_dt_marker = pd.Timestamp(item_chart_dict["latest_breakout_date"]) if item_chart_dict.get("latest_breakout_date") else None
+    brk_px_marker = item_chart_dict.get("latest_breakout_price")
+
+    ma_name = "200일 이동평균선" if is_daily else "30주 이동평균선"
+    ma_short = "200일선" if is_daily else "30주선"
+    vol_ma_name = "20일 평균 거래량" if is_daily else "4주 평균 거래량"
+    vol_ratio_lbl = "거래량(20일평균비)" if is_daily else "거래량(4주평균비)"
+    vol_prior_desc = "직전 20일평균비" if is_daily else "직전 4주평균비"
+    rs_1p_lbl = "1일 등락률 비율" if is_daily else "1주 등락률 비율"
+    min_span = 15 if is_daily else 4
+    price_unit_lbl = "일봉 종가" if is_daily else "주봉 종가"
+    vol_unit_lbl = "일봉 거래량" if is_daily else "주봉 거래량"
+    chart_title_suffix = " · 일봉 (200일선)" if is_daily else " · 주봉 (30주선)"
+
+    curr_px = float(item_chart_dict["curr_price"])
+    curr_ma = float(item_chart_dict["curr_ma"]) if pd.notna(item_chart_dict.get("curr_ma", np.nan)) else np.nan
+    curr_mrs = float(item_chart_dict["curr_rs"]) if pd.notna(item_chart_dict.get("curr_rs", np.nan)) else np.nan
+    dist_pct = float(item_chart_dict["dist_pct"])
+    vol_ratio = float(item_chart_dict.get("vol_ratio", 0.0))
 
     fig = make_subplots(
         rows=3,
@@ -907,7 +887,7 @@ def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> g
         brk_summary_part = f" | 최근 {ma_short} 돌파 이력: 없음"
 
     footer_summary = (
-        f"시장: {item['market']} (기준: {bench_label}) | 현재가: {curr_px:,.0f}원 | "
+        f"시장: {item_chart_dict['market']} (기준: {bench_label}) | 현재가: {curr_px:,.0f}원 | "
         f"{ma_short}: {ma_str}원 ({dist_pct:+.2f}%) | {vol_ratio_lbl}: {vol_ratio:.2f}배 | "
         f"Mansfield RS: {mrs_str}{brk_summary_part}"
     )
@@ -925,7 +905,7 @@ def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> g
 
     fig.update_layout(
         title=dict(
-            text=f"<b>{item['name']}</b> ({item['code']}){chart_title_suffix}",
+            text=f"<b>{item_chart_dict['name']}</b> ({item_chart_dict['code']}){chart_title_suffix}",
             font=dict(size=15, color="#f8fafc"),
             x=0.02,
             y=0.97,
@@ -942,7 +922,7 @@ def _build_plotly_chart_13rs(item: dict, daily_payload: dict | None = None) -> g
         yaxis2=dict(title=dict(text="거래량", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", rangemode="tozero", tickfont=dict(color="#cbd5e1", size=9.5)),
         yaxis3=dict(title=dict(text="Mansfield RS (%)", font=dict(size=10, color="#facc15")), showgrid=True, gridcolor="#1e293b", ticksuffix="%", tickformat=".1f", autorange=False, range=[mrs_y_min, mrs_y_max], tickfont=dict(color="#facc15", size=9.5)),
     )
-    return fig
+    return fig.to_json()
 
 
 def _find_korean_font_path_13rs() -> str | None:
@@ -1141,7 +1121,7 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
 
 
 def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉") -> list[dict]:
-    """선택된 주기(일봉/주봉) 기준으로 PDF 직렬화 데이터 생성"""
+    """선택된 주기(일봉/주봉) 기준으로 PDF 및 Plotly 차트 직렬화 데이터 생성"""
     serialized: list[dict] = []
     for it in stock_items:
         d_payload = it.get("daily_200ma")
@@ -1149,7 +1129,19 @@ def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉")
             s_c: pd.Series = d_payload["close"]
             v_s: pd.Series = pd.to_numeric(d_payload["vol"], errors="coerce").reindex(s_c.index).fillna(0.0)
             v_ma_s: pd.Series = pd.to_numeric(d_payload["vol_ma"], errors="coerce").reindex(s_c.index).fillna(0.0)
+            blocks_ser = [
+                {
+                    "stage": b["stage"],
+                    "start_idx": int(b["start_idx"]),
+                    "end_idx": int(b["end_idx"]),
+                    "start_date": pd.Timestamp(b["start_date"]).strftime("%Y-%m-%d"),
+                    "end_date": pd.Timestamp(b["end_date"]).strftime("%Y-%m-%d"),
+                }
+                for b in d_payload.get("stage_blocks", [])
+            ]
+            brk_dt = d_payload.get("latest_breakout_date")
             serialized.append({
+                "is_daily": True,
                 "timeframe_kr": "일봉",
                 "ma_short_label": "200일선",
                 "code": it["code"],
@@ -1157,12 +1149,14 @@ def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉")
                 "market": it["market"],
                 "benchmark": d_payload.get("benchmark", it["benchmark"]),
                 "stage": d_payload.get("stage", it["stage"]),
+                "stage_color": d_payload.get("stage_color", STAGE_VISUAL_STYLE[STAGE_NA]["line"]),
                 "stage_order": STAGE_SORT_ORDER.get(d_payload.get("stage", it["stage"]), 99),
                 "curr_price": d_payload.get("curr_price", it["curr_price"]),
                 "curr_ma": d_payload.get("curr_ma", it["curr_ma30"]),
                 "curr_rs": d_payload.get("curr_rs", it["curr_mrs"]),
                 "dist_pct": d_payload.get("dist_pct", it["dist_ma30_pct"]),
                 "is_breakout": d_payload.get("is_breakout", False),
+                "latest_breakout_date": pd.Timestamp(brk_dt).strftime("%Y-%m-%d") if brk_dt is not None else None,
                 "latest_breakout_date_str": d_payload.get("latest_breakout_date_str"),
                 "latest_breakout_price": d_payload.get("latest_breakout_price"),
                 "vol_ratio": float(d_payload.get("vol_ratio", 0.0)),
@@ -1172,13 +1166,27 @@ def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉")
                 "vol_ma": [float(v) if pd.notna(v) else 0.0 for v in v_ma_s.tolist()],
                 "ma": d_payload["ma"].tolist(),
                 "stages": d_payload["stage_series"].tolist(),
+                "stage_blocks": blocks_ser,
                 "rs": [float(v) if pd.notna(v) else 0.0 for v in d_payload["rs"].tolist()],
+                "rs_1p": [float(v) if pd.notna(v) else 1.0 for v in d_payload.get("rs_1p", pd.Series(1.0, index=s_c.index)).tolist()],
             })
         else:
             s_w: pd.Series = it["weekly_close"]
             w_v: pd.Series = pd.to_numeric(it.get("weekly_vol", pd.Series(0.0, index=s_w.index)), errors="coerce").reindex(s_w.index).fillna(0.0)
             w_ma4: pd.Series = pd.to_numeric(it.get("weekly_vol_ma4", pd.Series(0.0, index=s_w.index)), errors="coerce").reindex(s_w.index).fillna(0.0)
+            blocks_ser = [
+                {
+                    "stage": b["stage"],
+                    "start_idx": int(b["start_idx"]),
+                    "end_idx": int(b["end_idx"]),
+                    "start_date": pd.Timestamp(b["start_date"]).strftime("%Y-%m-%d"),
+                    "end_date": pd.Timestamp(b["end_date"]).strftime("%Y-%m-%d"),
+                }
+                for b in it.get("stage_blocks", [])
+            ]
+            brk_dt = it.get("latest_breakout_date")
             serialized.append({
+                "is_daily": False,
                 "timeframe_kr": "주봉",
                 "ma_short_label": "30주선",
                 "code": it["code"],
@@ -1186,12 +1194,14 @@ def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉")
                 "market": it["market"],
                 "benchmark": it["benchmark"],
                 "stage": it["stage"],
+                "stage_color": STAGE_VISUAL_STYLE.get(it["stage"], STAGE_VISUAL_STYLE[STAGE_NA])["line"],
                 "stage_order": it["stage_order"],
                 "curr_price": it["curr_price"],
                 "curr_ma": it["curr_ma30"],
                 "curr_rs": it["curr_mrs"],
                 "dist_pct": it["dist_ma30_pct"],
                 "is_breakout": it.get("is_breakout", False),
+                "latest_breakout_date": pd.Timestamp(brk_dt).strftime("%Y-%m-%d") if brk_dt is not None else None,
                 "latest_breakout_date_str": it.get("latest_breakout_date_str"),
                 "latest_breakout_price": it.get("latest_breakout_price"),
                 "vol_ratio": float(it.get("vol_ratio_4w", 0.0)),
@@ -1201,56 +1211,133 @@ def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉")
                 "vol_ma": [float(v) if pd.notna(v) else 0.0 for v in w_ma4.tolist()],
                 "ma": it["ma30"].tolist(),
                 "stages": it["stage_series"].tolist(),
+                "stage_blocks": blocks_ser,
                 "rs": [float(v) if pd.notna(v) else 0.0 for v in it["mrs"].tolist()],
+                "rs_1p": [float(v) if pd.notna(v) else 1.0 for v in it.get("rs_1w", pd.Series(1.0, index=s_w.index)).tolist()],
             })
     return serialized
 
 
-def _render_editor_with_bulk_toggle(
-    df: pd.DataFrame,
-    disabled_cols: list[str],
-    state_key: str,
-    editor_key: str,
-) -> pd.DataFrame:
-    """체크박스 전체 선택 / 전체 해제 및 깜빡임 최소화를 고려한 data_editor 렌더링"""
-    if df.empty:
-        return df
-
+def _sync_editor_checks(df: pd.DataFrame, state_key: str, editor_key: str) -> list[bool]:
+    """st.data_editor의 edited_rows만 반영해 체크 상태 리스트 반환 (데이터프레임 재주입 방지)"""
     n_rows = len(df)
     if state_key not in st.session_state or len(st.session_state[state_key]) != n_rows:
         st.session_state[state_key] = [False] * n_rows
 
-    col_b1, col_b2, _ = st.columns([1.6, 1.6, 6.8])
+    checks = list(st.session_state[state_key])
+    ed_state = st.session_state.get(editor_key)
+    if isinstance(ed_state, dict):
+        edited_rows = ed_state.get("edited_rows", {})
+        if isinstance(edited_rows, dict):
+            for r_idx_raw, changes in edited_rows.items():
+                try:
+                    r_idx = int(r_idx_raw)
+                except (ValueError, TypeError):
+                    continue
+                if 0 <= r_idx < n_rows and isinstance(changes, dict) and "선택" in changes:
+                    checks[r_idx] = bool(changes["선택"])
+    st.session_state[state_key] = checks
+    return checks
+
+
+@st.fragment
+def _render_stable_checkbox_table_fragment(
+    df: pd.DataFrame,
+    disabled_cols: list[str],
+    state_key: str,
+    editor_key: str,
+    bulk_version_key: str,
+    info_label: str = "체크된 종목",
+) -> None:
+    """
+    @st.fragment로 격리된 안정형 체크박스 테이블:
+    - 체크박스 클릭 시 전체 앱이나 주변 영역을 다시 그리지 않음
+    - data_editor에 매번 새 DataFrame을 넘기지 않아 깜빡임을 최소화
+    """
+    if df.empty:
+        st.session_state[state_key] = []
+        return
+
+    n_rows = len(df)
+    if bulk_version_key not in st.session_state:
+        st.session_state[bulk_version_key] = 0
+    if state_key not in st.session_state or len(st.session_state[state_key]) != n_rows:
+        st.session_state[state_key] = [False] * n_rows
+
+    col_b1, col_b2, col_cnt = st.columns([1.6, 1.6, 6.8])
     with col_b1:
-        all_on_clicked = st.button("✅ 전체 선택", key=f"{state_key}_all_on", use_container_width=True)
+        all_on = st.button("✅ 전체 선택", key=f"{state_key}_all_on", use_container_width=True)
     with col_b2:
-        all_off_clicked = st.button("⬜ 전체 해제", key=f"{state_key}_all_off", use_container_width=True)
+        all_off = st.button("⬜ 전체 해제", key=f"{state_key}_all_off", use_container_width=True)
 
-    base_checks = list(st.session_state[state_key])
-    if all_on_clicked:
-        base_checks = [True] * n_rows
-        st.session_state[state_key] = base_checks
-        st.session_state[editor_key] = {"edited_rows": {i: {"선택": True} for i in range(n_rows)}}
-    elif all_off_clicked:
-        base_checks = [False] * n_rows
-        st.session_state[state_key] = base_checks
-        st.session_state[editor_key] = {"edited_rows": {i: {"선택": False} for i in range(n_rows)}}
+    if all_on:
+        st.session_state[state_key] = [True] * n_rows
+        st.session_state[bulk_version_key] += 1
+        st.rerun(scope="fragment")
+    elif all_off:
+        st.session_state[state_key] = [False] * n_rows
+        st.session_state[bulk_version_key] += 1
+        st.rerun(scope="fragment")
 
-    work_df = df.copy()
-    work_df["선택"] = base_checks
+    active_editor_key = f"{editor_key}_v{st.session_state[bulk_version_key]}"
 
-    edited_df = st.data_editor(
-        work_df,
+    # 현재 fragment 렌더 시점의 기준 데이터프레임 생성 (version이 바뀔 때만 전체 체크값 변경)
+    init_df = df.copy()
+    init_df["선택"] = list(st.session_state[state_key])
+
+    st.data_editor(
+        init_df,
         use_container_width=True,
         hide_index=True,
         disabled=disabled_cols,
         column_config={
             "선택": st.column_config.CheckboxColumn("선택", default=False),
         },
-        key=editor_key,
+        key=active_editor_key,
     )
-    st.session_state[state_key] = edited_df["선택"].astype(bool).tolist()
-    return edited_df
+
+    updated_checks = _sync_editor_checks(df, state_key, active_editor_key)
+    checked_cnt = sum(1 for v in updated_checks if v)
+    with col_cnt:
+        st.caption(f"현재 {info_label}: **{checked_cnt:,}개** / {n_rows:,}개")
+
+
+def _get_checked_row_indices(n_rows: int, state_key: str, editor_key: str, bulk_version_key: str) -> list[int]:
+    """세션 상태 및 최신 editor_state 기준으로 체크된 행 인덱스 목록 조회"""
+    if n_rows <= 0:
+        return []
+    ver = st.session_state.get(bulk_version_key, 0)
+    active_editor_key = f"{editor_key}_v{ver}"
+    if state_key not in st.session_state or len(st.session_state[state_key]) != n_rows:
+        st.session_state[state_key] = [False] * n_rows
+    checks = list(st.session_state[state_key])
+    ed_state = st.session_state.get(active_editor_key)
+    if isinstance(ed_state, dict):
+        edited_rows = ed_state.get("edited_rows", {})
+        if isinstance(edited_rows, dict):
+            for r_idx_raw, changes in edited_rows.items():
+                try:
+                    r_idx = int(r_idx_raw)
+                except (ValueError, TypeError):
+                    continue
+                if 0 <= r_idx < n_rows and isinstance(changes, dict) and "선택" in changes:
+                    checks[r_idx] = bool(changes["선택"])
+    st.session_state[state_key] = checks
+    return [i for i, v in enumerate(checks) if v]
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _build_cached_chart_bundle(
+    bundle_sig: str,
+    timeframe: str,
+    pdf_report_title: str,
+    run_date_str: str,
+    serializable_items: list[dict],
+) -> tuple[bytes, list[str]]:
+    """PDF 바이트와 각 종목의 Plotly JSON 리스트를 캐시 (다운로드 버튼 클릭 시 재생성 방지)"""
+    pdf_bytes = _generate_pdf_bytes_13rs(serializable_items, run_date_str, f"{pdf_report_title} ({timeframe})")
+    chart_jsons = [_build_plotly_chart_json_13rs(it) for it in serializable_items]
+    return pdf_bytes, chart_jsons
 
 
 def _render_13rs_stocks_and_pdf(
@@ -1261,8 +1348,9 @@ def _render_13rs_stocks_and_pdf(
     run_date_str: str,
     file_date_str: str,
     key_prefix: str,
+    bundle_id: str = "",
 ) -> None:
-    """선택된 종목들의 일봉/주봉 차트 렌더링 및 PDF 다운로드 버튼 제공 (기본값: 일봉)"""
+    """선택된 종목들의 일봉/주봉 차트 렌더링 및 PDF 다운로드 버튼 제공 (기본값: 일봉, 캐시 기반 즉시 재사용)"""
     st.markdown("---")
     st.markdown(f"### {section_title} ({len(stock_items):,}개 종목)")
     if not stock_items:
@@ -1280,15 +1368,35 @@ def _render_13rs_stocks_and_pdf(
         )
 
     pdf_filename = _build_timeframe_pdf_filename(pdf_base_name, timeframe, file_date_str)
-    full_pdf_title = f"{pdf_report_title} ({timeframe})"
+    codes_key = "_".join(str(x.get("code", "")) for x in stock_items)
+    bundle_sig = hashlib.md5(f"{key_prefix}|{bundle_id}|{timeframe}|{codes_key}|{run_date_str}".encode("utf-8")).hexdigest()
 
-    total_items = len(stock_items)
-    status_box = st.status(f"{timeframe} 차트 및 PDF 리포트 생성 준비 중... (0/{total_items})", expanded=True)
-    with status_box:
-        prog_bar = st.progress(0.0, text=f"{timeframe} PDF 데이터 직렬화 및 생성 중... (0/{total_items})")
-        serializable = _serialize_items_for_pdf(stock_items, timeframe=timeframe)
-        pdf_bytes = _generate_pdf_bytes_13rs(serializable, run_date_str, full_pdf_title)
-        prog_bar.progress(0.15, text=f"PDF 생성 완료 · {timeframe} 차트 렌더링 시작 (0/{total_items})")
+    cache_store_key = f"{key_prefix}_rendered_cache"
+    cached_render = st.session_state.get(cache_store_key)
+
+    serializable = _serialize_items_for_pdf(stock_items, timeframe=timeframe)
+    if isinstance(cached_render, dict) and cached_render.get("sig") == bundle_sig:
+        pdf_bytes = cached_render["pdf_bytes"]
+        chart_jsons = cached_render["chart_jsons"]
+    else:
+        total_items = len(stock_items)
+        status_box = st.status(f"{timeframe} 차트 및 PDF 리포트 생성 중... (0/{total_items})", expanded=True)
+        with status_box:
+            prog_bar = st.progress(0.0, text=f"{timeframe} PDF 및 차트 데이터 생성 중...")
+            pdf_bytes, chart_jsons = _build_cached_chart_bundle(
+                bundle_sig=bundle_sig,
+                timeframe=timeframe,
+                pdf_report_title=pdf_report_title,
+                run_date_str=run_date_str,
+                serializable_items=serializable,
+            )
+            prog_bar.progress(1.0, text=f"{timeframe} 차트 및 PDF 생성 완료 ({total_items:,}개)")
+        status_box.update(label=f"{timeframe} 차트 및 PDF 리포트 준비 완료 ({total_items:,}개 종목)", state="complete", expanded=False)
+        st.session_state[cache_store_key] = {
+            "sig": bundle_sig,
+            "pdf_bytes": pdf_bytes,
+            "chart_jsons": chart_jsons,
+        }
 
     _, col_dl = st.columns([6.5, 3.5])
     with col_dl:
@@ -1298,10 +1406,10 @@ def _render_13rs_stocks_and_pdf(
             file_name=pdf_filename,
             mime="application/pdf",
             use_container_width=True,
-            key=f"{key_prefix}_{timeframe}_pdf_btn",
+            key=f"{key_prefix}_{timeframe}_{bundle_sig[:8]}_pdf_btn",
         )
 
-    rendered_cnt = 0
+    total_items = len(stock_items)
     for i in range(0, total_items, 2):
         cols = st.columns(2)
         for col_idx in range(2):
@@ -1309,33 +1417,26 @@ def _render_13rs_stocks_and_pdf(
             if idx >= total_items:
                 break
             item = stock_items[idx]
-            rendered_cnt += 1
-            pct = 0.15 + 0.85 * (rendered_cnt / max(1, total_items))
-            prog_bar.progress(
-                min(1.0, pct),
-                text=f"{timeframe} 차트 그리는 중... ({rendered_cnt}/{total_items}) · {item['name']} ({item['code']})",
-            )
-            status_box.update(label=f"{timeframe} 차트 렌더링 진행 중... ({rendered_cnt}/{total_items}) — {item['name']} ({item['code']})")
+            ser_item = serializable[idx]
+            fig_json = chart_jsons[idx]
 
             with cols[col_idx]:
                 if timeframe == "일봉":
                     d_payload = item.get("daily_200ma")
                     if d_payload is not None and len(d_payload.get("close", [])) >= 20:
                         _render_company_header_13rs(item, override_payload=d_payload)
-                        fig_d = _build_plotly_chart_13rs(item, daily_payload=d_payload)
-                        st.plotly_chart(fig_d, use_container_width=True, key=f"{key_prefix}_dy_{item['code']}_{idx}")
                     else:
                         st.warning(f"{item['name']} ({item['code']}) 일봉 데이터가 부족해 주봉 차트로 표시합니다.")
                         _render_company_header_13rs(item, override_payload=None)
-                        fig_w = _build_plotly_chart_13rs(item, daily_payload=None)
-                        st.plotly_chart(fig_w, use_container_width=True, key=f"{key_prefix}_wk_fallback_{item['code']}_{idx}")
                 else:
                     _render_company_header_13rs(item, override_payload=None)
-                    fig_w = _build_plotly_chart_13rs(item, daily_payload=None)
-                    st.plotly_chart(fig_w, use_container_width=True, key=f"{key_prefix}_wk_{item['code']}_{idx}")
 
-    prog_bar.progress(1.0, text=f"{timeframe} 차트 {total_items:,}개 렌더링 완료")
-    status_box.update(label=f"{timeframe} 차트 및 PDF 리포트 생성 완료 ({total_items:,}개 종목)", state="complete", expanded=False)
+                fig_obj = go.Figure(json_str=fig_json) if hasattr(go.Figure, "json_str") else go.io.from_json(fig_json)
+                st.plotly_chart(
+                    fig_obj,
+                    use_container_width=True,
+                    key=f"{key_prefix}_{timeframe}_{ser_item['code']}_{idx}_{bundle_sig[:6]}",
+                )
 
 
 def _classify_stage_sequence(weekly_close: pd.Series, ma30: pd.Series) -> list[str]:
@@ -1778,14 +1879,22 @@ def render():
         top_sectors = sec_df.head(3)["섹터"].tolist() if not sec_df.empty else []
 
         st.markdown("### 📊 섹터 결과 테이블 (체크박스로 섹터 선택)")
-        edited_sec_df = _render_editor_with_bulk_toggle(
+        _render_stable_checkbox_table_fragment(
             df=sec_df,
             disabled_cols=["섹터", "RRG사분면", "종목 수", "2단계 종목 수", "2단계 비중(%)", "평균 Mansfield RS(%)", "4주 RS 개선폭(%p)"],
             state_key="routine_tab2_sec_checks",
             editor_key="routine_tab2_sector_editor",
+            bulk_version_key="routine_tab2_sec_bulk_ver",
+            info_label="체크된 섹터",
         )
+        checked_sec_indices = _get_checked_row_indices(
+            len(sec_df),
+            "routine_tab2_sec_checks",
+            "routine_tab2_sector_editor",
+            "routine_tab2_sec_bulk_ver",
+        )
+        checked_sectors = [sec_df.iloc[i]["섹터"] for i in checked_sec_indices] if not sec_df.empty else []
 
-        checked_sectors = edited_sec_df.loc[edited_sec_df["선택"] == True, "섹터"].tolist() if not edited_sec_df.empty else []
         if checked_sectors:
             sec_stocks = [it for it in analyzed_items if it["sector"] in checked_sectors]
             sec_part = "_".join(_sanitize_filename_part(s) for s in checked_sectors)
@@ -1800,6 +1909,7 @@ def render():
                 run_date_str=run_date_str,
                 file_date_str=file_date_str,
                 key_prefix="routine_tab2_sec_chk",
+                bundle_id="_".join(checked_sectors),
             )
         else:
             st.caption("섹터 테이블에서 `선택` 체크박스를 체크하면 해당 섹터 기업들의 차트와 PDF 다운로드가 표시됩니다.")
@@ -1810,20 +1920,6 @@ def render():
             top_state_key = "routine_tab2_top_sec_checks"
             if top_state_key not in st.session_state or len(st.session_state[top_state_key]) != len(top_sectors):
                 st.session_state[top_state_key] = [False] * len(top_sectors)
-
-            tb1, tb2, _ = st.columns([1.6, 1.6, 6.8])
-            with tb1:
-                if st.button("✅ 전체 선택", key="routine_tab2_top_all_on", use_container_width=True):
-                    st.session_state[top_state_key] = [True] * len(top_sectors)
-                    for k_i in range(len(top_sectors)):
-                        st.session_state[f"routine_tab2_top_chk_{k_i}"] = True
-                    st.rerun()
-            with tb2:
-                if st.button("⬜ 전체 해제", key="routine_tab2_top_all_off", use_container_width=True):
-                    st.session_state[top_state_key] = [False] * len(top_sectors)
-                    for k_i in range(len(top_sectors)):
-                        st.session_state[f"routine_tab2_top_chk_{k_i}"] = False
-                    st.rerun()
 
             top_cols = st.columns(len(top_sectors))
             selected_top_sectors: list[str] = []
@@ -1851,6 +1947,7 @@ def render():
                     run_date_str=run_date_str,
                     file_date_str=file_date_str,
                     key_prefix="routine_tab2_top_chk",
+                    bundle_id="_".join(selected_top_sectors),
                 )
             else:
                 st.caption("자금 유입 상위 섹터 체크박스를 선택하면 해당 섹터 기업들의 차트와 PDF 다운로드가 표시됩니다.")
@@ -1898,20 +1995,20 @@ def render():
                 }
                 for it in cand_items
             ])
-            edited_cand_df = _render_editor_with_bulk_toggle(
+            _render_stable_checkbox_table_fragment(
                 df=cand_df,
                 disabled_cols=["종목코드", "종목명", "섹터", "현재단계", "단계지속(주)", "진입셋업", "현재가(원)", "30주선 이격(%)", "20주고점 대비(%)", "Mansfield RS(%)"],
                 state_key="routine_tab3_cand_checks",
                 editor_key="routine_tab3_table_editor",
+                bulk_version_key="routine_tab3_cand_bulk_ver",
+                info_label="체크된 종목",
             )
-            checked_codes_t3 = set(edited_cand_df.loc[edited_cand_df["선택"] == True, "종목코드"].astype(str).tolist())
-            selected_cand_items = [it for it in cand_items if it["code"] in checked_codes_t3]
 
             col_gen_info, col_gen_btn = st.columns([6.8, 3.2])
             with col_gen_info:
                 st.caption(
-                    f"현재 체크된 종목: **{len(selected_cand_items):,}개** — "
-                    "체크 후 오른쪽 **'🚀 선택 종목 차트 생성'** 버튼을 클릭해야 차트가 생성됩니다."
+                    "체크 후 오른쪽 **'🚀 선택 종목 차트 생성'** 버튼을 클릭해야 차트가 생성됩니다. "
+                    "(체크만 할 때는 표가 다시 그려지지 않습니다.)"
                 )
             with col_gen_btn:
                 gen_chart_clicked = st.button(
@@ -1922,10 +2019,19 @@ def render():
                 )
 
             if gen_chart_clicked:
+                checked_idx_t3 = _get_checked_row_indices(
+                    len(cand_items),
+                    "routine_tab3_cand_checks",
+                    "routine_tab3_table_editor",
+                    "routine_tab3_cand_bulk_ver",
+                )
+                selected_cand_items = [cand_items[i] for i in checked_idx_t3]
                 st.session_state["routine_tab3_generated_bundle"] = {
                     "items": selected_cand_items,
                     "codes": [it["code"] for it in selected_cand_items],
+                    "seq": st.session_state.get("routine_tab3_gen_seq", 0) + 1,
                 }
+                st.session_state["routine_tab3_gen_seq"] = st.session_state["routine_tab3_generated_bundle"]["seq"]
 
             generated_bundle = st.session_state.get("routine_tab3_generated_bundle")
             if isinstance(generated_bundle, dict) and "items" in generated_bundle:
@@ -1939,6 +2045,7 @@ def render():
                         run_date_str=run_date_str,
                         file_date_str=file_date_str,
                         key_prefix="routine_tab3_sel",
+                        bundle_id=f"seq{generated_bundle.get('seq', 0)}_{'_'.join(generated_bundle.get('codes', []))}",
                     )
                 else:
                     st.info("선택된 종목이 없는 상태에서 차트 생성을 눌렀습니다. 1개 이상 체크한 뒤 다시 눌러주세요.")
@@ -1952,7 +2059,8 @@ def render():
 
         st.markdown("### 오늘의 주요 변화 요약 — 체크박스로 종목을 선택하세요")
         c_left, c_right = st.columns(2)
-        selected_change_codes: set[str] = set()
+        selected_change_items: list[dict] = []
+        seen_change_codes: set[str] = set()
 
         with c_left:
             st.markdown(f"#### 🟢 2단계(상승) 신규 편입 ({len(entered_s2):,}개)")
@@ -1969,13 +2077,25 @@ def render():
                     }
                     for it in entered_s2
                 ])
-                edited_ent_df = _render_editor_with_bulk_toggle(
+                _render_stable_checkbox_table_fragment(
                     df=ent_df,
                     disabled_cols=["종목명", "코드", "섹터", "직전단계", "현재가(원)", "Mansfield RS(%)"],
                     state_key="routine_tab4_ent_checks",
                     editor_key="routine_tab4_entered_editor",
+                    bulk_version_key="routine_tab4_ent_bulk_ver",
+                    info_label="체크된 편입 종목",
                 )
-                selected_change_codes.update(edited_ent_df.loc[edited_ent_df["선택"] == True, "코드"].astype(str).tolist())
+                ent_idx_list = _get_checked_row_indices(
+                    len(entered_s2),
+                    "routine_tab4_ent_checks",
+                    "routine_tab4_entered_editor",
+                    "routine_tab4_ent_bulk_ver",
+                )
+                for idx_e in ent_idx_list:
+                    it_e = entered_s2[idx_e]
+                    if it_e["code"] not in seen_change_codes:
+                        seen_change_codes.add(it_e["code"])
+                        selected_change_items.append(it_e)
             else:
                 st.caption("신규 2단계 진입 종목이 없습니다.")
 
@@ -1994,18 +2114,27 @@ def render():
                     }
                     for it in exited_s2
                 ])
-                edited_ext_df = _render_editor_with_bulk_toggle(
+                _render_stable_checkbox_table_fragment(
                     df=ext_df,
                     disabled_cols=["종목명", "코드", "섹터", "현재단계", "현재가(원)", "30주선 이격(%)"],
                     state_key="routine_tab4_ext_checks",
                     editor_key="routine_tab4_exited_editor",
+                    bulk_version_key="routine_tab4_ext_bulk_ver",
+                    info_label="체크된 전환 종목",
                 )
-                selected_change_codes.update(edited_ext_df.loc[edited_ext_df["선택"] == True, "코드"].astype(str).tolist())
+                ext_idx_list = _get_checked_row_indices(
+                    len(exited_s2),
+                    "routine_tab4_ext_checks",
+                    "routine_tab4_exited_editor",
+                    "routine_tab4_ext_bulk_ver",
+                )
+                for idx_x in ext_idx_list:
+                    it_x = exited_s2[idx_x]
+                    if it_x["code"] not in seen_change_codes:
+                        seen_change_codes.add(it_x["code"])
+                        selected_change_items.append(it_x)
             else:
                 st.caption("2단계에서 3·4단계로 전환된 종목이 없습니다.")
-
-        change_pool = entered_s2 + [it for it in exited_s2 if it["code"] not in {x["code"] for x in entered_s2}]
-        selected_change_items = [it for it in change_pool if it["code"] in selected_change_codes]
 
         if selected_change_items:
             _render_13rs_stocks_and_pdf(
@@ -2016,6 +2145,7 @@ def render():
                 run_date_str=run_date_str,
                 file_date_str=file_date_str,
                 key_prefix="routine_tab4_sel",
+                bundle_id="_".join(x["code"] for x in selected_change_items),
             )
         else:
             st.caption("오늘의 주요 변화 요약 표에서 `선택` 체크박스를 체크하면 차트와 PDF 다운로드가 표시됩니다.")
