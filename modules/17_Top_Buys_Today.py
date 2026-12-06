@@ -1249,14 +1249,14 @@ def _find_or_install_korean_font_path() -> str | None:
     return None
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes(
     items_serializable: list[dict],
     run_date_str: str,
     timeframe: str,
     report_header_title: str,
-    progress_bar=None,
-    status_label=None,
 ) -> bytes:
+    """캐시된 PDF 바이트 반환 (다운로드 버튼 클릭 시 재실행되어도 재생성하지 않음)"""
     font_path = _find_or_install_korean_font_path()
     kr_prop = fm.FontProperties(fname=font_path) if font_path else None
 
@@ -1276,14 +1276,6 @@ def _generate_pdf_bytes(
 
         for page_idx in range(total_pages):
             batch = items_serializable[page_idx * per_page : (page_idx + 1) * per_page]
-            batch_names = ", ".join(str(it.get("name", "")) for it in batch)
-
-            if status_label is not None:
-                status_label.markdown(
-                    f"📄 **PDF 생성 중:** `{page_idx + 1} / {total_pages} 페이지` — *{batch_names}*"
-                )
-            if progress_bar is not None:
-                progress_bar.progress((page_idx + 1) / total_pages)
 
             fig = plt.figure(figsize=(11.69, 6.8))
             fig.patch.set_facecolor("#ffffff")
@@ -1424,6 +1416,48 @@ def _generate_pdf_bytes(
     return buf.getvalue()
 
 
+def _get_or_build_pdf_with_progress(
+    items_serializable: list[dict],
+    run_date_str: str,
+    timeframe: str,
+    report_header_title: str,
+    pdf_filename: str,
+) -> bytes:
+    """세션에 동일 조건 PDF가 이미 준비되어 있으면 재생성하지 않고 즉시 반환"""
+    sig_key = (
+        run_date_str,
+        timeframe,
+        report_header_title,
+        tuple((it["code"], it["curr_price"], len(it["dates"])) for it in items_serializable),
+    )
+    cache_dict: dict = st.session_state.setdefault("top_buys_pdf_ready_store", {})
+    if sig_key in cache_dict:
+        return cache_dict[sig_key]
+
+    total_pdf_pages = max(1, (len(items_serializable) + 1) // 2)
+    with st.status(f"🖨️ PDF 리포트 생성 중... (총 {total_pdf_pages}페이지)", expanded=True) as pdf_status:
+        pdf_step_txt = st.empty()
+        pdf_prog_bar = st.progress(0.0)
+        pdf_step_txt.markdown(f"📄 **PDF 렌더링 중:** `1 ~ {total_pdf_pages}페이지` 일괄 생성 중...")
+        pdf_prog_bar.progress(0.4)
+        pdf_bytes = _generate_pdf_bytes(
+            items_serializable,
+            run_date_str=run_date_str,
+            timeframe=timeframe,
+            report_header_title=report_header_title,
+        )
+        pdf_prog_bar.progress(1.0)
+        pdf_status.update(
+            label=f"✅ PDF 리포트 생성 완료 (`{pdf_filename}` · {total_pdf_pages}페이지)",
+            state="complete",
+            expanded=False,
+        )
+
+    cache_dict.clear()
+    cache_dict[sig_key] = pdf_bytes
+    return pdf_bytes
+
+
 def _build_rs_chart_items(
     target_stocks: list[tuple[str, str, str]],
     timeframe: str,
@@ -1522,7 +1556,7 @@ def render():
         sort_metric = st.radio(
             "3️⃣ 정렬 순위 기준",
             options=["대금 순위", "시가총액 대비 순위"],
-            index=0,
+            index=1,
             horizontal=True,
             key="top_buys_sort_metric_radio",
         )
@@ -1577,6 +1611,7 @@ def render():
         st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
         if st.button("🗑️ 업로드 초기화", use_container_width=True, key="clear_top_buys_files"):
             st.session_state["top_buys_file_store"] = {}
+            st.session_state["top_buys_pdf_ready_store"] = {}
             st.session_state["top_buys_uploader_gen"] += 1
             st.rerun()
 
@@ -1753,23 +1788,13 @@ def render():
         for it in rs_items
     ]
 
-    total_pdf_pages = max(1, (len(serializable_for_pdf) + 1) // 2)
-    with st.status(f"🖨️ PDF 리포트 생성 중... (총 {total_pdf_pages}페이지)", expanded=True) as pdf_status:
-        pdf_step_txt = st.empty()
-        pdf_prog_bar = st.progress(0.0)
-        pdf_bytes = _generate_pdf_bytes(
-            serializable_for_pdf,
-            run_date_str=run_date_str,
-            timeframe=chart_timeframe,
-            report_header_title=report_header_title,
-            progress_bar=pdf_prog_bar,
-            status_label=pdf_step_txt,
-        )
-        pdf_status.update(
-            label=f"✅ PDF 리포트 생성 완료 (`{pdf_filename}` · {total_pdf_pages}페이지)",
-            state="complete",
-            expanded=False,
-        )
+    pdf_bytes = _get_or_build_pdf_with_progress(
+        items_serializable=serializable_for_pdf,
+        run_date_str=run_date_str,
+        timeframe=chart_timeframe,
+        report_header_title=report_header_title,
+        pdf_filename=pdf_filename,
+    )
 
     with col_pdf_box:
         st.download_button(
