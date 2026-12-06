@@ -152,34 +152,36 @@ def _parse_all_stocks_excel(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _classify_uploaded_files(uploaded_files: list) -> tuple[dict[str, object], object | None, object | None, list[str]]:
-    """업로드된 파일들을 투자자별(1828/1910/1951/2011/2104), 전종목시세(2209), 전종목으로 분류"""
-    investor_files: dict[str, object] = {}
-    mcap_file = None
-    all_stocks_file = None
+def _classify_stored_files(
+    stored_files: dict[str, bytes],
+) -> tuple[dict[str, tuple[str, bytes]], tuple[str, bytes] | None, tuple[str, bytes] | None, list[str]]:
+    """세션에 누적 저장된 파일들을 투자자별(1828/1910/1951/2011/2104), 전종목시세(2209), 전종목으로 분류"""
+    investor_files: dict[str, tuple[str, bytes]] = {}
+    mcap_file: tuple[str, bytes] | None = None
+    all_stocks_file: tuple[str, bytes] | None = None
     unmatched: list[str] = []
 
-    for f in uploaded_files:
-        fname = (f.name or "").strip()
-        low = fname.lower()
+    for fname, raw_bytes in stored_files.items():
+        clean_name = (fname or "").strip()
+        low = clean_name.lower()
         matched = False
 
         for code_str, inv_name in INVESTOR_FILE_SPECS:
             if code_str in low:
-                investor_files[inv_name] = f
+                investor_files[inv_name] = (clean_name, raw_bytes)
                 matched = True
                 break
 
         if not matched and MARKET_CAP_CODE in low:
-            mcap_file = f
+            mcap_file = (clean_name, raw_bytes)
             matched = True
 
-        if not matched and "전종목" in fname:
-            all_stocks_file = f
+        if not matched and "전종목" in clean_name:
+            all_stocks_file = (clean_name, raw_bytes)
             matched = True
 
         if not matched:
-            unmatched.append(fname)
+            unmatched.append(clean_name)
 
     return investor_files, mcap_file, all_stocks_file, unmatched
 
@@ -270,7 +272,6 @@ def _build_rank_dataframe(
         merged["종목명"] = merged["종목명"].fillna("").replace("", np.nan).fillna(merged["종목코드"])
         merged["시가총액"] = 0.0
 
-    # 2단 MultiIndex 컬럼 구성
     col_tuples: list[tuple[str, str]] = [
         ("종목 기본정보", "종목코드"),
         ("종목 기본정보", "종목명"),
@@ -288,7 +289,6 @@ def _build_rank_dataframe(
     res[("종목 기본정보", "업종")] = merged["업종"]
     res[("종목 기본정보", "시가총액(억원)")] = (merged["시가총액"] / unit_divisor).round(0).astype(int)
 
-    # 1) 시가총액 대비 (순)매수 순위 (투자자별)
     for inv in INVESTOR_ORDER:
         ratio_s = np.where(
             merged["시가총액"] > 0,
@@ -297,13 +297,11 @@ def _build_rank_dataframe(
         )
         res[(mcap_rank_group, inv)] = _compute_desc_rank(pd.Series(ratio_s, index=merged.index))
 
-    # 2) (순)매수대금 순위 (투자자별)
     for inv in INVESTOR_ORDER:
         res[(amt_rank_group, inv)] = _compute_desc_rank(merged[f"{inv}_val"])
 
     res.columns = pd.MultiIndex.from_tuples(col_tuples)
 
-    # 선택된 투자자 및 기준 지표로 오름차순 정렬 (1위 -> 2위 -> 3위...)
     primary_group = amt_rank_group if sort_metric == "대금 순위" else mcap_rank_group
     secondary_group = mcap_rank_group if sort_metric == "대금 순위" else amt_rank_group
 
@@ -321,7 +319,7 @@ def _build_rank_dataframe(
 
 def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
     """
-    첨부 이미지와 동일한 2단 병합 헤더 구조로 엑셀 파일 생성:
+    2단 병합 헤더 구조로 엑셀 파일 생성 (화면에 표시된 갯수만큼만 출력):
     1행: [종목 기본정보 (A1:D1)] | [시가총액 대비 (순)매수 순위 (E1:I1)] | [(순)매수대금 순위 (J1:N1)]
     2행: 종목코드 | 종목명 | 업종 | 시가총액(억원) | 금융투자 | 투신 | 사모 | 연기금 | 외국인 | 금융투자 | 투신 | 사모 | 연기금 | 외국인
     """
@@ -333,7 +331,6 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
     mcap_rank_group = "시가총액 대비 매수 순위" if mode == "매수상위" else "시가총액 대비 순매수 순위"
     amt_rank_group = "매수대금 순위" if mode == "매수상위" else "순매수대금 순위"
 
-    # 1행 그룹 병합 및 스타일
     group_specs = [
         (1, 4, "종목 기본정보", "164E63"),
         (5, 9, mcap_rank_group, "0F766E"),
@@ -341,7 +338,6 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
     ]
     thin_side = Side(border_style="thin", color="CBD5E1")
     med_divider = Side(border_style="medium", color="475569")
-    border_std = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
     ws.row_dimensions[1].height = 24
     for start_col, end_col, title_text, hex_bg in group_specs:
@@ -362,7 +358,6 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
                 bottom=thin_side,
             )
 
-    # 2행 세부 컬럼 헤더
     sub_headers = [col_tuple[1] for col_tuple in df.columns]
     ws.row_dimensions[2].height = 22
     for c_idx, h_text in enumerate(sub_headers, start=1):
@@ -378,7 +373,6 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
             bottom=med_divider,
         )
 
-    # 데이터 행
     body_font = Font(name="맑은 고딕", size=10, color="111827")
     top_rank_fill = PatternFill(start_color="FEF9C3", end_color="FEF9C3", fill_type="solid")
     top_rank_font = Font(name="맑은 고딕", size=10, bold=True, color="B91C1C")
@@ -414,7 +408,6 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
                     cell.fill = top_rank_fill
                     cell.font = top_rank_font
 
-    # 열 너비 조정
     col_widths = {
         1: 12,
         2: 20,
@@ -435,9 +428,14 @@ def render():
     now = datetime.now(KST)
     today_str = now.strftime("%Y%m%d")
 
+    if "top_buys_file_store" not in st.session_state:
+        st.session_state["top_buys_file_store"] = {}
+    if "top_buys_uploader_gen" not in st.session_state:
+        st.session_state["top_buys_uploader_gen"] = 0
+
     st.markdown(f"## 📊 {MENU_NAME}")
 
-    col_m1, col_m2, col_m3 = st.columns([3.2, 3.8, 3.0])
+    col_m1, col_m2, col_m3, col_m4 = st.columns([2.5, 3.3, 2.7, 1.5])
     with col_m1:
         mode = st.radio(
             "1️⃣ 집계 기준 선택",
@@ -462,6 +460,17 @@ def render():
             horizontal=True,
             key="top_buys_sort_metric_radio",
         )
+    with col_m4:
+        display_limit = int(
+            st.number_input(
+                "4️⃣ 출력 갯수",
+                min_value=1,
+                max_value=5000,
+                value=50,
+                step=10,
+                key="top_buys_display_limit",
+            )
+        )
 
     col_name_used = "G열 (거래대금_매수)" if mode == "매수상위" else "H열 (거래대금_순매수)"
     output_filename = (
@@ -473,7 +482,8 @@ def render():
     st.caption(
         f"집계 기준: **{mode}** ({col_name_used}) | "
         f"정렬 기준: **{sort_investor} · {sort_metric} 오름차순(1위→)** | "
-        f"다운로드 파일명: **`{output_filename}`**"
+        f"화면 및 엑셀 출력: **상위 {display_limit:,}개** | "
+        f"파일명: **`{output_filename}`**"
     )
 
     with st.expander("📁 업로드 파일 구조 안내", expanded=False):
@@ -489,18 +499,39 @@ def render():
             """
         )
 
-    uploaded_files = st.file_uploader(
-        "엑셀 파일들을 선택하거나 드래그하여 업로드하세요 (.xlsx / .xls)",
-        type=["xlsx", "xls", "csv"],
-        accept_multiple_files=True,
-        key="top_buys_today_files",
-    )
+    col_up, col_clear = st.columns([8.2, 1.8])
+    with col_up:
+        newly_uploaded = st.file_uploader(
+            "엑셀 파일들을 선택하거나 드래그하여 업로드하세요 (여러 번 나누어 추가 업로드 가능)",
+            type=["xlsx", "xls", "csv"],
+            accept_multiple_files=True,
+            key=f"top_buys_today_files_{st.session_state['top_buys_uploader_gen']}",
+        )
+    with col_clear:
+        st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+        if st.button("🗑️ 업로드 초기화", use_container_width=True, key="clear_top_buys_files"):
+            st.session_state["top_buys_file_store"] = {}
+            st.session_state["top_buys_uploader_gen"] += 1
+            st.rerun()
 
-    if not uploaded_files:
+    if newly_uploaded:
+        added_any = False
+        for f_item in newly_uploaded:
+            fname = (f_item.name or "").strip()
+            if fname:
+                st.session_state["top_buys_file_store"][fname] = f_item.getvalue()
+                added_any = True
+        if added_any:
+            st.session_state["top_buys_uploader_gen"] += 1
+            st.rerun()
+
+    stored_files: dict[str, bytes] = st.session_state["top_buys_file_store"]
+
+    if not stored_files:
         st.info("엑셀 파일들을 업로드하면 투자자별 시가총액 대비 순위 및 (순)매수대금 순위를 계산하고 다운로드 버튼을 표시합니다.")
         return
 
-    investor_files, mcap_file, all_stocks_file, unmatched = _classify_uploaded_files(uploaded_files)
+    investor_files, mcap_file, all_stocks_file, unmatched = _classify_stored_files(stored_files)
 
     st_cols = st.columns(7)
     for idx, (_, inv_name) in enumerate(INVESTOR_FILE_SPECS):
@@ -520,6 +551,8 @@ def render():
         else:
             st.warning("⬜ 전종목")
 
+    st.caption(f"현재 누적 업로드된 파일 ({len(stored_files)}개): {', '.join(stored_files.keys())}")
+
     if unmatched:
         st.warning(f"분류되지 않은 파일: {', '.join(unmatched)}")
 
@@ -529,24 +562,24 @@ def render():
 
     try:
         investor_dfs: dict[str, pd.DataFrame] = {}
-        for inv_name, f_obj in investor_files.items():
-            raw_df = _read_excel_bytes(f_obj.getvalue(), f_obj.name or "")
+        for inv_name, (fname, raw_bytes) in investor_files.items():
+            raw_df = _read_excel_bytes(raw_bytes, fname)
             investor_dfs[inv_name] = _parse_investor_excel(raw_df, inv_name)
 
         mcap_df = None
         if mcap_file is not None:
-            raw_mcap = _read_excel_bytes(mcap_file.getvalue(), mcap_file.name or "")
+            raw_mcap = _read_excel_bytes(mcap_file[1], mcap_file[0])
             mcap_df = _parse_market_cap_excel(raw_mcap)
 
         all_stocks_df = None
         if all_stocks_file is not None:
-            raw_all = _read_excel_bytes(all_stocks_file.getvalue(), all_stocks_file.name or "")
+            raw_all = _read_excel_bytes(all_stocks_file[1], all_stocks_file[0])
             all_stocks_df = _parse_all_stocks_excel(raw_all)
     except Exception as exc:
         st.error(f"엑셀 처리 중 오류가 발생했습니다: {exc}")
         return
 
-    result_df = _build_rank_dataframe(
+    full_result_df = _build_rank_dataframe(
         investor_dfs=investor_dfs,
         mcap_df=mcap_df,
         all_stocks_df=all_stocks_df,
@@ -555,22 +588,24 @@ def render():
         sort_metric=sort_metric,
     )
 
-    if result_df.empty:
+    if full_result_df.empty:
         st.error("집계할 유효한 데이터가 없습니다.")
         return
 
-    xlsx_bytes = _export_grouped_header_xlsx(result_df, mode=mode)
+    # 지정된 출력 갯수만큼만 슬라이싱 (화면 및 엑셀 동일)
+    sliced_result_df = full_result_df.head(display_limit).reset_index(drop=True)
+    xlsx_bytes = _export_grouped_header_xlsx(sliced_result_df, mode=mode)
 
     col_info, col_btn = st.columns([6, 4])
     with col_info:
-        top_name = result_df.iloc[0][("종목 기본정보", "종목명")]
+        top_name = sliced_result_df.iloc[0][("종목 기본정보", "종목명")]
         st.metric(
-            f"집계 종목 수 / {sort_investor}({sort_metric}) 1위",
-            f"{len(result_df):,}개 / {top_name}",
+            f"표시 종목 수 (전체 {len(full_result_df):,}개 중) / {sort_investor}({sort_metric}) 1위",
+            f"{len(sliced_result_df):,}개 / {top_name}",
         )
     with col_btn:
         st.download_button(
-            label=f"📥 {output_filename} 다운로드",
+            label=f"📥 {output_filename} 다운로드 ({len(sliced_result_df):,}개)",
             data=xlsx_bytes,
             file_name=output_filename,
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -579,7 +614,6 @@ def render():
             key="download_top_buys_today_xlsx",
         )
 
-    # 화면 미리보기용 DataFrame (MultiIndex 컬럼 그대로 2단 헤더 표시)
-    display_df = result_df.copy()
+    display_df = sliced_result_df.copy()
     display_df[("종목 기본정보", "시가총액(억원)")] = display_df[("종목 기본정보", "시가총액(억원)")].map(lambda x: f"{x:,}")
     st.dataframe(display_df, use_container_width=True, height=640)
