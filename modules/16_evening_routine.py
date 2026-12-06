@@ -687,6 +687,9 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
         for b in item_chart_dict.get("stage_blocks", [])
     ]
 
+    # 범례에서 STAGE_2가 가장 왼쪽에 오도록 블록 정렬 순서 조정
+    ordered_blocks = sorted(stage_blocks, key=lambda b: 0 if b["stage"] == STAGE_2 else 1)
+
     bench_label = str(item_chart_dict.get("benchmark", "KOSPI"))
     is_breakout = bool(item_chart_dict.get("is_breakout", False))
     brk_date_str = str(item_chart_dict.get("latest_breakout_date_str") or "")
@@ -736,7 +739,7 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
             )
 
     seen_stages: set[str] = set()
-    for blk in stage_blocks:
+    for blk in ordered_blocks:
         s_idx = blk["start_idx"]
         e_idx = min(len(s_close) - 1, blk["end_idx"] + 1)
         seg_slice = s_close.iloc[s_idx : e_idx + 1]
@@ -1353,6 +1356,27 @@ def _build_cached_chart_bundle(
     return pdf_bytes, chart_jsons
 
 
+def _render_chart_top_legend_with_fnguide(code: str, name: str) -> None:
+    """차트 상단에서 '2단계 (상승 국면)' 왼쪽에 FnGuide 링크 표시"""
+    url = _build_fnguide_url(code)
+    s2_color = STAGE_VISUAL_STYLE[STAGE_2]["line"]
+    html = (
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;'
+        'background-color:#111827;border:1px solid #1e293b;border-radius:6px;'
+        'padding:4px 10px;margin-bottom:4px;font-size:11.5px;">'
+        f'<a href="{url}" target="_blank" rel="noopener noreferrer" '
+        f'title="{name} ({code}) FnGuide 기업정보 열기" '
+        'style="color:#38bdf8;font-weight:700;text-decoration:none;">'
+        f'🔗 FnGuide ({code})</a>'
+        '<span style="color:#475569;">|</span>'
+        '<span style="display:inline-flex;align-items:center;gap:5px;color:#e2e8f0;font-weight:600;">'
+        f'<span style="display:inline-block;width:14px;height:3px;background-color:{s2_color};border-radius:2px;"></span>'
+        f'{STAGE_2}</span>'
+        '</div>'
+    )
+    st.markdown(html, unsafe_allow_html=True)
+
+
 def _render_13rs_stocks_and_pdf(
     stock_items: list[dict],
     section_title: str,
@@ -1443,6 +1467,8 @@ def _render_13rs_stocks_and_pdf(
                         _render_company_header_13rs(item, override_payload=None)
                 else:
                     _render_company_header_13rs(item, override_payload=None)
+
+                _render_chart_top_legend_with_fnguide(ser_item["code"], ser_item["name"])
 
                 fig_obj = pio.from_json(fig_json)
                 st.plotly_chart(
