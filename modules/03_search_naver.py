@@ -8,6 +8,7 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 from openpyxl import load_workbook
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -23,6 +24,8 @@ KST = ZoneInfo("Asia/Seoul")
 # 기본 API 키 설정 (필요시 UI에서 직접 수정 가능)
 DEFAULT_CLIENT_ID = "b0IWGOne3WaxxRJD4tV_"
 DEFAULT_CLIENT_SECRET = "YOyQkfImmL"
+
+FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
 
 
 # ==============================================================================
@@ -353,28 +356,98 @@ def fetch_stock_history(
 
 
 def build_external_links(keyword: str, resolved_name: str, code_6: str) -> tuple[str, str]:
-    """Google 검색 URL과 FnGuide Snapshot URL을 생성합니다."""
+    """
+    Google 뉴스(최근 1주) 검색 URL과 FnGuide URL을 생성합니다.
+    """
     target_name = (resolved_name or keyword).strip()
     google_query = f"{target_name} {code_6}".strip() if code_6 else target_name
     google_url = (
         "https://www.google.com/search?q="
-        + urllib.parse.quote(google_query)
+        f"{urllib.parse.quote(google_query)}"
+        "&newwindow=1&tbm=nws&tbs=qdr:w"
     )
     if code_6 and re.fullmatch(r"\d{6}", code_6):
-        fnguide_url = (
-            "https://comp.fnguide.com/SVO2/ASP/SVD_main.asp"
-            f"?pGB=1&gicode=A{code_6}&cID=&MenuYn=Y&ReportGB=&NewMenuID=101&stkGb=701"
-        )
+        fnguide_url = FNGUIDE_URL_TEMPLATE.format(code=code_6)
     else:
         fnguide_url = (
-            "https://www.google.com/search?q="
-            + urllib.parse.quote(f"site:comp.fnguide.com {target_name}")
+            "https://wcomp.fnguide.com/?c_id=AA&menu_type=01"
         )
     return google_url, fnguide_url
 
 
 # ==============================================================================
-# 4. 엑셀 파일 생성 (하이퍼링크 적용)
+# 4. 최근 돌파 감지 로직 (13_RS.py 규칙 적용)
+# ==============================================================================
+def _find_most_recent_breakout(
+    price_s: pd.Series,
+    ma_s: pd.Series,
+    vol_s: pd.Series,
+    vol_lookback: int = 4,
+    vol_mult: float = 2.0,
+) -> dict:
+    """
+    이동평균선 상향 돌파 + 직전 4봉 평균 거래량 대비 vol_mult(기본 2.0)배 이상인
+    가장 최근 돌파 시점을 반환합니다.
+    """
+    n = len(price_s)
+    curr_vol_last = float(vol_s.iloc[-1]) if n > 0 and not vol_s.empty else 0.0
+    prior_vol_last = (
+        vol_s.iloc[-(vol_lookback + 1) : -1]
+        if n >= (vol_lookback + 1)
+        else vol_s.iloc[:-1]
+    )
+    avg_prior_last = float(prior_vol_last.mean()) if not prior_vol_last.empty else 0.0
+    last_ratio = (curr_vol_last / avg_prior_last) if avg_prior_last > 0 else 0.0
+
+    if n < 2 or vol_s.empty:
+        return {
+            "has_recent_breakout": False,
+            "latest_breakout_date_str": None,
+            "latest_breakout_price": None,
+            "vol_ratio_4p": float(last_ratio),
+            "ref_ma_label": None,
+        }
+
+    for pos in range(n - 1, 0, -1):
+        curr_close = float(price_s.iloc[pos])
+        prev_close = float(price_s.iloc[pos - 1])
+        curr_ma = float(ma_s.iloc[pos]) if pd.notna(ma_s.iloc[pos]) else np.nan
+        prev_ma = float(ma_s.iloc[pos - 1]) if pd.notna(ma_s.iloc[pos - 1]) else np.nan
+
+        crossed = bool(
+            np.isfinite(curr_ma)
+            and np.isfinite(prev_ma)
+            and prev_close <= prev_ma
+            and curr_close >= curr_ma
+        )
+        if not crossed:
+            continue
+
+        curr_vol = float(vol_s.iloc[pos])
+        prior_start = max(0, pos - vol_lookback)
+        prior_vol = vol_s.iloc[prior_start:pos]
+        avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
+        vol_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
+
+        if vol_ratio >= vol_mult:
+            date_label = str(price_s.index[pos])
+            return {
+                "has_recent_breakout": True,
+                "latest_breakout_date_str": date_label,
+                "latest_breakout_price": curr_close,
+                "vol_ratio_4p": float(vol_ratio),
+            }
+
+    return {
+        "has_recent_breakout": False,
+        "latest_breakout_date_str": None,
+        "latest_breakout_price": None,
+        "vol_ratio_4p": float(last_ratio),
+    }
+
+
+# ==============================================================================
+# 5. 엑셀 파일 생성 (하이퍼링크 적용)
 # ==============================================================================
 def create_excel_with_hyperlinks(df, sheet_name="블로그글"):
     output = io.BytesIO()
@@ -404,7 +477,7 @@ def create_excel_with_hyperlinks(df, sheet_name="블로그글"):
 
 
 # ==============================================================================
-# 5. 차트 생성 (13_rs.py 스타일 적용 + 하단 블로그 검색량 유지)
+# 6. 차트 생성 (13_RS.py 돌파 로직 + 하단 블로그 검색량 유지 + 글자 겹침 방지)
 # ==============================================================================
 def build_price_and_blog_chart(
     result_df: pd.DataFrame,
@@ -413,7 +486,7 @@ def build_price_and_blog_chart(
     ticker: str | None,
     start_date: datetime,
     end_date: datetime,
-) -> go.Figure:
+) -> tuple[go.Figure, dict]:
     price_start_dt = end_date - timedelta(days=365)
     price_dates = pd.date_range(
         start=price_start_dt.strftime("%Y-%m-%d"),
@@ -452,19 +525,52 @@ def build_price_and_blog_chart(
     blog_merged["블로그건수"] = blog_merged["블로그건수"].fillna(0).astype(int)
     blog_merged["DateNum"] = blog_merged["Date"].str.replace("-", "", regex=False)
 
+    # 13_RS.py 규칙 기반 최근 돌파 탐색 (MA50 우선, 없으면 MA200 기준)
+    brk_info: dict = {
+        "has_recent_breakout": False,
+        "latest_breakout_date_str": None,
+        "latest_breakout_price": None,
+        "vol_ratio_4p": 0.0,
+        "ref_ma_label": "50일선",
+    }
+    if has_stock and "Close" in price_merged.columns and "Volume" in price_merged.columns:
+        s_close_idx = pd.Series(
+            price_merged["Close"].to_numpy(dtype=float),
+            index=price_merged["DateNum"].tolist(),
+        )
+        s_vol_idx = pd.Series(
+            price_merged["Volume"].to_numpy(dtype=float),
+            index=price_merged["DateNum"].tolist(),
+        )
+        for ma_col, ma_lbl in [("MA50", "50일선"), ("MA200", "200일선")]:
+            if ma_col in price_merged.columns:
+                s_ma_idx = pd.Series(
+                    price_merged[ma_col].to_numpy(dtype=float),
+                    index=price_merged["DateNum"].tolist(),
+                )
+                found = _find_most_recent_breakout(
+                    s_close_idx, s_ma_idx, s_vol_idx, vol_lookback=4, vol_mult=2.0
+                )
+                if found["has_recent_breakout"]:
+                    brk_info = {**found, "ref_ma_label": ma_lbl}
+                    break
+                brk_info["vol_ratio_4p"] = found["vol_ratio_4p"]
+                brk_info["ref_ma_label"] = ma_lbl
+
+    top_title = (
+        f"주가·이평선·거래량 ({ticker})"
+        if (has_stock and ticker)
+        else "주가·이평선·거래량 (최근 1년)"
+    )
+
     fig = make_subplots(
         rows=2,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.09,
-        row_heights=[0.70, 0.30],
+        vertical_spacing=0.14,
+        row_heights=[0.67, 0.33],
         specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
-        subplot_titles=(
-            f"주가·이동평균·거래량 추이 (최근 1년 · {ticker})"
-            if (has_stock and ticker)
-            else "주가·이동평균·거래량 추이 (최근 1년)",
-            "블로그 검색량 (일별 글 건수)",
-        ),
+        subplot_titles=(top_title, "블로그 검색량 (건)"),
     )
 
     if has_stock:
@@ -474,7 +580,7 @@ def build_price_and_blog_chart(
                     x=price_merged["DateNum"],
                     y=price_merged["Volume"],
                     name="거래량",
-                    marker=dict(color="rgba(148, 163, 184, 0.30)"),
+                    marker=dict(color="rgba(148, 163, 184, 0.28)"),
                     hovertemplate="날짜: %{x}<br>거래량: %{y:,.0f}주<extra></extra>",
                 ),
                 row=1,
@@ -482,14 +588,14 @@ def build_price_and_blog_chart(
                 secondary_y=True,
             )
 
-        label_name = f"{keyword} 종가 ({ticker})" if ticker else f"{keyword} 종가"
+        label_name = f"{keyword} 종가"
         fig.add_trace(
             go.Scatter(
                 x=price_merged["DateNum"],
                 y=price_merged["Close"],
                 name=label_name,
                 mode="lines",
-                line=dict(color="#38bdf8", width=2.4),
+                line=dict(color="#38bdf8", width=2.3),
                 hovertemplate="날짜: %{x}<br>종가: %{y:,.0f}원<extra></extra>",
             ),
             row=1,
@@ -525,11 +631,70 @@ def build_price_and_blog_chart(
                 secondary_y=False,
             )
 
+        if brk_info["has_recent_breakout"] and brk_info["latest_breakout_date_str"]:
+            brk_x_str = str(brk_info["latest_breakout_date_str"])
+            brk_y_val = float(brk_info["latest_breakout_price"])
+            brk_disp_date = f"{brk_x_str[:4]}-{brk_x_str[4:6]}-{brk_x_str[6:8]}"
+
+            fig.add_trace(
+                go.Scatter(
+                    x=[brk_x_str],
+                    y=[brk_y_val],
+                    mode="markers",
+                    name=f"최근돌파 ({brk_disp_date})",
+                    marker=dict(
+                        symbol="triangle-up",
+                        size=13,
+                        color="#facc15",
+                        line=dict(color="#0f172a", width=1.2),
+                    ),
+                    hovertemplate=(
+                        f"최근 돌파: {brk_disp_date}<br>"
+                        "돌파 종가: %{y:,.0f}원<br>"
+                        f"거래량 비율: {brk_info['vol_ratio_4p']:.2f}배 "
+                        f"({brk_info['ref_ma_label']} 돌파)<extra></extra>"
+                    ),
+                ),
+                row=1,
+                col=1,
+                secondary_y=False,
+            )
+
+            for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain")]:
+                fig.add_shape(
+                    type="line",
+                    x0=brk_x_str,
+                    x1=brk_x_str,
+                    y0=0,
+                    y1=1,
+                    xref=xref_name,
+                    yref=yref_name,
+                    line=dict(color="#facc15", width=1.2, dash="dot"),
+                    opacity=0.8,
+                    layer="above",
+                )
+
+            fig.add_annotation(
+                x=0.015,
+                y=0.95,
+                xref="x domain",
+                yref="y domain",
+                text=f"<b>최근돌파 · {brk_disp_date}</b>",
+                showarrow=False,
+                xanchor="left",
+                yanchor="top",
+                bgcolor="#f59e0b",
+                bordercolor="#fef08a",
+                borderwidth=1,
+                borderpad=3,
+                font=dict(size=10.5, color="#0f172a"),
+            )
+
     fig.add_trace(
         go.Bar(
             x=blog_merged["DateNum"],
             y=blog_merged["블로그건수"],
-            name="블로그 검색량 (건)",
+            name="블로그 검색량",
             marker=dict(color="#22c55e"),
             hovertemplate="날짜: %{x}<br>블로그 검색량: %{y}건<extra></extra>",
         ),
@@ -538,50 +703,65 @@ def build_price_and_blog_chart(
         secondary_y=False,
     )
 
+    # 서브플롯 타이틀 폰트 크기/위치 조정으로 겹침 방지
+    for ann in fig.layout.annotations:
+        ann.font.size = 12
+        ann.font.color = "#e2e8f0"
+
     fig.update_layout(
         title=dict(
-            text=f"<b>📈 {keyword} — 주가·이평선·거래량 & 블로그 검색량</b>",
-            font=dict(size=17),
+            text=f"<b>📈 {keyword} — 주가·돌파 & 블로그 검색량</b>",
+            font=dict(size=15, color="#f8fafc"),
+            x=0.01,
+            y=0.98,
         ),
         template="plotly_dark",
         paper_bgcolor="#0b1120",
         plot_bgcolor="#0f172a",
-        height=650,
-        margin=dict(l=15, r=15, t=78, b=20),
+        height=690,
+        margin=dict(l=55, r=20, t=105, b=55),
         hovermode="x unified",
         legend=dict(
             orientation="h",
             yanchor="bottom",
-            y=1.06,
-            xanchor="right",
-            x=1.0,
-            bgcolor="rgba(15, 23, 42, 0.7)",
+            y=1.07,
+            xanchor="left",
+            x=0.0,
+            font=dict(size=10.5),
+            bgcolor="rgba(15, 23, 42, 0.75)",
         ),
     )
 
     fig.update_xaxes(
         type="category",
         tickmode="auto",
-        nticks=8,
+        nticks=7,
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.12)",
+        tickfont=dict(size=10),
         row=1,
         col=1,
     )
     fig.update_xaxes(
         type="category",
-        title_text="날짜 (YYYYMMDD)",
+        title=dict(text="날짜 (YYYYMMDD)", font=dict(size=11)),
         tickmode="auto",
-        nticks=8,
+        nticks=7,
+        tickangle=-25,
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.12)",
+        tickfont=dict(size=10),
         row=2,
         col=1,
     )
 
     fig.update_yaxes(
-        title_text="주가 (원)" if has_stock else "주가 (데이터 없음)",
+        title=dict(
+            text="주가 (원)" if has_stock else "주가 (없음)",
+            font=dict(size=11),
+        ),
         tickformat=",",
+        tickfont=dict(size=10),
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.14)",
         row=1,
@@ -595,7 +775,7 @@ def build_price_and_blog_chart(
         else 1.0
     )
     fig.update_yaxes(
-        title_text="거래량 (주)",
+        title_text="",
         range=[0, max(max_vol, 1.0) * 4.2],
         showgrid=False,
         showticklabels=False,
@@ -606,7 +786,8 @@ def build_price_and_blog_chart(
 
     max_cnt = max(int(blog_merged["블로그건수"].max()), 1)
     fig.update_yaxes(
-        title_text="블로그 건수 (건)",
+        title=dict(text="검색량 (건)", font=dict(size=11)),
+        tickfont=dict(size=10),
         range=[0, max_cnt * 1.25],
         dtick=max(1, max_cnt // 4),
         showgrid=True,
@@ -616,17 +797,17 @@ def build_price_and_blog_chart(
         secondary_y=False,
     )
 
-    return fig
+    return fig, brk_info
 
 
 # ==============================================================================
-# 6. Streamlit 화면 렌더링
+# 7. Streamlit 화면 렌더링
 # ==============================================================================
 def render():
     st.title("🔍 네이버 블로그 제목 키워드 검색기")
     st.markdown(
         "네이버 블로그에서 검색 키워드가 **제목에 포함된 글**만 필터링해 최근 작성일 순으로 확인하고, "
-        "**최근 1년 주가·50일/200일 이평선·거래량과 하단 블로그 검색량**을 함께 비교합니다."
+        "**최근 1년 주가·50일/200일 이평선·최근 돌파 시점·거래량과 하단 블로그 검색량**을 함께 비교합니다."
     )
 
     with st.expander("🔑 네이버 API 키 설정", expanded=False):
@@ -911,13 +1092,13 @@ def render():
             )
         with act_col2:
             st.link_button(
-                label="🌐 Google 검색 열기",
+                label="🌐 Google 뉴스 (1주)",
                 url=google_url,
                 use_container_width=True,
             )
         with act_col3:
             st.link_button(
-                label="📑 FnGuide 바로가기",
+                label="📑 FnGuide 기업정보",
                 url=fnguide_url,
                 use_container_width=True,
             )
@@ -945,6 +1126,15 @@ def render():
 
         with right_col:
             st.subheader("📊 주가 및 블로그 검색량 추이")
+            fig, brk_info = build_price_and_blog_chart(
+                result_df=result_df,
+                df_stock=df_stock,
+                keyword=clean_kw,
+                ticker=ticker,
+                start_date=cutoff_dt,
+                end_date=now_kst,
+            )
+
             if df_stock.empty:
                 st.warning(
                     f"'{clean_kw}'의 주가 시세를 가져오지 못해 블로그 검색량만 표시합니다. "
@@ -955,17 +1145,16 @@ def render():
                     "%Y-%m-%d"
                 )
                 code_badge = f" · 코드 `{code_6}`" if code_6 else ""
+                brk_summary = ""
+                if brk_info.get("has_recent_breakout") and brk_info.get("latest_breakout_date_str"):
+                    raw_d = str(brk_info["latest_breakout_date_str"])
+                    fmt_d = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"
+                    brk_summary = (
+                        f" | 최근 돌파: {fmt_d} ({brk_info.get('ref_ma_label', '이평선')}, "
+                        f"거래량 {brk_info.get('vol_ratio_4p', 0.0):.2f}배)"
+                    )
                 st.caption(
-                    f"기준 종목: {resolved_name} ({ticker}){code_badge} | 주가·거래량: 최근 1년({one_yr_start_str} ~ {end_str}) · "
-                    "50일/200일선 포함 | 하단: 블로그 검색량(건)"
+                    f"{resolved_name} ({ticker}){code_badge} · {one_yr_start_str}~{end_str}{brk_summary}"
                 )
 
-            fig = build_price_and_blog_chart(
-                result_df=result_df,
-                df_stock=df_stock,
-                keyword=clean_kw,
-                ticker=ticker,
-                start_date=cutoff_dt,
-                end_date=now_kst,
-            )
             st.plotly_chart(fig, use_container_width=True)
