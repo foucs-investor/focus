@@ -1545,6 +1545,13 @@ def render():
         st.session_state["top_buys_generated_bundle"] = None
 
     st.markdown(f"## 📊 {MENU_NAME}")
+    st.markdown(
+        "자료 가져오는 곳: "
+        "[https://data.krx.co.kr/contents/MDC/MAIN/main/index.cmd]"
+        "(https://data.krx.co.kr/contents/MDC/MAIN/main/index.cmd)\n"
+        "[12010] 투자자별 순매수상위종목\n"
+        "[12001] 전종목 시세"
+    )
 
     col_m1, col_m2, col_m3, col_m4 = st.columns([2.4, 3.3, 2.7, 1.6])
     with col_m1:
