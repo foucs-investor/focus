@@ -734,7 +734,6 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
             col=1,
         )
 
-    # 200일 이동평균선 (범례 삭제: showlegend=False)
     fig.add_trace(
         go.Scatter(
             x=ma_line.index,
@@ -749,7 +748,6 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
         col=1,
     )
 
-    # Cup 곡선 (범례 삭제: showlegend=False)
     if cwh.get("cup_curve_dates") and cwh.get("cup_curve_prices"):
         cup_x = pd.to_datetime(cwh["cup_curve_dates"])
         cup_y = cwh["cup_curve_prices"]
@@ -778,7 +776,6 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
             col=1,
         )
 
-    # Handle 채널 (범례 삭제: showlegend=False)
     if cwh.get("handle_upper_dates") and cwh.get("handle_lower_dates"):
         hu_x = pd.to_datetime(cwh["handle_upper_dates"])
         hu_y = cwh["handle_upper_prices"]
@@ -1058,7 +1055,6 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
             pass
     plt.rcParams["axes.unicode_minus"] = False
 
-    # 업종(섹터)별 종목 개수 기준 내림차순 정렬 보장
     sec_counts = Counter(str(it.get("sector") or "기타") for it in items)
     sorted_items = sorted(
         items,
@@ -1125,10 +1121,8 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
                     ax_top.axvspan(dates[i], dates[i + 1], color=style["pdf_fill"], alpha=0.12, lw=0)
                     ax_top.plot(dates[i : i + 2], closes[i : i + 2], color=style["pdf_fill"], linewidth=1.5)
 
-                # 200일선 (범례 삭제: label 지정 안 함)
                 ax_top.plot(dates, ma_vals, color="#ea580c", linewidth=1.3, linestyle="--")
 
-                # Cup 곡선 (범례 삭제: label 지정 안 함)
                 if cwh.get("cup_curve_dates") and cwh.get("cup_curve_prices"):
                     cx = pd.to_datetime(cwh["cup_curve_dates"])
                     cy = np.array(cwh["cup_curve_prices"], dtype=float)
@@ -1146,7 +1140,6 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
                     if kr_prop and c_txt:
                         c_txt.set_fontproperties(kr_prop)
 
-                # Handle 채널 (범례 삭제: label 지정 안 함)
                 if cwh.get("handle_upper_dates") and cwh.get("handle_lower_dates"):
                     hux = pd.to_datetime(cwh["handle_upper_dates"])
                     huy = np.array(cwh["handle_upper_prices"], dtype=float)
@@ -1330,7 +1323,6 @@ def render():
         return
 
     st.success(f"총 **{len(df_data):,}개 종목**을 성공적으로 로드했습니다.")
-    # market 오른쪽에 섹터 컬럼이 포함된 미리보기 테이블 출력
     st.dataframe(df_data[["code", "name", "market", "섹터"]].head(10), use_container_width=True, hide_index=True)
 
     st.markdown("---")
@@ -1402,7 +1394,6 @@ def render():
             target_items = all_analyzed
             fallback_used = False
 
-        # 업종(섹터)별 종목 개수 내림차순 정렬 (PDF와 화면 모두 동일 기준)
         sec_counts = Counter(str(x.get("sector") or "기타") for x in target_items)
         target_items.sort(
             key=lambda x: (
@@ -1460,3 +1451,23 @@ def render():
             mime="application/pdf",
             type="primary",
             key="cwh_pdf_download_btn",
+        )
+
+        if isinstance(df_sec_summary, pd.DataFrame) and not df_sec_summary.empty:
+            st.markdown("### 📊 업종(섹터)별 분석 결과 요약 (내림차순)")
+            st.dataframe(df_sec_summary, use_container_width=True, hide_index=True)
+
+        st.markdown("---")
+        for i in range(0, len(items), 2):
+            cols = st.columns(2)
+            for c_idx in range(2):
+                idx = i + c_idx
+                if idx >= len(items):
+                    break
+                with cols[c_idx]:
+                    fig_obj = pio.from_json(cached["chart_jsons"][idx])
+                    st.plotly_chart(fig_obj, use_container_width=True, key=f"cwh_chart_{items[idx]['code']}_{idx}")
+
+
+if __name__ == "__main__":
+    render()
