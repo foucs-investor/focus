@@ -25,6 +25,14 @@ st.markdown(
         margin-top: 6px;
         margin-bottom: 10px;
     }
+    .menu-group-title {
+        font-size: 0.95rem;
+        font-weight: 700;
+        color: #38bdf8;
+        margin-top: 10px;
+        margin-bottom: 6px;
+        padding-left: 2px;
+    }
     .future-menu-box {
         border: 2px dashed #4B6B94;
         background-color: #132238;
@@ -35,11 +43,29 @@ st.markdown(
         font-weight: bold;
         margin-top: 20px;
     }
+    /* 결과 메뉴 버튼을 첨부 이미지(image_6865b7.png)처럼 좌측 정렬 다크 행 스타일로 구성 */
     div[data-testid="stSidebar"] .stButton > button {
-        padding: 0.28rem 0.55rem;
-        min-height: 2.05rem;
-        line-height: 1.2;
-        font-size: 0.85rem;
+        justify-content: flex-start !important;
+        text-align: left !important;
+        padding: 0.52rem 0.75rem !important;
+        min-height: 2.35rem !important;
+        line-height: 1.25 !important;
+        font-size: 0.88rem !important;
+        border-radius: 8px !important;
+        background-color: #0b1220 !important;
+        color: #f8fafc !important;
+        border: 1px solid #1e293b !important;
+        margin-bottom: 2px !important;
+    }
+    div[data-testid="stSidebar"] .stButton > button:hover {
+        border-color: #38bdf8 !important;
+        background-color: #111c33 !important;
+    }
+    div[data-testid="stSidebar"] .stButton > button[kind="primary"] {
+        background-color: #091e47 !important;
+        border: 1px solid #2563eb !important;
+        color: #f8fafc !important;
+        font-weight: 600 !important;
     }
 </style>
 """,
@@ -51,26 +77,27 @@ GROUP_NAMES = ["매일", "매주", "수시로"]
 DEFAULT_GROUP_MENUS: dict[str, list[str]] = {
     "매일": [
         "오늘 시장",
-        "10분 저녁 루틴",
-        "투자자별 (순)매수상위",
+        "주가 상대 비교",
+        "📈 전종목 사이클 분석 (PDF 출력)",
         "자료찾기_FROM_NAVER",
     ],
     "매주": [
-        "기업별 RS",
-        "주가 상대 비교",
-        "📈 전종목 사이클 분석 (PDF 출력)",        
         "가격분석",
         "기업별 이격도",
         "cup_with_handle",
         "📈 전종목 PSR 분석",
         "기업별 관심 블로그",
+        "아마존 트레킹",
         "와인스타인 4단계 분석",
         "섹터별 주식단계",
     ],
     "수시로": [
-        "FTD 체크",        
+        "FTD 체크",
+        "기업별 RS",
         "기업별 특징",
         "주요 일정",
+        "10분 저녁 루틴",
+        "투자자별 (순)매수상위",
         "엑셀->stocks.json변환",
     ],
 }
@@ -196,7 +223,7 @@ def _render_drag_editor_board(
     selected_menu: str | None,
     all_menus: list[str],
 ) -> None:
-    """수정 모드: 드래그로 순서/구분을 바꾸고 부모 입력창(dnd_layout_input)과 쿼리에 동기화"""
+    """수정 모드: 드래그로 순서/구분을 바꾸고 부모 입력창(dnd_layout_input)에 동기화"""
     menu_to_idx = {name: i for i, name in enumerate(all_menus)}
     compact_groups = {
         grp: [menu_to_idx[m] for m in grouped_menus.get(grp, []) if m in menu_to_idx]
@@ -327,74 +354,6 @@ def _render_drag_editor_board(
     components.html(html_code, height=560, scrolling=True)
 
 
-def _render_result_menu_view(grouped_menus: dict[str, list[str]], selected_menu: str | None) -> None:
-    """메뉴 순서 결정 이후 화면: 첨부 이미지(image_6865b7.png)와 동일한 그룹 카드/행 스타일 + 클릭 실행"""
-    payload_json = json.dumps(grouped_menus, ensure_ascii=False)
-    sel_json = json.dumps(selected_menu or "", ensure_ascii=False)
-
-    html_code = f"""
-    <div id="result-menu-root" style="font-family: sans-serif; color: #f8fafc;">
-      <div id="result-menu-groups"></div>
-    </div>
-    <script>
-      const groupedMenus = {payload_json};
-      const selectedMenu = {sel_json};
-      const groupOrder = ["매일", "매주", "수시로"];
-      const container = document.getElementById("result-menu-groups");
-
-      groupOrder.forEach((grp) => {{
-        const box = document.createElement("div");
-        box.style.background = "#080d18";
-        box.style.border = "1px solid #152238";
-        box.style.borderRadius = "10px";
-        box.style.padding = "10px";
-        box.style.marginBottom = "14px";
-
-        const hdr = document.createElement("div");
-        hdr.textContent = grp;
-        hdr.style.fontWeight = "700";
-        hdr.style.fontSize = "14.5px";
-        hdr.style.color = "#38bdf8";
-        hdr.style.marginBottom = "8px";
-        box.appendChild(hdr);
-
-        (groupedMenus[grp] || []).forEach((item) => {{
-          const row = document.createElement("div");
-          const isSel = item === selectedMenu;
-          row.textContent = (isSel ? "● " : "⋮⋮ ") + item;
-          row.style.padding = "9px 12px";
-          row.style.margin = "6px 0";
-          row.style.borderRadius = "8px";
-          row.style.fontSize = "13.5px";
-          row.style.cursor = "pointer";
-          row.style.background = isSel ? "#091e47" : "#0b1220";
-          row.style.color = "#f8fafc";
-          row.style.border = isSel ? "1px solid #2563eb" : "1px solid #1e293b";
-
-          row.addEventListener("mouseenter", () => {{
-            if (!isSel) row.style.borderColor = "#334155";
-          }});
-          row.addEventListener("mouseleave", () => {{
-            if (!isSel) row.style.borderColor = "#1e293b";
-          }});
-          row.addEventListener("click", () => {{
-            try {{
-              const parentUrl = new URL(window.parent.location.href);
-              parentUrl.searchParams.set("pick_menu", encodeURIComponent(item));
-              window.parent.location.href = parentUrl.toString();
-            }} catch (e) {{}}
-          }});
-
-          box.appendChild(row);
-        }});
-
-        container.appendChild(box);
-      }});
-    </script>
-    """
-    components.html(html_code, height=580, scrolling=True)
-
-
 modules_dict, module_load_errors = load_modules()
 available_menu_names = list(modules_dict.keys())
 
@@ -405,18 +364,6 @@ if "menu_layout" not in st.session_state:
     st.session_state["menu_layout"] = _sync_layout_with_modules(_load_saved_layout(), available_menu_names)
 else:
     st.session_state["menu_layout"] = _sync_layout_with_modules(st.session_state["menu_layout"], available_menu_names)
-
-# 결과 메뉴 카드 클릭 시 해당 메뉴 선택
-if "pick_menu" in st.query_params:
-    picked_raw = str(st.query_params.get("pick_menu", "") or "")
-    picked_name = unquote(picked_raw).strip()
-    try:
-        del st.query_params["pick_menu"]
-    except Exception:
-        pass
-    if picked_name in modules_dict:
-        st.session_state["selected_menu_name"] = picked_name
-    st.rerun()
 
 alert_banner = st.session_state.pop("save_alert_msg", None)
 if alert_banner:
@@ -478,10 +425,24 @@ with st.sidebar:
                 st.session_state["menu_drag_mode"] = True
                 st.rerun()
 
-            _render_result_menu_view(
-                st.session_state["menu_layout"],
-                st.session_state.get("selected_menu_name"),
-            )
+            for grp in GROUP_NAMES:
+                grp_items = st.session_state["menu_layout"].get(grp, [])
+                with st.container(border=True):
+                    st.markdown(f'<div class="menu-group-title">{grp}</div>', unsafe_allow_html=True)
+                    if not grp_items:
+                        st.caption("등록된 메뉴가 없습니다.")
+                        continue
+                    for idx, menu_name in enumerate(grp_items):
+                        is_selected = st.session_state.get("selected_menu_name") == menu_name
+                        prefix = "● " if is_selected else "⋮⋮ "
+                        if st.button(
+                            f"{prefix}{menu_name}",
+                            key=f"run_menu_{grp}_{idx}_{menu_name}",
+                            type="primary" if is_selected else "secondary",
+                            use_container_width=True,
+                        ):
+                            st.session_state["selected_menu_name"] = menu_name
+                            st.rerun()
     else:
         st.warning("modules 폴더에 등록할 프로그램 파일이 없습니다.")
 
