@@ -1,404 +1,1081 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
+# pages/06_cup_with_handle.py (또는 modules/06_cup_with_handle.py)
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
-import FinanceDataReader as fdr
-from pykrx import stock
-import io
-import os
+import hashlib
+from io import BytesIO
+from pathlib import Path
+import subprocess
+import sys
+from zoneinfo import ZoneInfo
 
-# PDF 생성 관련 ReportLab 라이브러리
-from reportlab.lib.pagesizes import letter, A4
-from reportlab.platypus import SimpleDocTemplate, Image, PageBreak, Paragraph, Spacer
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.pdfgen import canvas
+import FinanceDataReader as fdr
+import matplotlib.dates as mdates
+import matplotlib.font_manager as fm
+from matplotlib.backends.backend_pdf import PdfPages
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import plotly.io as pio
+from plotly.subplots import make_subplots
+import streamlit as st
+import yfinance as yf
 
 MENU_NAME = "cup_with_handle"
+KST = ZoneInfo("Asia/Seoul")
 
-# 한글 폰트 설정 (Windows 기준 Malgun Gothic, Mac 기준 AppleGothic / 없을 시 기본 폰트)
-try:
-    if os.name == 'nt':
-        plt.rc('font', family='Malgun Gothic')
-    else:
-        plt.rc('font', family='AppleGothic')
-    plt.rcParams['axes.unicode_minus'] = False
-except Exception:
-    pass
+STAGE_1 = "1단계 (바닥/기초)"
+STAGE_2 = "2단계 (상승 국면)"
+STAGE_3 = "3단계 (천장/횡보)"
+STAGE_4 = "4단계 (하락 국면)"
+STAGE_NA = "데이터 부족"
+
+STAGE_SORT_ORDER: dict[str, int] = {
+    STAGE_1: 1,
+    STAGE_2: 2,
+    STAGE_3: 3,
+    STAGE_4: 4,
+    STAGE_NA: 99,
+}
+
+STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
+    STAGE_1: {
+        "line": "#10b981",
+        "fill": "rgba(16, 185, 129, 0.10)",
+        "pdf_fill": "#10b981",
+        "short": "1단계 (S1)",
+    },
+    STAGE_2: {
+        "line": "#22c55e",
+        "fill": "rgba(34, 197, 94, 0.14)",
+        "pdf_fill": "#22c55e",
+        "short": "2단계 (S2)",
+    },
+    STAGE_3: {
+        "line": "#f59e0b",
+        "fill": "rgba(245, 158, 11, 0.12)",
+        "pdf_fill": "#f59e0b",
+        "short": "3단계 (S3)",
+    },
+    STAGE_4: {
+        "line": "#ef4444",
+        "fill": "rgba(239, 68, 68, 0.12)",
+        "pdf_fill": "#ef4444",
+        "short": "4단계 (S4)",
+    },
+    STAGE_NA: {
+        "line": "#94a3b8",
+        "fill": "rgba(148, 163, 184, 0.08)",
+        "pdf_fill": "#94a3b8",
+        "short": "N/A",
+    },
+}
 
 
-def determine_stock_cycle_stage(stock_data):
-    """주가 사이클 단계 판단 함수"""
-    current_price = stock_data['Close'].iloc[-1]
-    current_ma200 = stock_data['MA200'].iloc[-1]
+def _normalize_market_label(raw_market: str) -> str:
+    m = (raw_market or "").strip().upper()
+    if "KOSDAQ" in m or m in {"KQ", "코스닥"}:
+        return "KOSDAQ"
+    return "KOSPI"
 
-    # MA200의 기울기 계산 (최근 10일 간의 일일 평균 변화량)
-    if len(stock_data) >= 10:
-        ma200_slope = (stock_data['MA200'].iloc[-1] - stock_data['MA200'].iloc[-10]) / 10
-    else:
-        ma200_slope = 0
 
-    # 최근 30일 가격 범위 (변동성 확인)
-    if len(stock_data) >= 30:
-        recent_price_range = stock_data['Close'].iloc[-30:].max() - stock_data['Close'].iloc[-30:].min()
-        recent_price_avg = stock_data['Close'].iloc[-30:].mean()
-    else:
-        recent_price_range = 0
-        recent_price_avg = current_price
+def _is_kosdaq_market(market: str) -> bool:
+    return "KOSDAQ" in (market or "").strip().upper() or (market or "").strip().upper() == "KQ"
 
-    consolidation_threshold = 0.1 * recent_price_avg
 
-    # 주가 사이클 단계 판단
-    if current_price < current_ma200:
-        if ma200_slope < 0:
-            stage = 4  # Stage 4: Declining
-        else:
-            stage = 1  # Stage 1: Basing
-    else:
-        if ma200_slope > 0:
-            stage = 2  # Stage 2: Advancing
-        else:
-            if recent_price_range < consolidation_threshold:
-                stage = 3  # Stage 3: Distribution
+def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
+    """엑셀 파일(.xlsx / .xls)에서 종목코드, 종목명, 시장구분 추출"""
+    try:
+        raw_df = pd.read_excel(BytesIO(file_bytes), dtype=str)
+    except Exception as exc:
+        return pd.DataFrame(), f"엑셀 파일을 읽는 중 오류가 발생했습니다: {exc}"
+
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame(), "업로드된 엑셀 파일에 데이터가 없습니다."
+
+    cols_map = {str(c).strip().lower(): c for c in raw_df.columns}
+    code_col = next((cols_map[k] for k in ["종목코드", "코드", "code", "symbol", "ticker", "종목번호"] if k in cols_map), None)
+    name_col = next((cols_map[k] for k in ["종목명", "기업명", "이름", "name", "company", "종목"] if k in cols_map), None)
+    market_col = next((cols_map[k] for k in ["시장구분", "시장", "market", "소속시장", "거래소"] if k in cols_map), None)
+
+    records: list[dict] = []
+    seen_codes: set[str] = set()
+
+    if code_col is not None or name_col is not None:
+        for _, row in raw_df.iterrows():
+            raw_code = str(row[code_col]).strip() if code_col is not None else ""
+            raw_name = str(row[name_col]).strip() if name_col is not None else ""
+            if raw_code.lower() in {"", "nan", "none"} and raw_name.lower() in {"", "nan", "none"}:
+                continue
+
+            digits = "".join(ch for ch in raw_code.split(".")[0] if ch.isalnum())
+            if digits.isdigit():
+                code = digits.zfill(6)
+            elif len(digits) == 6:
+                code = digits.upper()
             else:
-                stage = 2  # Stage 2: Advancing
+                continue
 
-    return stage
+            if code in seen_codes:
+                continue
+            seen_codes.add(code)
+
+            name = raw_name if raw_name and raw_name.lower() not in {"", "nan", "none"} else code
+            market = _normalize_market_label(str(row[market_col]).strip()) if market_col is not None else "KOSPI"
+            records.append({"code": code, "name": name, "market": market})
+    else:
+        try:
+            df_no_hdr = pd.read_excel(BytesIO(file_bytes), header=None, dtype=str).iloc[1:, :2].dropna()
+            for _, row in df_no_hdr.iterrows():
+                digits = "".join(ch for ch in str(row.iloc[0]).strip().split(".")[0] if ch.isalnum())
+                if not digits:
+                    continue
+                code = digits.zfill(6) if digits.isdigit() else digits[:6].upper()
+                if code in seen_codes:
+                    continue
+                seen_codes.add(code)
+                name = str(row.iloc[1]).strip() or code
+                records.append({"code": code, "name": name, "market": "KOSPI"})
+        except Exception as exc:
+            return pd.DataFrame(), f"엑셀 컬럼 파싱 실패: {exc}"
+
+    if not records:
+        return pd.DataFrame(), "유효한 6자리 종목코드를 찾지 못했습니다."
+
+    return pd.DataFrame(records), None
 
 
-def detect_cup_with_handle(stock_data):
+def _extract_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["Close", "Volume"])
+    work = df.copy()
+    if isinstance(work.columns, pd.MultiIndex):
+        work.columns = work.columns.get_level_values(0)
+    work.index = pd.to_datetime(work.index)
+    work = work.loc[~work.index.duplicated(keep="last")].sort_index()
+
+    col_map = {str(c).strip().lower(): c for c in work.columns}
+    close_col = col_map.get("close") or col_map.get("adj close")
+    vol_col = col_map.get("volume") or col_map.get("vol")
+    if close_col is None:
+        return pd.DataFrame(columns=["Close", "Volume"])
+
+    close_s = pd.to_numeric(work[close_col], errors="coerce").dropna()
+    if close_s.empty:
+        return pd.DataFrame(columns=["Close", "Volume"])
+
+    if vol_col is not None:
+        vol_s = pd.to_numeric(work[vol_col], errors="coerce").reindex(close_s.index).fillna(0.0)
+    else:
+        vol_s = pd.Series(0.0, index=close_s.index, dtype=float)
+
+    return pd.DataFrame({"Close": close_s, "Volume": vol_s})
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_benchmarks_daily() -> tuple[pd.Series, pd.Series]:
+    end_dt = datetime.now(KST).replace(tzinfo=None)
+    start_dt = end_dt - timedelta(days=365 * 3 + 60)
+
+    def _load_one(fdr_sym: str, yf_sym: str) -> pd.Series:
+        try:
+            df_f = fdr.DataReader(fdr_sym, start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d"))
+            df_c = _extract_ohlcv(df_f)
+            if not df_c.empty:
+                return df_c["Close"]
+        except Exception:
+            pass
+        try:
+            df_y = yf.download(yf_sym, start=start_dt, end=end_dt + timedelta(days=1), auto_adjust=True, progress=False)
+            df_c = _extract_ohlcv(df_y)
+            if not df_c.empty:
+                return df_c["Close"]
+        except Exception:
+            pass
+        return pd.Series(dtype=float)
+
+    return _load_one("KS11", "^KS11"), _load_one("KQ11", "^KQ11")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
+    end_dt = datetime.now(KST).replace(tzinfo=None)
+    start_dt = end_dt - timedelta(days=365 * 3 + 60)
+
+    df_out = pd.DataFrame(columns=["Close", "Volume"])
+    try:
+        raw_f = fdr.DataReader(code, start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d"))
+        df_out = _extract_ohlcv(raw_f)
+    except Exception:
+        pass
+
+    has_vol = (not df_out.empty) and (float(df_out["Volume"].sum()) > 0.0)
+    if len(df_out) < 200 or not has_vol:
+        suffixes = [".KQ", ".KS"] if _is_kosdaq_market(market) else [".KS", ".KQ"]
+        for sfx in suffixes:
+            try:
+                raw_y = yf.download(
+                    f"{code}{sfx}",
+                    start=start_dt,
+                    end=end_dt + timedelta(days=1),
+                    auto_adjust=True,
+                    progress=False,
+                )
+                df_y = _extract_ohlcv(raw_y)
+                if not df_y.empty:
+                    if len(df_y) > len(df_out):
+                        df_out = df_y
+                    elif not has_vol and float(df_y["Volume"].sum()) > 0.0:
+                        df_out["Volume"] = df_y["Volume"].reindex(df_out.index).fillna(0.0)
+                        has_vol = True
+                    if len(df_out) >= 200 and has_vol:
+                        break
+            except Exception:
+                continue
+
+    return df_out
+
+
+def _compute_daily_mansfield_rs(s_daily: pd.Series, bench_daily: pd.Series) -> tuple[pd.Series, pd.Series]:
+    s_clean = pd.to_numeric(s_daily, errors="coerce").ffill().bfill()
+    if bench_daily is None or bench_daily.empty:
+        zeros = pd.Series(0.0, index=s_clean.index, dtype=float)
+        ones = pd.Series(1.0, index=s_clean.index, dtype=float)
+        return zeros, ones
+
+    b_aligned = pd.to_numeric(bench_daily, errors="coerce").ffill().bfill().reindex(s_clean.index).ffill().bfill()
+    rs_ratio = (s_clean / b_aligned.replace(0.0, np.nan)).replace([np.inf, -np.inf], np.nan).ffill().bfill()
+    min_p = min(200, max(20, len(s_clean) // 2))
+    rs_ma200 = rs_ratio.rolling(window=200, min_periods=min_p).mean()
+    mrs = ((rs_ratio / rs_ma200.replace(0.0, np.nan)) - 1.0) * 100.0
+    mrs = mrs.replace([np.inf, -np.inf], np.nan).interpolate(method="linear", limit_direction="both").fillna(0.0)
+
+    t_1d = s_clean.pct_change(1)
+    b_1d = b_aligned.pct_change(1)
+    denom = np.where(b_1d.abs() >= 1e-5, b_1d, np.where(b_1d >= 0, 1e-5, -1e-5))
+    rs_1d = pd.Series(t_1d.to_numpy(dtype=float) / denom, index=s_clean.index, dtype=float)
+    rs_1d = rs_1d.replace([np.inf, -np.inf], np.nan).interpolate(method="linear", limit_direction="both").fillna(1.0)
+    return mrs, rs_1d
+
+
+def _classify_stage_sequence(series_close: pd.Series, ma_line: pd.Series, slope_lookback: int = 20, slope_threshold: float = 0.25) -> list[str]:
+    stages: list[str] = []
+    closes = series_close.to_numpy(dtype=float)
+    mas = ma_line.to_numpy(dtype=float)
+    prev_trend: str | None = None
+
+    for i in range(len(series_close)):
+        c_val = closes[i]
+        m_val = mas[i]
+        prev_m = mas[max(0, i - slope_lookback)]
+
+        if not (np.isfinite(c_val) and np.isfinite(m_val) and np.isfinite(prev_m)) or m_val <= 0:
+            stages.append(STAGE_NA)
+            continue
+
+        ma_slope_pct = ((m_val - prev_m) / prev_m * 100.0) if prev_m > 0 else 0.0
+        if c_val >= m_val and ma_slope_pct > slope_threshold:
+            stage = STAGE_2
+            prev_trend = "2단계"
+        elif c_val < m_val and ma_slope_pct < -slope_threshold:
+            stage = STAGE_4
+            prev_trend = "4단계"
+        else:
+            if prev_trend == "2단계":
+                stage = STAGE_3
+            elif prev_trend == "4단계":
+                stage = STAGE_1
+            else:
+                stage = STAGE_3 if c_val >= m_val else STAGE_1
+        stages.append(stage)
+    return stages
+
+
+def _build_stage_blocks(series_close: pd.Series, stages: list[str]) -> list[dict]:
+    blocks: list[dict] = []
+    if len(series_close) == 0 or not stages:
+        return blocks
+    start_idx = 0
+    cur_stage = stages[0]
+    for i in range(1, len(stages)):
+        if stages[i] != cur_stage:
+            blocks.append({
+                "stage": cur_stage,
+                "start_idx": start_idx,
+                "end_idx": i - 1,
+                "start_date": series_close.index[start_idx].strftime("%Y-%m-%d"),
+                "end_date": series_close.index[i - 1].strftime("%Y-%m-%d"),
+            })
+            start_idx = i
+            cur_stage = stages[i]
+    blocks.append({
+        "stage": cur_stage,
+        "start_idx": start_idx,
+        "end_idx": len(series_close) - 1,
+        "start_date": series_close.index[start_idx].strftime("%Y-%m-%d"),
+        "end_date": series_close.index[len(series_close) - 1].strftime("%Y-%m-%d"),
+    })
+    return blocks
+
+
+def _find_most_recent_breakout(s_series: pd.Series, ma_line: pd.Series, vol_series: pd.Series, vol_lookback: int = 20, vol_mult: float = 2.0) -> dict:
+    n = len(s_series)
+    curr_vol_last = float(vol_series.iloc[-1]) if n > 0 and not vol_series.empty else 0.0
+    prior_vol_last = vol_series.iloc[-(vol_lookback + 1) : -1] if n >= (vol_lookback + 1) else vol_series.iloc[:-1]
+    avg_prior_last = float(prior_vol_last.mean()) if not prior_vol_last.empty else 0.0
+    last_ratio = (curr_vol_last / avg_prior_last) if avg_prior_last > 0 else 0.0
+
+    for pos in range(n - 1, 0, -1):
+        curr_close = float(s_series.iloc[pos])
+        prev_close = float(s_series.iloc[pos - 1])
+        curr_ma = float(ma_line.iloc[pos]) if pd.notna(ma_line.iloc[pos]) else np.nan
+        prev_ma = float(ma_line.iloc[pos - 1]) if pd.notna(ma_line.iloc[pos - 1]) else np.nan
+
+        if np.isfinite(curr_ma) and np.isfinite(prev_ma) and prev_close <= prev_ma and curr_close >= curr_ma:
+            prior_vol = vol_series.iloc[max(0, pos - vol_lookback) : pos]
+            avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
+            vol_ratio = (float(vol_series.iloc[pos]) / avg_prior_vol) if avg_prior_vol > 0 else 0.0
+            if vol_ratio >= vol_mult:
+                dt_obj = pd.Timestamp(s_series.index[pos])
+                return {
+                    "has_recent_breakout": True,
+                    "latest_breakout_date": dt_obj.strftime("%Y-%m-%d"),
+                    "latest_breakout_price": curr_close,
+                    "vol_ratio": float(vol_ratio),
+                }
+
+    return {
+        "has_recent_breakout": False,
+        "latest_breakout_date": None,
+        "latest_breakout_price": None,
+        "vol_ratio": float(last_ratio),
+    }
+
+
+def detect_cup_with_handle_geometry(s_daily_full: pd.Series) -> dict | None:
     """
-    윌리엄 오닐의 컵 위드 핸들(Cup with Handle) 패턴 감지 함수
-    부합할 경우 컵과 핸들의 주요 위치 메타데이터(dict) 반환, 아닐 경우 None 반환
+    컵 위드 핸들(Cup with Handle) 패턴 감지 및
+    첨부 이미지(image_59083d.png) 형태의 Cup 하단 곡선 + Handle 하락 채널 좌표 산출
     """
-    if len(stock_data) < 200:
+    if s_daily_full is None or len(s_daily_full) < 200:
         return None
 
-    df = stock_data.iloc[-200:].copy()
-    
-    # 1. 기본 추세 확인: 200일 이동평균선 위에 위치
-    current_price = df['Close'].iloc[-1]
-    ma200 = df['Close'].rolling(window=200, min_periods=50).mean().iloc[-1]
-    if pd.isna(ma200) or current_price < ma200:
+    df = s_daily_full.iloc[-200:].copy()
+    ma200_s = s_daily_full.rolling(window=200, min_periods=50).mean().reindex(df.index)
+    curr_px = float(df.iloc[-1])
+    curr_ma200 = float(ma200_s.iloc[-1]) if pd.notna(ma200_s.iloc[-1]) else np.nan
+    if not np.isfinite(curr_ma200) or curr_px < curr_ma200:
         return None
 
-    # 2. 컵의 왼쪽 고점(Left Rim)과 바닥(Bottom) 탐색
     n = len(df)
-    first_half = df.iloc[:int(n * 0.6)]
+    first_half = df.iloc[: int(n * 0.6)]
     if first_half.empty:
         return None
-        
-    left_rim_idx = first_half['Close'].idxmax()
-    left_rim_price = first_half.loc[left_rim_idx, 'Close']
-    
-    after_left_rim = df.loc[left_rim_idx:]
-    if len(after_left_rim) < 30:
+
+    left_rim_idx = first_half.idxmax()
+    left_rim_px = float(first_half.loc[left_rim_idx])
+
+    after_left = df.loc[left_rim_idx:]
+    if len(after_left) < 30:
         return None
-        
-    cup_bottom_idx = after_left_rim['Close'].idxmin()
-    cup_bottom_price = after_left_rim.loc[cup_bottom_idx, 'Close']
-    
-    # 컵 깊이 확인 (10% ~ 45% 조정)
-    cup_depth = (left_rim_price - cup_bottom_price) / left_rim_price
+
+    cup_bottom_idx = after_left.idxmin()
+    cup_bottom_px = float(after_left.loc[cup_bottom_idx])
+    cup_depth = (left_rim_px - cup_bottom_px) / left_rim_px if left_rim_px > 0 else 0.0
     if not (0.10 <= cup_depth <= 0.45):
         return None
-        
-    # 3. 우측 고점(Right Rim) 확인
+
     after_bottom = df.loc[cup_bottom_idx:]
     if len(after_bottom) < 15:
         return None
-        
-    right_rim_idx = after_bottom['Close'].idxmax()
-    right_rim_price = after_bottom.loc[right_rim_idx, 'Close']
-    if not (0.85 * left_rim_price <= right_rim_price <= 1.08 * left_rim_price):
+
+    right_rim_idx = after_bottom.idxmax()
+    right_rim_px = float(after_bottom.loc[right_rim_idx])
+    if not (0.85 * left_rim_px <= right_rim_px <= 1.08 * left_rim_px):
         return None
-        
-    # 4. 핸들(Handle) 확인 (최근 25거래일 내 얕은 조정)
-    recent_df = df.iloc[-25:]
-    if recent_df.empty:
+
+    handle_len = min(25, max(8, len(df) // 8))
+    handle_df = df.iloc[-handle_len:]
+    if len(handle_df) < 5:
         return None
-        
-    handle_start_idx = recent_df.index[0]
-    handle_high = recent_df['Close'].max()
-    handle_low = recent_df['Close'].min()
-    handle_drop = (handle_high - handle_low) / handle_high
-    
-    # 핸들 깊이 (2% ~ 16%)
+
+    handle_start_idx = handle_df.index[0]
+    handle_end_idx = handle_df.index[-1]
+    handle_high = float(handle_df.max())
+    handle_low = float(handle_df.min())
+    handle_drop = (handle_high - handle_low) / handle_high if handle_high > 0 else 0.0
     if not (0.02 <= handle_drop <= 0.16):
         return None
-        
-    if current_price < handle_low * 0.95:
+
+    if curr_px < handle_low * 0.95:
         return None
 
-    cwh_info = {
-        'left_rim_idx': left_rim_idx,
-        'left_rim_price': left_rim_price,
-        'cup_bottom_idx': cup_bottom_idx,
-        'cup_bottom_price': cup_bottom_price,
-        'right_rim_idx': right_rim_idx,
-        'right_rim_price': right_rim_price,
-        'handle_start_idx': handle_start_idx,
-        'handle_high_price': handle_high,
-        'pivot_price': right_rim_price
+    # 1) Cup 하단 곡선 좌표(왼쪽 림 -> 컵 바닥 -> 오른쪽 림을 잇는 부드러운 2차 포물선/보간 곡선)
+    cup_sub = df.loc[left_rim_idx:right_rim_idx]
+    if len(cup_sub) >= 5:
+        t_cup = np.linspace(-1.0, 1.0, len(cup_sub))
+        # t=-1 -> left_rim_px, t=0 -> cup_bottom_px, t=+1 -> right_rim_px
+        a_quad = 0.5 * (left_rim_px + right_rim_px) - cup_bottom_px
+        b_lin = 0.5 * (right_rim_px - left_rim_px)
+        c_const = cup_bottom_px
+        cup_curve_y = a_quad * (t_cup ** 2) + b_lin * t_cup + c_const
+        # 바닥 주변이 과도하게 꺾이지 않도록 실제 저점 부근과 조화
+        cup_curve_dates = [d.strftime("%Y-%m-%d") for d in cup_sub.index]
+        cup_curve_prices = [float(v) for v in cup_curve_y]
+    else:
+        cup_curve_dates = [left_rim_idx.strftime("%Y-%m-%d"), cup_bottom_idx.strftime("%Y-%m-%d"), right_rim_idx.strftime("%Y-%m-%d")]
+        cup_curve_prices = [left_rim_px, cup_bottom_px, right_rim_px]
+
+    # 2) Handle 하락 채널 상단·하단 추세선 좌표 (첨부 이미지의 핸들 사선 채널)
+    h_vals = handle_df.to_numpy(dtype=float)
+    x_num = np.arange(len(h_vals), dtype=float)
+    # 핸들 구간에서 완만한 하락 기울기 산출 (데이터 기울기가 양수이거나 너무 평평하면 소폭 하락 기울기 적용)
+    slope_raw = float(np.polyfit(x_num, h_vals, 1)[0]) if len(h_vals) >= 2 else 0.0
+    channel_slope = min(slope_raw, -abs(handle_high - handle_low) / max(1.0, float(len(h_vals) - 1)) * 0.65)
+    if abs(channel_slope) < 1e-6:
+        channel_slope = -(handle_high * 0.0025)
+
+    upper_offset = max(float(np.max(h_vals - (h_vals[0] + channel_slope * x_num))), handle_high * 0.012)
+    lower_offset = max(float(np.max((h_vals[0] + channel_slope * x_num) - h_vals)), handle_high * 0.015)
+
+    h_start_str = pd.Timestamp(handle_start_idx).strftime("%Y-%m-%d")
+    h_end_str = pd.Timestamp(handle_end_idx).strftime("%Y-%m-%d")
+
+    upper_start_y = float(h_vals[0] + upper_offset)
+    upper_end_y = float(h_vals[0] + channel_slope * x_num[-1] + upper_offset)
+
+    lower_start_y = float(h_vals[0] - lower_offset)
+    lower_end_y = float(h_vals[0] + channel_slope * x_num[-1] - lower_offset)
+
+    return {
+        "left_rim_date": pd.Timestamp(left_rim_idx).strftime("%Y-%m-%d"),
+        "left_rim_price": left_rim_px,
+        "cup_bottom_date": pd.Timestamp(cup_bottom_idx).strftime("%Y-%m-%d"),
+        "cup_bottom_price": cup_bottom_px,
+        "right_rim_date": pd.Timestamp(right_rim_idx).strftime("%Y-%m-%d"),
+        "right_rim_price": right_rim_px,
+        "pivot_price": right_rim_px,
+        "cup_depth_pct": round(cup_depth * 100.0, 1),
+        "handle_drop_pct": round(handle_drop * 100.0, 1),
+        "cup_curve_dates": cup_curve_dates,
+        "cup_curve_prices": cup_curve_prices,
+        "handle_start_date": h_start_str,
+        "handle_end_date": h_end_str,
+        "handle_upper_dates": [h_start_str, h_end_str],
+        "handle_upper_prices": [upper_start_y, upper_end_y],
+        "handle_lower_dates": [h_start_str, h_end_str],
+        "handle_lower_prices": [lower_start_y, lower_end_y],
     }
 
-    return cwh_info
+
+def _analyze_cwh_stock(code: str, name: str, market: str, ohlcv_df: pd.DataFrame, kospi_daily: pd.Series, kosdaq_daily: pd.Series) -> dict | None:
+    if ohlcv_df is None or len(ohlcv_df) < 200:
+        return None
+
+    s_full = pd.to_numeric(ohlcv_df["Close"], errors="coerce").dropna()
+    v_full = pd.to_numeric(ohlcv_df["Volume"], errors="coerce").reindex(s_full.index).fillna(0.0)
+    if len(s_full) < 200:
+        return None
+
+    cwh_info = detect_cup_with_handle_geometry(s_full)
+    if cwh_info is None:
+        return None
+
+    use_kosdaq = _is_kosdaq_market(market)
+    bench_daily = kosdaq_daily if use_kosdaq else kospi_daily
+    bench_label = "KOSDAQ" if use_kosdaq else "KOSPI"
+
+    min_ma200 = min(200, max(20, len(s_full) // 2))
+    ma200_full = s_full.rolling(window=200, min_periods=min_ma200).mean()
+    vol_ma20_full = v_full.shift(1).rolling(window=20, min_periods=1).mean().fillna(0.0)
+    mrs_full, rs_1d_full = _compute_daily_mansfield_rs(s_full, bench_daily)
+    stage_full = pd.Series(_classify_stage_sequence(s_full, ma200_full), index=s_full.index, dtype=str)
+
+    # 최근 2년(약 504거래일) 차트 구간
+    cutoff = s_full.index.max() - pd.DateOffset(years=2)
+    mask_2y = s_full.index >= cutoff
+    if mask_2y.sum() < 60:
+        mask_2y = pd.Series(True, index=s_full.index)
+
+    s_view = s_full.loc[mask_2y]
+    v_view = v_full.loc[mask_2y]
+    vma_view = vol_ma20_full.loc[mask_2y]
+    ma_view = ma200_full.loc[mask_2y]
+    mrs_view = mrs_full.loc[mask_2y]
+    rs1d_view = rs_1d_full.loc[mask_2y]
+    st_view = stage_full.loc[mask_2y]
+    blocks = _build_stage_blocks(s_view, st_view.tolist())
+
+    curr_stage = str(st_view.iloc[-1])
+    curr_price = float(s_view.iloc[-1])
+    curr_ma200 = float(ma_view.dropna().iloc[-1]) if not ma_view.dropna().empty else np.nan
+    curr_mrs = float(mrs_view.iloc[-1]) if not mrs_view.empty else 0.0
+    dist_pct = ((curr_price - curr_ma200) / curr_ma200 * 100.0) if (np.isfinite(curr_ma200) and curr_ma200 > 0) else 0.0
+
+    brk = _find_most_recent_breakout(s_view, ma_view, v_view, vol_lookback=20, vol_mult=2.0)
+
+    return {
+        "code": code,
+        "name": name,
+        "market": market,
+        "benchmark": bench_label,
+        "stage": curr_stage,
+        "stage_order": STAGE_SORT_ORDER.get(curr_stage, 99),
+        "stage_color": STAGE_VISUAL_STYLE.get(curr_stage, STAGE_VISUAL_STYLE[STAGE_NA])["line"],
+        "curr_price": curr_price,
+        "curr_ma": curr_ma200,
+        "curr_rs": curr_mrs,
+        "dist_pct": dist_pct,
+        "is_breakout": bool(brk["has_recent_breakout"]),
+        "latest_breakout_date_str": brk["latest_breakout_date"],
+        "latest_breakout_price": brk["latest_breakout_price"],
+        "vol_ratio": float(brk["vol_ratio"]),
+        "cwh_info": cwh_info,
+        "dates": [d.strftime("%Y-%m-%d") for d in s_view.index],
+        "closes": s_view.tolist(),
+        "vols": v_view.tolist(),
+        "vol_ma": [float(x) if pd.notna(x) else 0.0 for x in vma_view.tolist()],
+        "ma": [float(x) if pd.notna(x) else np.nan for x in ma_view.tolist()],
+        "stages": st_view.tolist(),
+        "stage_blocks": blocks,
+        "rs": [float(x) if pd.notna(x) else 0.0 for x in mrs_view.tolist()],
+        "rs_1p": [float(x) if pd.notna(x) else 1.0 for x in rs1d_view.tolist()],
+    }
 
 
-def generate_single_stock_chart(ticker, name, stock_data, index_data, index_name, cycle_stage, cwh_info=None):
-    """단일 종목의 주가/거래량 및 RS 차트를 생성하며 CWH 패턴 구간을 표기"""
-    highest_price = stock_data['Close'].rolling(window=252, min_periods=1).max().iloc[-1]
-    lowest_price = stock_data['Close'].rolling(window=252, min_periods=1).min().iloc[-1]
+@st.cache_data(ttl=1800, show_spinner=False)
+def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
+    """13_RS 스타일 3단 차트 + Cup & Handle 곡선/채널 오버레이 Plotly JSON 생성"""
+    dates = pd.to_datetime(item["dates"])
+    s_close = pd.Series(item["closes"], index=dates, dtype=float)
+    vol_s = pd.Series(item["vols"], index=dates, dtype=float)
+    vol_ma_s = pd.Series(item["vol_ma"], index=dates, dtype=float)
+    ma_line = pd.Series(item["ma"], index=dates, dtype=float)
+    mrs_trend = pd.Series(item["rs"], index=dates, dtype=float)
+    rs_1p = pd.Series(item["rs_1p"], index=dates, dtype=float)
+    stage_series = pd.Series(item["stages"], index=dates, dtype=str)
 
-    fig = plt.figure(figsize=(12, 4.2), dpi=150)
-    ax1 = plt.subplot2grid((1, 2), (0, 0))
-    ax2 = plt.subplot2grid((1, 2), (0, 1))
+    stage_blocks = [
+        {
+            "stage": b["stage"],
+            "start_idx": int(b["start_idx"]),
+            "end_idx": int(b["end_idx"]),
+            "start_date": pd.Timestamp(b["start_date"]),
+            "end_date": pd.Timestamp(b["end_date"]),
+        }
+        for b in item.get("stage_blocks", [])
+    ]
+    ordered_blocks = sorted(stage_blocks, key=lambda b: 0 if b["stage"] == STAGE_2 else 1)
 
-    # [1] 좌측: 주가 및 200일 이동평균선
-    ax1.fill_between(stock_data.index, stock_data['Close'], color='lightgray', alpha=0.3, label='종가')
-    ax1.plot(stock_data.index, stock_data['Close'], color='black', linewidth=0.8)
-    ax1.plot(stock_data.index, stock_data['MA200'], color='red', linewidth=1, label='200일 MA')
+    bench_label = str(item.get("benchmark", "KOSPI"))
+    cwh = item.get("cwh_info") or {}
 
-    # 컵 & 핸들 패턴 표기 (강조)
-    if cwh_info is not None:
-        left_idx = cwh_info['left_rim_idx']
-        right_idx = cwh_info['right_rim_idx']
-        handle_start = cwh_info['handle_start_idx']
-        end_idx = stock_data.index[-1]
-        
-        # 1. Cup 영역 음영 강조 (하늘색)
-        ax1.axvspan(left_idx, right_idx, color='skyblue', alpha=0.25, label='Cup Section')
-        
-        # 2. Handle 영역 음영 강조 (주황색)
-        ax1.axvspan(handle_start, end_idx, color='orange', alpha=0.25, label='Handle Section')
-        
-        # 3. Pivot 돌파 기준선 (우측 고점)
-        ax1.axhline(cwh_info['pivot_price'], color='purple', linestyle='--', linewidth=1, label=f"Pivot: {int(cwh_info['pivot_price']):,}")
-        
-        # 4. 주요 포인트 마커 표기
-        ax1.scatter([left_idx, cwh_info['cup_bottom_idx'], right_idx], 
-                    [cwh_info['left_rim_price'], cwh_info['cup_bottom_price'], cwh_info['right_rim_price']], 
-                    color='blue', s=25, zorder=5)
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.055,
+        row_heights=[0.54, 0.20, 0.26],
+    )
 
-    if not np.isnan(highest_price):
-        ax1.scatter(stock_data.index[-1], highest_price, color='red', s=15)
-        ax1.text(stock_data.index[-1], highest_price, f'{int(highest_price):,}', fontsize=6, ha='right', color='red')
-    if not np.isnan(lowest_price):
-        ax1.scatter(stock_data.index[-1], lowest_price, color='blue', s=15)
-        ax1.text(stock_data.index[-1], lowest_price, f'{int(lowest_price):,}', fontsize=6, ha='right', color='blue')
+    for blk in stage_blocks:
+        st_label = blk["stage"]
+        style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE[STAGE_NA])
+        x0, x1 = blk["start_date"], blk["end_date"]
+        span_len = blk["end_idx"] - blk["start_idx"] + 1
+        fig.add_vrect(x0=x0, x1=x1, fillcolor=style["fill"], line_width=0, layer="below", row=1, col=1)
+        if span_len >= 15:
+            fig.add_annotation(
+                x=x0 + (x1 - x0) / 2,
+                y=1.0,
+                yref="y domain",
+                text=style["short"],
+                showarrow=False,
+                yshift=8,
+                font=dict(size=9.5, color=style["line"]),
+            )
 
-    # 거래량 차트 오버레이
-    ax1_vol = ax1.twinx()
-    ax1_vol.bar(stock_data.index, stock_data['Volume'], color='blue', alpha=0.2, width=1)
-    ax1_vol.set_yticks([])
+    seen_stages: set[str] = set()
+    for blk in ordered_blocks:
+        s_idx = blk["start_idx"]
+        e_idx = min(len(s_close) - 1, blk["end_idx"] + 1)
+        seg_slice = s_close.iloc[s_idx : e_idx + 1]
+        if seg_slice.empty:
+            continue
+        st_label = blk["stage"]
+        style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE[STAGE_NA])
+        show_leg = st_label not in seen_stages
+        seen_stages.add(st_label)
+        fig.add_trace(
+            go.Scatter(
+                x=seg_slice.index,
+                y=seg_slice.values,
+                mode="lines",
+                name=st_label,
+                legendgroup=st_label,
+                showlegend=show_leg,
+                line=dict(color=style["line"], width=2.2),
+                customdata=stage_series.iloc[s_idx : e_idx + 1].tolist(),
+                hovertemplate="날짜: %{x|%Y-%m-%d}<br>일봉 종가: %{y:,.0f}원<br>단계: %{customdata}<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
 
-    ax1.legend(fontsize=6, loc='upper left')
-    ax1.set_ylabel('가격(원)', fontsize=8)
-    ax1.set_title(f"{name} ({ticker}) - CWH 패턴 (Stage {cycle_stage})", fontsize=10, fontweight='bold')
-    ax1.grid(True, linestyle='--', alpha=0.5)
-    ax1.xaxis.set_major_formatter(mdates.DateFormatter('%Y/%m'))
-    ax1.tick_params(axis='both', labelsize=7)
+    fig.add_trace(
+        go.Scatter(
+            x=ma_line.index,
+            y=ma_line.values,
+            mode="lines",
+            name="200일 이동평균선",
+            line=dict(color="#f97316", width=2.1, dash="dash"),
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>200일선: %{y:,.0f}원<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
 
-    # [2] 우측: TraderLion's Relative Strength Line
-    if index_data is not None and not index_data.empty:
-        aligned_df = pd.DataFrame({'Close': stock_data['Close'], 'Index': index_data}).dropna()
-        if not aligned_df.empty:
-            rs_line = (aligned_df['Close'] / aligned_df['Index'])
-            rs_line = (rs_line / rs_line.iloc[0]) * 100
-            rs_line_ma = rs_line.rolling(window=20, min_periods=1).mean()
+    # Cup 하단 곡선 (첨부 이미지 스타일 청색 곡선)
+    if cwh.get("cup_curve_dates") and cwh.get("cup_curve_prices"):
+        cup_x = pd.to_datetime(cwh["cup_curve_dates"])
+        cup_y = cwh["cup_curve_prices"]
+        fig.add_trace(
+            go.Scatter(
+                x=cup_x,
+                y=cup_y,
+                mode="lines",
+                name="Cup",
+                line=dict(color="#2563eb", width=3.2),
+                hovertemplate="Cup 곡선<br>날짜: %{x|%Y-%m-%d}<br>기준선: %{y:,.0f}원<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+        mid_i = len(cup_x) // 2
+        fig.add_annotation(
+            x=cup_x[mid_i],
+            y=cup_y[mid_i],
+            text="<b>Cup</b>",
+            showarrow=False,
+            yshift=-14,
+            font=dict(size=12, color="#60a5fa"),
+            row=1,
+            col=1,
+        )
 
-            colors = ['blue' if rs_line.iloc[i] > rs_line.iloc[i-1] else 'pink' for i in range(1, len(rs_line))]
-            colors.insert(0, 'blue')
+    # Handle 하락 채널 (상단·하단 평행 추세선)
+    if cwh.get("handle_upper_dates") and cwh.get("handle_lower_dates"):
+        hu_x = pd.to_datetime(cwh["handle_upper_dates"])
+        hu_y = cwh["handle_upper_prices"]
+        hl_x = pd.to_datetime(cwh["handle_lower_dates"])
+        hl_y = cwh["handle_lower_prices"]
+        fig.add_trace(
+            go.Scatter(
+                x=hu_x,
+                y=hu_y,
+                mode="lines",
+                name="Handle",
+                legendgroup="handle_grp",
+                showlegend=True,
+                line=dict(color="#3b82f6", width=2.8),
+                hovertemplate="Handle 상단 채널<br>날짜: %{x|%Y-%m-%d}<br>가격: %{y:,.0f}원<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=hl_x,
+                y=hl_y,
+                mode="lines",
+                name="Handle 하단",
+                legendgroup="handle_grp",
+                showlegend=False,
+                line=dict(color="#3b82f6", width=2.8),
+                hovertemplate="Handle 하단 채널<br>날짜: %{x|%Y-%m-%d}<br>가격: %{y:,.0f}원<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_annotation(
+            x=hl_x[len(hl_x) // 2],
+            y=min(hl_y),
+            text="<b>Handle</b>",
+            showarrow=False,
+            yshift=-14,
+            font=dict(size=12, color="#60a5fa"),
+            row=1,
+            col=1,
+        )
 
-            for i in range(1, len(rs_line)):
-                ax2.plot(rs_line.index[i-1:i+1], rs_line.iloc[i-1:i+1], color=colors[i-1], linewidth=0.8)
+    if item.get("is_breakout") and item.get("latest_breakout_date_str") and item.get("latest_breakout_price") is not None:
+        brk_x = pd.Timestamp(item["latest_breakout_date_str"]).to_pydatetime()
+        brk_y = float(item["latest_breakout_price"])
+        fig.add_trace(
+            go.Scatter(
+                x=[brk_x],
+                y=[brk_y],
+                mode="markers",
+                name=f"최근 돌파 ({item['latest_breakout_date_str']})",
+                marker=dict(symbol="triangle-up", size=13, color="#facc15", line=dict(color="#0f172a", width=1.2)),
+            ),
+            row=1,
+            col=1,
+        )
 
-            ax2.plot(rs_line.index, rs_line_ma, color='black', linewidth=1, label='RS 20일 MA')
+    vol_arr = vol_s.to_numpy(dtype=float)
+    close_arr = s_close.to_numpy(dtype=float)
+    prev_close_arr = np.roll(close_arr, 1)
+    prev_close_arr[0] = close_arr[0] if len(close_arr) > 0 else 0.0
+    vol_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(close_arr, prev_close_arr)]
 
-            # Crossover
-            crossover = (rs_line > rs_line_ma) & (rs_line.shift(1) <= rs_line_ma.shift(1))
-            crossover_points = rs_line[crossover]
-            if not crossover_points.empty:
-                ax2.scatter(crossover_points.index, [ax2.get_ylim()[0]] * len(crossover_points),
-                            marker='^', color='black', s=15, label='RS MA Crossover', zorder=5)
+    fig.add_trace(
+        go.Bar(x=vol_s.index, y=vol_arr, name="일봉 거래량", marker=dict(color=vol_colors, opacity=0.82)),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=vol_ma_s.index, y=vol_ma_s.to_numpy(dtype=float), mode="lines", name="20일 평균 거래량", line=dict(color="#38bdf8", width=1.6, dash="dot")),
+        row=2,
+        col=1,
+    )
 
-            # RSNHBP
-            stock_highs = aligned_df['Close'].rolling(window=252, min_periods=1).max()
-            rs_highs = rs_line.rolling(window=252, min_periods=1).max()
-            rs_new_high = (rs_line == rs_highs) & (rs_line.shift(1) < rs_highs.shift(1))
-            price_new_high = (aligned_df['Close'] == stock_highs) & (aligned_df['Close'].shift(1) < stock_highs.shift(1))
-            rsnhbp = rs_new_high & ~price_new_high
-            rsnhbp_points = rs_line[rsnhbp]
-            if not rsnhbp_points.empty:
-                ax2.scatter(rsnhbp_points.index, rsnhbp_points, color='pink', marker='o', s=15, label='RSNHBP', zorder=5)
+    mrs_arr = mrs_trend.to_numpy(dtype=float)
+    mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
+    if mrs_finite.size > 0:
+        abs_bound = max(abs(float(np.min(mrs_finite))), abs(float(np.max(mrs_finite))), 5.0)
+        mrs_y_min, mrs_y_max = -abs_bound * 1.15, abs_bound * 1.15
+        fig.add_hrect(y0=0.0, y1=mrs_y_max, fillcolor="rgba(16, 185, 129, 0.08)", line_width=0, row=3, col=1)
+        fig.add_hrect(y0=mrs_y_min, y1=0.0, fillcolor="rgba(239, 68, 68, 0.08)", line_width=0, row=3, col=1)
+        fig.add_hline(y=0.0, line=dict(color="#38bdf8", width=1.2, dash="solid"), row=3, col=1)
+    else:
+        mrs_y_min, mrs_y_max = -15.0, 15.0
 
-            ax2.set_ylabel('상대강도(RS)', fontsize=8)
-            ax2.set_title(f"TraderLion's RS Line vs {index_name}", fontsize=10, fontweight='bold')
-            ax2.grid(True, linestyle='--', alpha=0.5)
-            ax2.xaxis.set_major_formatter(mdates.DateFormatter('%Y/%m'))
-            ax2.tick_params(axis='both', labelsize=7)
-            ax2.legend(fontsize=6, loc='upper left')
+    fig.add_trace(
+        go.Scatter(
+            x=mrs_trend.index,
+            y=mrs_trend.values,
+            mode="lines",
+            name=f"Mansfield RS (vs {bench_label})",
+            line=dict(color="#eab308", width=2.0),
+            connectgaps=True,
+            customdata=rs_1p.reindex(mrs_trend.index).to_numpy(dtype=float),
+        ),
+        row=3,
+        col=1,
+    )
 
-    plt.tight_layout()
+    ma_str = f"{item['curr_ma']:,.0f}" if pd.notna(item.get("curr_ma", np.nan)) else "-"
+    footer_summary = (
+        f"시장: {item['market']} (vs {bench_label}) | 현재가: {item['curr_price']:,.0f}원 | "
+        f"200일선: {ma_str}원 ({item['dist_pct']:+.2f}%) | "
+        f"Cup 깊이: {cwh.get('cup_depth_pct', 0):.1f}% | Handle 조정: {cwh.get('handle_drop_pct', 0):.1f}% | "
+        f"Mansfield RS: {item['curr_rs']:+.2f}%"
+    )
+    fig.add_annotation(
+        x=0.0,
+        y=-0.28,
+        xref="paper",
+        yref="paper",
+        text=footer_summary,
+        showarrow=False,
+        xanchor="left",
+        yanchor="top",
+        font=dict(size=11, color="#94a3b8"),
+    )
 
-    img_buf = io.BytesIO()
-    plt.savefig(img_buf, format='png', bbox_inches='tight')
-    plt.close(fig)
-    img_buf.seek(0)
-    return img_buf
+    fig.update_layout(
+        title=dict(
+            text=f"<b>{item['name']}</b> ({item['code']}) · Cup with Handle · 일봉 (200일선)",
+            font=dict(size=15, color="#f8fafc"),
+            x=0.02,
+            y=0.97,
+        ),
+        paper_bgcolor="#0f172a",
+        plot_bgcolor="#0f172a",
+        height=540,
+        margin=dict(l=55, r=20, t=68, b=86),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=10, color="#e2e8f0")),
+        xaxis=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
+        xaxis2=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
+        xaxis3=dict(tickformat="%Y-%m-%d", tickangle=-30, showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
+        yaxis=dict(title=dict(text="가격 (원)", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", tickfont=dict(color="#cbd5e1", size=10)),
+        yaxis2=dict(title=dict(text="거래량", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", rangemode="tozero", tickfont=dict(color="#cbd5e1", size=9.5)),
+        yaxis3=dict(title=dict(text="Mansfield RS (%)", font=dict(size=10, color="#facc15")), showgrid=True, gridcolor="#1e293b", ticksuffix="%", tickformat=".1f", autorange=False, range=[mrs_y_min, mrs_y_max], tickfont=dict(color="#facc15", size=9.5)),
+    )
+    return pio.to_json(fig)
+
+
+def _find_korean_font_path() -> str | None:
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parent / "fonts" / "NanumGothic.ttf",
+        here.parent.parent / "fonts" / "NanumGothic.ttf",
+        Path("C:/Windows/Fonts/malgun.ttf"),
+        Path("C:/Windows/Fonts/NanumGothic.ttf"),
+        Path("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
+        Path("/usr/share/fonts/truetype/nanum/NanumGothic.ttf"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+    ]
+    for p in candidates:
+        if p.exists():
+            return str(p)
+
+    kr_keywords = ("nanum", "malgun", "noto sans cjk", "applegothic", "applesdgothic", "unbatang", "baekmuk")
+    for f in fm.fontManager.ttflist:
+        if any(k in (f.name or "").lower() for k in kr_keywords) and Path(f.fname).exists():
+            return f.fname
+
+    if sys.platform.startswith("linux"):
+        try:
+            subprocess.run(["apt-get", "update", "-qq"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+            subprocess.run(["apt-get", "install", "-y", "-qq", "fonts-nanum"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
+            for p in fm.findSystemFonts(fontpaths=["/usr/share/fonts"], fontext="ttf"):
+                if "nanum" in Path(p).name.lower():
+                    return p
+        except Exception:
+            pass
+    return None
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
+    """13_RS 스타일 3단 차트 + Cup & Handle 오버레이 PDF 생성"""
+    font_path = _find_korean_font_path()
+    kr_prop = fm.FontProperties(fname=font_path) if font_path else None
+    if font_path:
+        try:
+            fm.fontManager.addfont(font_path)
+            plt.rcParams["font.family"] = fm.FontProperties(fname=font_path).get_name()
+        except Exception:
+            pass
+    plt.rcParams["axes.unicode_minus"] = False
+
+    buf = BytesIO()
+    with PdfPages(buf) as pdf:
+        per_page = 2
+        total_pages = max(1, (len(items) + per_page - 1) // per_page)
+
+        for page_idx in range(total_pages):
+            batch = items[page_idx * per_page : (page_idx + 1) * per_page]
+            fig = plt.figure(figsize=(11.69, 6.8))
+            fig.patch.set_facecolor("#ffffff")
+            outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.87, bottom=0.10)
+
+            title_text = f"Cup with Handle (13_RS 3단 차트) 리포트  |  기준일: {run_date_str}  ({page_idx + 1}/{total_pages})"
+            if kr_prop:
+                fig.suptitle(title_text, fontsize=11, fontweight="bold", y=0.96, fontproperties=kr_prop)
+            else:
+                fig.suptitle(title_text, fontsize=11, fontweight="bold", y=0.96)
+
+            for idx in range(2):
+                sub_gs = outer_gs[0, idx].subgridspec(3, 1, height_ratios=[2.2, 0.9, 1.1], hspace=0.14)
+                ax_top = fig.add_subplot(sub_gs[0, 0])
+                ax_vol = fig.add_subplot(sub_gs[1, 0], sharex=ax_top)
+                ax_bot = fig.add_subplot(sub_gs[2, 0], sharex=ax_top)
+
+                if idx >= len(batch):
+                    ax_top.axis("off")
+                    ax_vol.axis("off")
+                    ax_bot.axis("off")
+                    continue
+
+                it = batch[idx]
+                dates = pd.to_datetime(it["dates"])
+                closes = np.array(it["closes"], dtype=float)
+                vols = np.array(it["vols"], dtype=float)
+                vol_ma = np.array(it["vol_ma"], dtype=float)
+                ma_vals = np.array(it["ma"], dtype=float)
+                stages = it["stages"]
+                mrs_vals = pd.Series(it["rs"], dtype=float).interpolate(method="linear", limit_direction="both").to_numpy(dtype=float)
+                cwh = it.get("cwh_info") or {}
+                bench_label = it.get("benchmark", "KOSPI")
+
+                for i in range(len(dates) - 1):
+                    style = STAGE_VISUAL_STYLE.get(stages[i], STAGE_VISUAL_STYLE[STAGE_NA])
+                    ax_top.axvspan(dates[i], dates[i + 1], color=style["pdf_fill"], alpha=0.12, lw=0)
+                    ax_top.plot(dates[i : i + 2], closes[i : i + 2], color=style["pdf_fill"], linewidth=1.5)
+
+                ax_top.plot(dates, ma_vals, color="#ea580c", linewidth=1.3, linestyle="--", label="200일선")
+
+                # Cup 곡선 & Handle 하락 채널 표기
+                if cwh.get("cup_curve_dates") and cwh.get("cup_curve_prices"):
+                    cx = pd.to_datetime(cwh["cup_curve_dates"])
+                    cy = np.array(cwh["cup_curve_prices"], dtype=float)
+                    ax_top.plot(cx, cy, color="#1d4ed8", linewidth=2.2, label="Cup")
+                    c_txt = ax_top.text(cx[len(cx) // 2], cy[len(cy) // 2], "Cup", fontsize=8, fontweight="bold", color="#1d4ed8", ha="center", va="top")
+                    if kr_prop and c_txt:
+                        c_txt.set_fontproperties(kr_prop)
+
+                if cwh.get("handle_upper_dates") and cwh.get("handle_lower_dates"):
+                    hux = pd.to_datetime(cwh["handle_upper_dates"])
+                    huy = np.array(cwh["handle_upper_prices"], dtype=float)
+                    hlx = pd.to_datetime(cwh["handle_lower_dates"])
+                    hly = np.array(cwh["handle_lower_prices"], dtype=float)
+                    ax_top.plot(hux, huy, color="#2563eb", linewidth=2.0, label="Handle")
+                    ax_top.plot(hlx, hly, color="#2563eb", linewidth=2.0)
+                    h_txt = ax_top.text(hlx[-1], hly[-1], "Handle", fontsize=8, fontweight="bold", color="#2563eb", ha="left", va="top")
+                    if kr_prop and h_txt:
+                        h_txt.set_fontproperties(kr_prop)
+
+                sub_title = (
+                    f"{str(it['name'])[:14]}({it['code']}) [{it['stage'][:4]}] "
+                    f"{it['curr_price']:,.0f}원 | 200일선 {it['dist_pct']:+.1f}% | RS {it['curr_rs']:+.2f}%"
+                )
+                if kr_prop:
+                    ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left", fontproperties=kr_prop)
+                else:
+                    ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left")
+
+                ax_top.tick_params(axis="x", labelbottom=False)
+                ax_top.tick_params(axis="y", labelsize=7)
+                ax_top.grid(True, linestyle="--", alpha=0.3)
+                leg = ax_top.legend(loc="upper left", fontsize=6.2, frameon=True)
+                if kr_prop and leg:
+                    for t in leg.get_texts():
+                        t.set_fontproperties(kr_prop)
+
+                prev_c = np.roll(closes, 1)
+                prev_c[0] = closes[0] if len(closes) > 0 else 0.0
+                bar_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(closes, prev_c)]
+                ax_vol.bar(dates, vols, width=1.2, color=bar_colors, alpha=0.68)
+                ax_vol.plot(dates, vol_ma, color="#0284c7", linewidth=1.0, linestyle=":")
+                v_lbl = ax_vol.set_ylabel("거래량", fontsize=7, color="#334155")
+                if kr_prop and v_lbl:
+                    v_lbl.set_fontproperties(kr_prop)
+                ax_vol.tick_params(axis="x", labelbottom=False)
+                ax_vol.tick_params(axis="y", labelsize=6.5)
+                ax_vol.grid(True, linestyle="--", alpha=0.25)
+
+                ax_bot.axhline(0.0, color="#2563eb", linewidth=0.8, linestyle="-", alpha=0.8)
+                ax_bot.plot(dates, mrs_vals, color="#b45309", linewidth=1.2, label=f"RS vs {bench_label}")
+                mrs_fin = mrs_vals[np.isfinite(mrs_vals)]
+                if mrs_fin.size > 0:
+                    abs_b = max(abs(float(np.min(mrs_fin))), abs(float(np.max(mrs_fin))), 5.0)
+                    ax_bot.set_ylim(-abs_b * 1.15, abs_b * 1.15)
+                ax_bot.set_ylabel("RS (%)", fontsize=7, color="#92400e")
+                ax_bot.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+                ax_bot.xaxis.set_major_locator(mdates.MonthLocator(interval=5))
+                ax_bot.tick_params(axis="x", labelsize=7, rotation=20)
+                ax_bot.tick_params(axis="y", labelsize=6.5)
+                ax_bot.grid(True, linestyle="--", alpha=0.25)
+
+                foot_txt = (
+                    f"{it['market']}(일봉 · vs {bench_label}) | "
+                    f"Cup {cwh.get('cup_depth_pct', 0):.1f}% | Handle {cwh.get('handle_drop_pct', 0):.1f}%"
+                )
+                f_obj = ax_bot.text(0.0, -0.46, foot_txt, transform=ax_bot.transAxes, fontsize=6.8, color="#475569")
+                if kr_prop and f_obj:
+                    f_obj.set_fontproperties(kr_prop)
+
+            pdf.savefig(fig, dpi=150)
+            plt.close(fig)
+
+    buf.seek(0)
+    return buf.getvalue()
 
 
 def render():
-    st.title("📈 컵 위드 핸들(Cup with Handle) 패턴 종목 분석 및 PDF 생성")
-    st.caption("엑셀 파일을 업로드하면 컵(Cup)과 핸들(Handle) 구간이 시각적으로 표기된 PDF 보고서를 생성합니다.")
+    now = datetime.now(KST)
+    run_date_str = now.strftime("%Y-%m-%d")
+    file_date_str = now.strftime("%Y%m%d")
+    pdf_file_name = f"cup_with_handle_{file_date_str}.pdf"
 
+    st.title("📈 컵 위드 핸들(Cup with Handle) 패턴 종목 분석 및 PDF 생성")
+    st.caption("13_RS 스타일 3단 차트(주가/이평선/CWH · 거래량 · Mansfield RS)와 PDF 리포트를 생성합니다.")
     st.markdown("---")
 
-    # 1. 엑셀 파일 업로드
     st.subheader("1. 분석할 종목 엑셀 파일 업로드")
-    st.info("💡 **엑셀 양식 안내**: A열=종목코드(6자리), B열=기업명 (2행부터 데이터가 읽혀집니다.)")
+    st.info("💡 **엑셀 양식 안내**: `종목코드`, `종목명` (선택: `시장구분`) 컬럼 또는 A열=종목코드(6자리), B열=기업명")
 
-    uploaded_file = st.file_uploader("엑셀 파일 선택 (.xlsx, .xls)", type=["xlsx", "xls"])
+    uploaded_file = st.file_uploader("엑셀 파일 선택 (.xlsx, .xls)", type=["xlsx", "xls"], key="cwh_excel_uploader")
+    if uploaded_file is None:
+        st.session_state.pop("cwh_report_cache", None)
+        return
 
-    if uploaded_file is not None:
-        try:
-            df_input = pd.read_excel(uploaded_file, header=None)
-            df_data = df_input.iloc[1:, :2].copy()
-            df_data.columns = ['Code', 'Name']
-            df_data.dropna(inplace=True)
+    file_bytes = uploaded_file.getvalue()
+    file_sig = f"{uploaded_file.name}_{hashlib.md5(file_bytes).hexdigest()}"
+    df_data, parse_err = _parse_uploaded_excel(file_bytes)
+    if parse_err:
+        st.error(parse_err)
+        return
 
-            df_data['Code'] = df_data['Code'].astype(str).str.zfill(6)
+    st.success(f"총 **{len(df_data):,}개 종목**을 성공적으로 로드했습니다.")
+    st.dataframe(df_data.head(10), use_container_width=True, hide_index=True)
 
-            st.success(f"총 **{len(df_data)}개 종목**을 성공적으로 로드했습니다.")
-            st.dataframe(df_data.head(10), use_container_width=True)
+    st.markdown("---")
+    st.subheader("2. 컵 위드 핸들 패턴 분석 및 PDF 생성")
 
-        except Exception as e:
-            st.error(f"엑셀 파일을 읽는 중 오류가 발생했습니다: {e}")
+    if st.button("🚀 CWH 패턴 분석 및 PDF 보고서 생성 시작", type="primary", key="cwh_run_btn"):
+        kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
+        analyzed_results: list[dict] = []
+        total_items = len(df_data)
+        progress_bar = st.progress(0.0, text="종목별 컵 위드 핸들 패턴 분석 중입니다...")
+        completed = 0
+
+        rows_list = list(df_data.itertuples(index=False))
+        max_workers = min(10, max(2, total_items))
+
+        def _work(r):
+            mkt = getattr(r, "market", "KOSPI")
+            ohlcv = _fetch_stock_daily_ohlcv(r.code, mkt)
+            return _analyze_cwh_stock(r.code, r.name, mkt, ohlcv, kospi_daily, kosdaq_daily)
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_work, r) for r in rows_list]
+            for fut in as_completed(futures):
+                completed += 1
+                try:
+                    res = fut.result()
+                    if res is not None:
+                        analyzed_results.append(res)
+                except Exception:
+                    pass
+                progress_bar.progress(completed / max(1, total_items), text=f"분석 진행 중... ({completed:,}/{total_items:,})")
+
+        progress_bar.empty()
+
+        if not analyzed_results:
+            st.warning("조건에 부합하는 컵 위드 핸들 패턴 종목이 없습니다.")
+            st.session_state.pop("cwh_report_cache", None)
             return
 
-        # 2. 분석 실행 버튼
+        analyzed_results.sort(key=lambda x: (x["stage_order"], -x["curr_rs"]))
+        pdf_bytes = _generate_pdf_bytes_13rs_cwh(analyzed_results, run_date_str)
+        chart_jsons = [_build_plotly_chart_json_13rs_cwh(it) for it in analyzed_results]
+
+        st.session_state["cwh_report_cache"] = {
+            "sig": file_sig,
+            "items": analyzed_results,
+            "pdf_bytes": pdf_bytes,
+            "chart_jsons": chart_jsons,
+        }
+
+    cached = st.session_state.get("cwh_report_cache")
+    if isinstance(cached, dict) and cached.get("sig") == file_sig and cached.get("items"):
+        items = cached["items"]
+        pdf_bytes = cached["pdf_bytes"]
+        chart_jsons = cached["chart_jsons"]
+
+        st.success(f"조건 부합 **총 {len(items):,}개 종목** 발견! PDF 리포트가 준비되었습니다.")
+        st.download_button(
+            label=f"📥 PDF 다운로드 ({pdf_file_name})",
+            data=pdf_bytes,
+            file_name=pdf_file_name,
+            mime="application/pdf",
+            key="cwh_pdf_download_btn",
+        )
+
         st.markdown("---")
-        st.subheader("2. 컵 위드 핸들 패턴 분석 및 PDF 생성")
-
-        if st.button("🚀 CWH 패턴 분석 및 PDF 보고서 생성 시작"):
-            today_str = datetime.today().strftime('%Y-%m-%d')
-            start_date = (datetime.today() - timedelta(days=3 * 365)).strftime('%Y-%m-%d')
-
-            try:
-                kospi_tickers = stock.get_market_ticker_list(market="KOSPI", date=today_str.replace('-', ''))
-                kosdaq_tickers = stock.get_market_ticker_list(market="KOSDAQ", date=today_str.replace('-', ''))
-            except Exception:
-                kospi_tickers, kosdaq_tickers = [], []
-
-            kospi_data = fdr.DataReader('^KS11', start_date, today_str)['Close']
-            kosdaq_data = fdr.DataReader('^KQ11', start_date, today_str)['Close']
-
-            analyzed_results = []
-            progress_bar = st.progress(0, text="종목별 컵 위드 핸들 패턴 분석 중입니다...")
-            total_items = len(df_data)
-
-            for idx, row in enumerate(df_data.itertuples()):
-                ticker = row.Code
-                name = row.Name
-
-                try:
-                    stock_data = fdr.DataReader(ticker, start_date, today_str)
-                    if stock_data.empty or len(stock_data) < 200:
-                        continue
-
-                    stock_data['MA200'] = stock_data['Close'].rolling(window=200).mean()
-
-                    # 윌리엄 오닐 컵 위드 핸들 패턴 확인
-                    cwh_info = detect_cup_with_handle(stock_data)
-                    if cwh_info is None:
-                        progress_bar.progress((idx + 1) / total_items, text=f"분석 진행 중... ({idx + 1}/{total_items})")
-                        continue
-
-                    cycle_stage = determine_stock_cycle_stage(stock_data)
-
-                    if ticker in kosdaq_tickers:
-                        idx_data = kosdaq_data
-                        idx_name = '코스닥'
-                    else:
-                        idx_data = kospi_data
-                        idx_name = '코스피'
-
-                    # CWH 표기가 포함된 차트 생성
-                    img_buf = generate_single_stock_chart(ticker, name, stock_data, idx_data, idx_name, cycle_stage, cwh_info)
-
-                    analyzed_results.append({
-                        'ticker': ticker,
-                        'name': name,
-                        'stage': cycle_stage,
-                        'img_buf': img_buf
-                    })
-
-                except Exception as e:
-                    print(f"Error processing {ticker}: {e}")
-
-                progress_bar.progress((idx + 1) / total_items, text=f"분석 진행 중... ({idx + 1}/{total_items})")
-
-            progress_bar.empty()
-
-            if not analyzed_results:
-                st.warning("조건에 부합하는 컵 위드 핸들 패턴 종목이 없습니다.")
-                return
-
-            analyzed_results.sort(key=lambda x: x['stage'])
-
-            st.success(f"조건 부합 **총 {len(analyzed_results)}개 종목** 발견! PDF 생성을 시작합니다.")
-
-            pdf_buffer = io.BytesIO()
-            doc = SimpleDocTemplate(
-                pdf_buffer,
-                pagesize=A4,
-                rightMargin=15,
-                leftMargin=15,
-                topMargin=20,
-                bottomMargin=20
-            )
-
-            story = []
-            styles = getSampleStyleSheet()
-
-            title_style = ParagraphStyle(
-                'ReportTitle',
-                parent=styles['Heading1'],
-                fontSize=14,
-                leading=18,
-                alignment=1,
-                spaceAfter=10
-            )
-
-            chunk_size = 4
-            for i in range(0, len(analyzed_results), chunk_size):
-                chunk = analyzed_results[i:i + chunk_size]
-
-                page_num = (i // chunk_size) + 1
-                story.append(Paragraph(f"<b>Cup with Handle Pattern Report (Page {page_num})</b>", title_style))
-                story.append(Spacer(1, 5))
-
-                for item in chunk:
-                    img = Image(item['img_buf'], width=540, height=170)
-                    story.append(img)
-                    story.append(Spacer(1, 4))
-
-                if i + chunk_size < len(analyzed_results):
-                    story.append(PageBreak())
-
-            doc.build(story)
-            pdf_buffer.seek(0)
-
-            today_filename_str = datetime.today().strftime('%Y%m%d')
-            pdf_file_name = f"cup_with_handle_{today_filename_str}.pdf"
-
-            st.download_button(
-                label="📥 CWH 분석 보고서 PDF 다운로드",
-                data=pdf_buffer,
-                file_name=pdf_file_name,
-                mime="application/pdf"
-            )
+        for i in range(0, len(items), 2):
+            cols = st.columns(2)
+            for c_idx in range(2):
+                idx = i + c_idx
+                if idx >= len(items):
+                    break
+                with cols[c_idx]:
+                    fig_obj = pio.from_json(chart_jsons[idx])
+                    st.plotly_chart(fig_obj, use_container_width=True, key=f"cwh_chart_{items[idx]['code']}_{idx}")
 
 
 if __name__ == "__main__":
