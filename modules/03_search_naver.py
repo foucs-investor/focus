@@ -237,29 +237,36 @@ def _try_yfinance_history(
 
 def resolve_korean_ticker(
     company_name: str, manual_ticker: str = ""
-) -> tuple[list[str], str]:
-    """기업명 또는 수동 입력 티커로부터 시도할 야후 파이낸스 티커 후보 목록과 종목명을 반환합니다."""
+) -> tuple[list[str], str, str]:
+    """
+    기업명 또는 수동 입력 티커로부터 yfinance 티커 후보 목록, 종목명, 6자리 종목코드를 반환합니다.
+    반환값: (candidates, resolved_name, code_6digit)
+    """
     manual = manual_ticker.strip().upper()
     if manual:
+        m_code = re.search(r"(\d{6})", manual)
+        code_6 = m_code.group(1) if m_code else ""
         if manual.endswith((".KS", ".KQ")):
-            return [manual], manual
+            return [manual], manual, code_6
         if re.fullmatch(r"\d{6}", manual):
-            return [f"{manual}.KS", f"{manual}.KQ"], manual
-        return [manual], manual
+            return [f"{manual}.KS", f"{manual}.KQ"], manual, manual
+        return [manual], manual, code_6
 
     query = company_name.strip()
     if not query:
-        return [], ""
+        return [], "", ""
 
     if re.fullmatch(r"\d{6}", query):
-        return [f"{query}.KS", f"{query}.KQ"], query
+        return [f"{query}.KS", f"{query}.KQ"], query, query
 
     upper_q = query.upper()
     if upper_q.endswith((".KS", ".KQ")):
-        return [upper_q], upper_q
+        m_code = re.search(r"(\d{6})", upper_q)
+        return [upper_q], upper_q, (m_code.group(1) if m_code else "")
 
     candidates: list[str] = []
     resolved_name = query
+    found_code = ""
     try:
         ac_url = (
             "https://ac.stock.naver.com/ac"
@@ -280,6 +287,7 @@ def resolve_korean_ticker(
                 market = str(item.get("market", "")).upper()
                 name = str(item.get("name", "")).strip()
                 if re.fullmatch(r"\d{6}", code):
+                    found_code = code
                     if name and resolved_name == query:
                         resolved_name = name
                     suffix = ".KQ" if "KOSDAQ" in market else ".KS"
@@ -307,6 +315,9 @@ def resolve_korean_ticker(
                     sym = str(q_item.get("symbol", "")).strip()
                     if sym.endswith((".KS", ".KQ")) and sym not in candidates:
                         candidates.append(sym)
+                        m_code = re.search(r"(\d{6})", sym)
+                        if m_code and not found_code:
+                            found_code = m_code.group(1)
                         resolved_name = (
                             q_item.get("shortname")
                             or q_item.get("longname")
@@ -316,7 +327,7 @@ def resolve_korean_ticker(
         except Exception:
             pass
 
-    return candidates, resolved_name
+    return candidates, resolved_name, found_code
 
 
 def fetch_stock_history(
@@ -324,18 +335,42 @@ def fetch_stock_history(
     start_date: datetime,
     end_date: datetime,
     manual_ticker: str = "",
-) -> tuple[pd.DataFrame, str | None, str]:
-    """검색 기간 및 최근 1년 차트용 일별 주가(종가, 거래량 및 50일/200일 이동평균선)를 가져옵니다."""
-    candidates, resolved_name = resolve_korean_ticker(
+) -> tuple[pd.DataFrame, str | None, str, str]:
+    """
+    검색 기간 및 최근 1년 차트용 일별 주가(종가, 거래량 및 50일/200일 이동평균선)를 가져옵니다.
+    반환값: (df_stock, ticker, resolved_name, code_6digit)
+    """
+    candidates, resolved_name, code_6 = resolve_korean_ticker(
         company_name, manual_ticker=manual_ticker
     )
     for ticker in candidates:
         df_stock = _try_yfinance_history(ticker, start_date, end_date)
         if not df_stock.empty:
-            return df_stock, ticker, resolved_name
+            return df_stock, ticker, resolved_name, code_6
 
     fallback_ticker = candidates[0] if candidates else None
-    return pd.DataFrame(), fallback_ticker, resolved_name
+    return pd.DataFrame(), fallback_ticker, resolved_name, code_6
+
+
+def build_external_links(keyword: str, resolved_name: str, code_6: str) -> tuple[str, str]:
+    """Google 검색 URL과 FnGuide Snapshot URL을 생성합니다."""
+    target_name = (resolved_name or keyword).strip()
+    google_query = f"{target_name} {code_6}".strip() if code_6 else target_name
+    google_url = (
+        "https://www.google.com/search?q="
+        + urllib.parse.quote(google_query)
+    )
+    if code_6 and re.fullmatch(r"\d{6}", code_6):
+        fnguide_url = (
+            "https://comp.fnguide.com/SVO2/ASP/SVD_main.asp"
+            f"?pGB=1&gicode=A{code_6}&cID=&MenuYn=Y&ReportGB=&NewMenuID=101&stkGb=701"
+        )
+    else:
+        fnguide_url = (
+            "https://www.google.com/search?q="
+            + urllib.parse.quote(f"site:comp.fnguide.com {target_name}")
+        )
+    return google_url, fnguide_url
 
 
 # ==============================================================================
@@ -369,7 +404,7 @@ def create_excel_with_hyperlinks(df, sheet_name="블로그글"):
 
 
 # ==============================================================================
-# 5. 주가·거래량(최근 1년, 상단) & 블로그 글 건수(하단) 차트 생성
+# 5. 차트 생성 (13_rs.py 스타일 적용 + 하단 블로그 검색량 유지)
 # ==============================================================================
 def build_price_and_blog_chart(
     result_df: pd.DataFrame,
@@ -421,14 +456,14 @@ def build_price_and_blog_chart(
         rows=2,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.10,
-        row_heights=[0.68, 0.32],
+        vertical_spacing=0.09,
+        row_heights=[0.70, 0.30],
         specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
         subplot_titles=(
-            f"주가·거래량 추이 (최근 1년 · {ticker})"
+            f"주가·이동평균·거래량 추이 (최근 1년 · {ticker})"
             if (has_stock and ticker)
-            else "주가·거래량 추이 (최근 1년)",
-            "블로그 글 건수 (건)",
+            else "주가·이동평균·거래량 추이 (최근 1년)",
+            "블로그 검색량 (일별 글 건수)",
         ),
     )
 
@@ -439,7 +474,7 @@ def build_price_and_blog_chart(
                     x=price_merged["DateNum"],
                     y=price_merged["Volume"],
                     name="거래량",
-                    marker=dict(color="rgba(148, 163, 184, 0.35)"),
+                    marker=dict(color="rgba(148, 163, 184, 0.30)"),
                     hovertemplate="날짜: %{x}<br>거래량: %{y:,.0f}주<extra></extra>",
                 ),
                 row=1,
@@ -447,14 +482,14 @@ def build_price_and_blog_chart(
                 secondary_y=True,
             )
 
-        label_name = f"{keyword} 주가 ({ticker})" if ticker else f"{keyword} 주가"
+        label_name = f"{keyword} 종가 ({ticker})" if ticker else f"{keyword} 종가"
         fig.add_trace(
             go.Scatter(
                 x=price_merged["DateNum"],
                 y=price_merged["Close"],
                 name=label_name,
                 mode="lines",
-                line=dict(color="#ef4444", width=2.5, dash="solid"),
+                line=dict(color="#38bdf8", width=2.4),
                 hovertemplate="날짜: %{x}<br>종가: %{y:,.0f}원<extra></extra>",
             ),
             row=1,
@@ -466,9 +501,9 @@ def build_price_and_blog_chart(
                 go.Scatter(
                     x=price_merged["DateNum"],
                     y=price_merged["MA50"],
-                    name="50일 이동평균선",
+                    name="50일선",
                     mode="lines",
-                    line=dict(color="#f59e0b", width=1.8, dash="solid"),
+                    line=dict(color="#f59e0b", width=1.6),
                     hovertemplate="날짜: %{x}<br>50일선: %{y:,.0f}원<extra></extra>",
                 ),
                 row=1,
@@ -480,9 +515,9 @@ def build_price_and_blog_chart(
                 go.Scatter(
                     x=price_merged["DateNum"],
                     y=price_merged["MA200"],
-                    name="200일 이동평균선",
+                    name="200일선",
                     mode="lines",
-                    line=dict(color="#a855f7", width=1.8, dash="solid"),
+                    line=dict(color="#ef4444", width=1.6),
                     hovertemplate="날짜: %{x}<br>200일선: %{y:,.0f}원<extra></extra>",
                 ),
                 row=1,
@@ -494,9 +529,9 @@ def build_price_and_blog_chart(
         go.Bar(
             x=blog_merged["DateNum"],
             y=blog_merged["블로그건수"],
-            name="블로그 글 건수 (건)",
-            marker=dict(color="#38bdf8"),
-            hovertemplate="날짜: %{x}<br>블로그 건수: %{y}건<extra></extra>",
+            name="블로그 검색량 (건)",
+            marker=dict(color="#22c55e"),
+            hovertemplate="날짜: %{x}<br>블로그 검색량: %{y}건<extra></extra>",
         ),
         row=2,
         col=1,
@@ -505,11 +540,14 @@ def build_price_and_blog_chart(
 
     fig.update_layout(
         title=dict(
-            text=f"<b>📈 {keyword} — 주가·거래량(최근 1년) & 블로그 언급량</b>",
+            text=f"<b>📈 {keyword} — 주가·이평선·거래량 & 블로그 검색량</b>",
             font=dict(size=17),
         ),
-        height=640,
-        margin=dict(l=15, r=15, t=75, b=20),
+        template="plotly_dark",
+        paper_bgcolor="#0b1120",
+        plot_bgcolor="#0f172a",
+        height=650,
+        margin=dict(l=15, r=15, t=78, b=20),
         hovermode="x unified",
         legend=dict(
             orientation="h",
@@ -517,6 +555,7 @@ def build_price_and_blog_chart(
             y=1.06,
             xanchor="right",
             x=1.0,
+            bgcolor="rgba(15, 23, 42, 0.7)",
         ),
     )
 
@@ -524,6 +563,8 @@ def build_price_and_blog_chart(
         type="category",
         tickmode="auto",
         nticks=8,
+        showgrid=True,
+        gridcolor="rgba(148, 163, 184, 0.12)",
         row=1,
         col=1,
     )
@@ -532,6 +573,8 @@ def build_price_and_blog_chart(
         title_text="날짜 (YYYYMMDD)",
         tickmode="auto",
         nticks=8,
+        showgrid=True,
+        gridcolor="rgba(148, 163, 184, 0.12)",
         row=2,
         col=1,
     )
@@ -540,6 +583,7 @@ def build_price_and_blog_chart(
         title_text="주가 (원)" if has_stock else "주가 (데이터 없음)",
         tickformat=",",
         showgrid=True,
+        gridcolor="rgba(148, 163, 184, 0.14)",
         row=1,
         col=1,
         secondary_y=False,
@@ -552,7 +596,7 @@ def build_price_and_blog_chart(
     )
     fig.update_yaxes(
         title_text="거래량 (주)",
-        range=[0, max(max_vol, 1.0) * 4.0],
+        range=[0, max(max_vol, 1.0) * 4.2],
         showgrid=False,
         showticklabels=False,
         row=1,
@@ -566,6 +610,7 @@ def build_price_and_blog_chart(
         range=[0, max_cnt * 1.25],
         dtick=max(1, max_cnt // 4),
         showgrid=True,
+        gridcolor="rgba(148, 163, 184, 0.14)",
         row=2,
         col=1,
         secondary_y=False,
@@ -581,7 +626,7 @@ def render():
     st.title("🔍 네이버 블로그 제목 키워드 검색기")
     st.markdown(
         "네이버 블로그에서 검색 키워드가 **제목에 포함된 글**만 필터링해 최근 작성일 순으로 확인하고, "
-        "**최근 1년 주가·거래량 추이(50일·200일선 실선)와 하단 블로그 언급량**을 함께 비교합니다."
+        "**최근 1년 주가·50일/200일 이평선·거래량과 하단 블로그 검색량**을 함께 비교합니다."
     )
 
     with st.expander("🔑 네이버 API 키 설정", expanded=False):
@@ -830,7 +875,7 @@ def render():
         )
 
         with st.spinner(f"'{clean_kw}' 주가 데이터를 조회하는 중입니다..."):
-            df_stock, ticker, resolved_name = fetch_stock_history(
+            df_stock, ticker, resolved_name, code_6 = fetch_stock_history(
                 clean_kw, cutoff_dt, now_kst, manual_ticker=manual_ticker
             )
 
@@ -847,18 +892,35 @@ def render():
             f"🎉 총 **{len(result_df)}건**의 블로그 글을 수집했습니다!{filter_info}"
         )
 
+        google_url, fnguide_url = build_external_links(clean_kw, resolved_name, code_6)
+
+        act_col1, act_col2, act_col3 = st.columns([1.4, 1.0, 1.0])
         excel_bytes = create_excel_with_hyperlinks(result_df)
         today_str = now_kst.strftime("%Y%m%d")
         safe_kw = re.sub(r'[\/\\:*?"<>|]', "_", clean_kw)
         download_filename = f"{safe_kw}_블로그글_{today_str}.xlsx"
 
-        st.download_button(
-            label="📥 클릭 가능한 엑셀 파일 다운로드 (.xlsx)",
-            data=excel_bytes,
-            file_name=download_filename,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary",
-        )
+        with act_col1:
+            st.download_button(
+                label="📥 클릭 가능한 엑셀 파일 다운로드 (.xlsx)",
+                data=excel_bytes,
+                file_name=download_filename,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True,
+            )
+        with act_col2:
+            st.link_button(
+                label="🌐 Google 검색 열기",
+                url=google_url,
+                use_container_width=True,
+            )
+        with act_col3:
+            st.link_button(
+                label="📑 FnGuide 바로가기",
+                url=fnguide_url,
+                use_container_width=True,
+            )
 
         st.markdown("---")
 
@@ -882,19 +944,20 @@ def render():
             )
 
         with right_col:
-            st.subheader("📊 주가 및 블로그 언급 추이")
+            st.subheader("📊 주가 및 블로그 검색량 추이")
             if df_stock.empty:
                 st.warning(
-                    f"'{clean_kw}'의 주가 시세를 가져오지 못해 블로그 건수만 표시합니다. "
+                    f"'{clean_kw}'의 주가 시세를 가져오지 못해 블로그 검색량만 표시합니다. "
                     "상단 '종목코드 직접 지정'에 6자리 종목코드(예: 259960)를 입력해 다시 검색해 보세요."
                 )
             else:
                 one_yr_start_str = (now_kst - timedelta(days=365)).strftime(
                     "%Y-%m-%d"
                 )
+                code_badge = f" · 코드 `{code_6}`" if code_6 else ""
                 st.caption(
-                    f"기준 종목: {resolved_name} ({ticker}) | 주가·거래량: 최근 1년({one_yr_start_str} ~ {end_str}) · "
-                    "50일/200일선 실선 포함 | 하단: 블로그 글 건수(건)"
+                    f"기준 종목: {resolved_name} ({ticker}){code_badge} | 주가·거래량: 최근 1년({one_yr_start_str} ~ {end_str}) · "
+                    "50일/200일선 포함 | 하단: 블로그 검색량(건)"
                 )
 
             fig = build_price_and_blog_chart(
