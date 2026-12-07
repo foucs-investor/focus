@@ -26,11 +26,11 @@ st.markdown(
         margin-bottom: 10px;
     }
     .menu-group-title {
-        font-size: 0.95rem;
+        font-size: 0.96rem;
         font-weight: 700;
         color: #38bdf8;
-        margin-top: 10px;
-        margin-bottom: 6px;
+        margin-top: 2px;
+        margin-bottom: 8px;
         padding-left: 2px;
     }
     .future-menu-box {
@@ -43,27 +43,35 @@ st.markdown(
         font-weight: bold;
         margin-top: 20px;
     }
-    /* 결과 메뉴 버튼을 첨부 이미지(image_6865b7.png)처럼 좌측 정렬 다크 행 스타일로 구성 */
+    /* 사이드바 내 그룹 카드(st.container(border=True))를 첨부 이미지 스타일로 지정 */
+    div[data-testid="stSidebar"] div[data-testid="stVerticalBlockBorderWrapper"] {
+        background-color: #070c16 !important;
+        border: 1px solid #131f33 !important;
+        border-radius: 12px !important;
+        padding: 10px 10px 8px 10px !important;
+        margin-bottom: 12px !important;
+    }
+    /* 메뉴 버튼을 좌측 정렬 다크 행 스타일로 지정 */
     div[data-testid="stSidebar"] .stButton > button {
         justify-content: flex-start !important;
         text-align: left !important;
-        padding: 0.52rem 0.75rem !important;
-        min-height: 2.35rem !important;
-        line-height: 1.25 !important;
-        font-size: 0.88rem !important;
-        border-radius: 8px !important;
-        background-color: #0b1220 !important;
+        padding: 0.62rem 0.85rem !important;
+        min-height: 2.65rem !important;
+        line-height: 1.3 !important;
+        font-size: 0.92rem !important;
+        border-radius: 10px !important;
+        background-color: #0a101d !important;
         color: #f8fafc !important;
-        border: 1px solid #1e293b !important;
-        margin-bottom: 2px !important;
+        border: 1px solid #172236 !important;
+        margin-bottom: 4px !important;
     }
     div[data-testid="stSidebar"] .stButton > button:hover {
-        border-color: #38bdf8 !important;
-        background-color: #111c33 !important;
+        border-color: #2563eb !important;
+        background-color: #0e1729 !important;
     }
     div[data-testid="stSidebar"] .stButton > button[kind="primary"] {
-        background-color: #091e47 !important;
-        border: 1px solid #2563eb !important;
+        background-color: #071b40 !important;
+        border: 1.5px solid #2563eb !important;
         color: #f8fafc !important;
         font-weight: 600 !important;
     }
@@ -273,9 +281,9 @@ def _render_drag_editor_board(
         container.innerHTML = "";
         groupOrder.forEach((grp) => {{
           const box = document.createElement("div");
-          box.style.background = "#080d18";
-          box.style.border = "1px solid #152238";
-          box.style.borderRadius = "10px";
+          box.style.background = "#070c16";
+          box.style.border = "1px solid #131f33";
+          box.style.borderRadius = "12px";
           box.style.padding = "10px";
           box.style.marginBottom = "12px";
 
@@ -292,11 +300,11 @@ def _render_drag_editor_board(
             box.style.borderColor = "#38bdf8";
           }});
           box.addEventListener("dragleave", () => {{
-            box.style.borderColor = "#152238";
+            box.style.borderColor = "#131f33";
           }});
           box.addEventListener("drop", (e) => {{
             e.preventDefault();
-            box.style.borderColor = "#152238";
+            box.style.borderColor = "#131f33";
             if (!dragged) return;
             const movedId = state[dragged.grp].splice(dragged.idx, 1)[0];
             state[grp].push(movedId);
@@ -311,14 +319,14 @@ def _render_drag_editor_board(
             const row = document.createElement("div");
             row.draggable = true;
             row.textContent = (isSel ? "● " : "⋮⋮ ") + label;
-            row.style.padding = "8px 11px";
+            row.style.padding = "9px 12px";
             row.style.margin = "6px 0";
-            row.style.borderRadius = "8px";
+            row.style.borderRadius = "10px";
             row.style.fontSize = "13px";
             row.style.cursor = "grab";
-            row.style.background = isSel ? "#091e47" : "#0b1220";
+            row.style.background = isSel ? "#071b40" : "#0a101d";
             row.style.color = "#f8fafc";
-            row.style.border = isSel ? "1px solid #2563eb" : "1px solid #1e293b";
+            row.style.border = isSel ? "1.5px solid #2563eb" : "1px solid #172236";
 
             row.addEventListener("dragstart", () => {{
               dragged = {{ grp, idx }};
