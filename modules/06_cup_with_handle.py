@@ -1,4 +1,4 @@
-# pages/06_cup_with_handle.py (또는 modules/06_cup_with_handle.py)
+# 06_cup_with_handle.py
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import hashlib
@@ -258,7 +258,9 @@ def _compute_daily_mansfield_rs(s_daily: pd.Series, bench_daily: pd.Series) -> t
     return mrs, rs_1d
 
 
-def _classify_stage_sequence(series_close: pd.Series, ma_line: pd.Series, slope_lookback: int = 20, slope_threshold: float = 0.25) -> list[str]:
+def _classify_stage_sequence(
+    series_close: pd.Series, ma_line: pd.Series, slope_lookback: int = 20, slope_threshold: float = 0.25
+) -> list[str]:
     stages: list[str] = []
     closes = series_close.to_numpy(dtype=float)
     mas = ma_line.to_numpy(dtype=float)
@@ -318,7 +320,9 @@ def _build_stage_blocks(series_close: pd.Series, stages: list[str]) -> list[dict
     return blocks
 
 
-def _find_most_recent_breakout(s_series: pd.Series, ma_line: pd.Series, vol_series: pd.Series, vol_lookback: int = 20, vol_mult: float = 2.0) -> dict:
+def _find_most_recent_breakout(
+    s_series: pd.Series, ma_line: pd.Series, vol_series: pd.Series, vol_lookback: int = 20, vol_mult: float = 2.0
+) -> dict:
     n = len(s_series)
     curr_vol_last = float(vol_series.iloc[-1]) if n > 0 and not vol_series.empty else 0.0
     prior_vol_last = vol_series.iloc[-(vol_lookback + 1) : -1] if n >= (vol_lookback + 1) else vol_series.iloc[:-1]
@@ -353,10 +357,7 @@ def _find_most_recent_breakout(s_series: pd.Series, ma_line: pd.Series, vol_seri
 
 
 def detect_cup_with_handle_geometry(s_daily_full: pd.Series) -> dict | None:
-    """
-    컵 위드 핸들(Cup with Handle) 패턴 감지 및
-    첨부 이미지(image_59083d.png) 형태의 Cup 하단 곡선 + Handle 하락 채널 좌표 산출
-    """
+    """컵 위드 핸들(Cup with Handle) 패턴 감지 및 Cup 곡선 / Handle 하락 채널 좌표 산출"""
     if s_daily_full is None or len(s_daily_full) < 200:
         return None
 
@@ -410,26 +411,25 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series) -> dict | None:
     if curr_px < handle_low * 0.95:
         return None
 
-    # 1) Cup 하단 곡선 좌표(왼쪽 림 -> 컵 바닥 -> 오른쪽 림을 잇는 부드러운 2차 포물선/보간 곡선)
     cup_sub = df.loc[left_rim_idx:right_rim_idx]
     if len(cup_sub) >= 5:
         t_cup = np.linspace(-1.0, 1.0, len(cup_sub))
-        # t=-1 -> left_rim_px, t=0 -> cup_bottom_px, t=+1 -> right_rim_px
         a_quad = 0.5 * (left_rim_px + right_rim_px) - cup_bottom_px
         b_lin = 0.5 * (right_rim_px - left_rim_px)
         c_const = cup_bottom_px
         cup_curve_y = a_quad * (t_cup ** 2) + b_lin * t_cup + c_const
-        # 바닥 주변이 과도하게 꺾이지 않도록 실제 저점 부근과 조화
         cup_curve_dates = [d.strftime("%Y-%m-%d") for d in cup_sub.index]
         cup_curve_prices = [float(v) for v in cup_curve_y]
     else:
-        cup_curve_dates = [left_rim_idx.strftime("%Y-%m-%d"), cup_bottom_idx.strftime("%Y-%m-%d"), right_rim_idx.strftime("%Y-%m-%d")]
+        cup_curve_dates = [
+            left_rim_idx.strftime("%Y-%m-%d"),
+            cup_bottom_idx.strftime("%Y-%m-%d"),
+            right_rim_idx.strftime("%Y-%m-%d"),
+        ]
         cup_curve_prices = [left_rim_px, cup_bottom_px, right_rim_px]
 
-    # 2) Handle 하락 채널 상단·하단 추세선 좌표 (첨부 이미지의 핸들 사선 채널)
     h_vals = handle_df.to_numpy(dtype=float)
     x_num = np.arange(len(h_vals), dtype=float)
-    # 핸들 구간에서 완만한 하락 기울기 산출 (데이터 기울기가 양수이거나 너무 평평하면 소폭 하락 기울기 적용)
     slope_raw = float(np.polyfit(x_num, h_vals, 1)[0]) if len(h_vals) >= 2 else 0.0
     channel_slope = min(slope_raw, -abs(handle_high - handle_low) / max(1.0, float(len(h_vals) - 1)) * 0.65)
     if abs(channel_slope) < 1e-6:
@@ -440,12 +440,6 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series) -> dict | None:
 
     h_start_str = pd.Timestamp(handle_start_idx).strftime("%Y-%m-%d")
     h_end_str = pd.Timestamp(handle_end_idx).strftime("%Y-%m-%d")
-
-    upper_start_y = float(h_vals[0] + upper_offset)
-    upper_end_y = float(h_vals[0] + channel_slope * x_num[-1] + upper_offset)
-
-    lower_start_y = float(h_vals[0] - lower_offset)
-    lower_end_y = float(h_vals[0] + channel_slope * x_num[-1] - lower_offset)
 
     return {
         "left_rim_date": pd.Timestamp(left_rim_idx).strftime("%Y-%m-%d"),
@@ -462,13 +456,21 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series) -> dict | None:
         "handle_start_date": h_start_str,
         "handle_end_date": h_end_str,
         "handle_upper_dates": [h_start_str, h_end_str],
-        "handle_upper_prices": [upper_start_y, upper_end_y],
+        "handle_upper_prices": [
+            float(h_vals[0] + upper_offset),
+            float(h_vals[0] + channel_slope * x_num[-1] + upper_offset),
+        ],
         "handle_lower_dates": [h_start_str, h_end_str],
-        "handle_lower_prices": [lower_start_y, lower_end_y],
+        "handle_lower_prices": [
+            float(h_vals[0] - lower_offset),
+            float(h_vals[0] + channel_slope * x_num[-1] - lower_offset),
+        ],
     }
 
 
-def _analyze_cwh_stock(code: str, name: str, market: str, ohlcv_df: pd.DataFrame, kospi_daily: pd.Series, kosdaq_daily: pd.Series) -> dict | None:
+def _analyze_cwh_stock(
+    code: str, name: str, market: str, ohlcv_df: pd.DataFrame, kospi_daily: pd.Series, kosdaq_daily: pd.Series
+) -> dict | None:
     if ohlcv_df is None or len(ohlcv_df) < 200:
         return None
 
@@ -491,7 +493,6 @@ def _analyze_cwh_stock(code: str, name: str, market: str, ohlcv_df: pd.DataFrame
     mrs_full, rs_1d_full = _compute_daily_mansfield_rs(s_full, bench_daily)
     stage_full = pd.Series(_classify_stage_sequence(s_full, ma200_full), index=s_full.index, dtype=str)
 
-    # 최근 2년(약 504거래일) 차트 구간
     cutoff = s_full.index.max() - pd.DateOffset(years=2)
     mask_2y = s_full.index >= cutoff
     if mask_2y.sum() < 60:
@@ -635,7 +636,6 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
         col=1,
     )
 
-    # Cup 하단 곡선 (첨부 이미지 스타일 청색 곡선)
     if cwh.get("cup_curve_dates") and cwh.get("cup_curve_prices"):
         cup_x = pd.to_datetime(cwh["cup_curve_dates"])
         cup_y = cwh["cup_curve_prices"]
@@ -663,7 +663,6 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
             col=1,
         )
 
-    # Handle 하락 채널 (상단·하단 평행 추세선)
     if cwh.get("handle_upper_dates") and cwh.get("handle_lower_dates"):
         hu_x = pd.to_datetime(cwh["handle_upper_dates"])
         hu_y = cwh["handle_upper_prices"]
@@ -735,7 +734,13 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
         col=1,
     )
     fig.add_trace(
-        go.Scatter(x=vol_ma_s.index, y=vol_ma_s.to_numpy(dtype=float), mode="lines", name="20일 평균 거래량", line=dict(color="#38bdf8", width=1.6, dash="dot")),
+        go.Scatter(
+            x=vol_ma_s.index,
+            y=vol_ma_s.to_numpy(dtype=float),
+            mode="lines",
+            name="20일 평균 거래량",
+            line=dict(color="#38bdf8", width=1.6, dash="dot"),
+        ),
         row=2,
         col=1,
     )
@@ -898,12 +903,20 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
 
                 ax_top.plot(dates, ma_vals, color="#ea580c", linewidth=1.3, linestyle="--", label="200일선")
 
-                # Cup 곡선 & Handle 하락 채널 표기
                 if cwh.get("cup_curve_dates") and cwh.get("cup_curve_prices"):
                     cx = pd.to_datetime(cwh["cup_curve_dates"])
                     cy = np.array(cwh["cup_curve_prices"], dtype=float)
                     ax_top.plot(cx, cy, color="#1d4ed8", linewidth=2.2, label="Cup")
-                    c_txt = ax_top.text(cx[len(cx) // 2], cy[len(cy) // 2], "Cup", fontsize=8, fontweight="bold", color="#1d4ed8", ha="center", va="top")
+                    c_txt = ax_top.text(
+                        cx[len(cx) // 2],
+                        cy[len(cy) // 2],
+                        "Cup",
+                        fontsize=8,
+                        fontweight="bold",
+                        color="#1d4ed8",
+                        ha="center",
+                        va="top",
+                    )
                     if kr_prop and c_txt:
                         c_txt.set_fontproperties(kr_prop)
 
@@ -914,7 +927,16 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
                     hly = np.array(cwh["handle_lower_prices"], dtype=float)
                     ax_top.plot(hux, huy, color="#2563eb", linewidth=2.0, label="Handle")
                     ax_top.plot(hlx, hly, color="#2563eb", linewidth=2.0)
-                    h_txt = ax_top.text(hlx[-1], hly[-1], "Handle", fontsize=8, fontweight="bold", color="#2563eb", ha="left", va="top")
+                    h_txt = ax_top.text(
+                        hlx[-1],
+                        hly[-1],
+                        "Handle",
+                        fontsize=8,
+                        fontweight="bold",
+                        color="#2563eb",
+                        ha="left",
+                        va="top",
+                    )
                     if kr_prop and h_txt:
                         h_txt.set_fontproperties(kr_prop)
 
@@ -1006,7 +1028,9 @@ def render():
     st.markdown("---")
     st.subheader("2. 컵 위드 핸들 패턴 분석 및 PDF 생성")
 
-    if st.button("🚀 CWH 패턴 분석 및 PDF 보고서 생성 시작", type="primary", key="cwh_run_btn"):
+    run_clicked = st.button("🚀 CWH 패턴 분석 및 PDF 보고서 생성 시작", type="primary", key="cwh_run_btn")
+
+    if run_clicked:
         kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
         analyzed_results: list[dict] = []
         total_items = len(df_data)
@@ -1047,21 +1071,24 @@ def render():
         st.session_state["cwh_report_cache"] = {
             "sig": file_sig,
             "items": analyzed_results,
-            "pdf_bytes": pdf_bytes,
+            "pdf_bytes": bytes(pdf_bytes),
             "chart_jsons": chart_jsons,
+            "pdf_file_name": pdf_file_name,
         }
 
+    # 버튼 클릭 후 rerun 되어도 다운로드 버튼과 차트가 유지되도록 session_state에서 렌더링
     cached = st.session_state.get("cwh_report_cache")
     if isinstance(cached, dict) and cached.get("sig") == file_sig and cached.get("items"):
         items = cached["items"]
         pdf_bytes = cached["pdf_bytes"]
         chart_jsons = cached["chart_jsons"]
+        dl_name = cached.get("pdf_file_name", pdf_file_name)
 
         st.success(f"조건 부합 **총 {len(items):,}개 종목** 발견! PDF 리포트가 준비되었습니다.")
         st.download_button(
-            label=f"📥 PDF 다운로드 ({pdf_file_name})",
+            label=f"📥 PDF 다운로드 ({dl_name})",
             data=pdf_bytes,
-            file_name=pdf_file_name,
+            file_name=dl_name,
             mime="application/pdf",
             key="cwh_pdf_download_btn",
         )
