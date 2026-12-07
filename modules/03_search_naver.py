@@ -214,7 +214,7 @@ def _title_contains_keyword(title: str, keyword: str) -> bool:
 
 
 # ==============================================================================
-# 3. 기업명 기반 주가 데이터 조회 함수 (네이버 종목코드 검색 + yfinance)
+# 3. 기업명 기반 주가 및 기준지수 데이터 조회 함수
 # ==============================================================================
 def _try_yfinance_history(
     ticker: str, start_date: datetime, end_date: datetime
@@ -223,7 +223,7 @@ def _try_yfinance_history(
     try:
         one_year_start = end_date - timedelta(days=365)
         effective_start = min(start_date, one_year_start)
-        lookback_start = effective_start - timedelta(days=340)
+        lookback_start = effective_start - timedelta(days=460)
 
         hist = yf.Ticker(ticker).history(
             start=lookback_start.strftime("%Y-%m-%d"),
@@ -269,38 +269,69 @@ def _try_yfinance_history(
         return pd.DataFrame()
 
 
+def _fetch_benchmark_close(
+    ticker: str, start_date: datetime, end_date: datetime
+) -> pd.Series:
+    """Mansfield RS 계산용 기준지수(^KS11 / ^KQ11) 일별 종가 시리즈를 조회합니다."""
+    try:
+        one_year_start = end_date - timedelta(days=365)
+        effective_start = min(start_date, one_year_start)
+        lookback_start = effective_start - timedelta(days=520)
+
+        hist = yf.Ticker(ticker).history(
+            start=lookback_start.strftime("%Y-%m-%d"),
+            end=(end_date + timedelta(days=1)).strftime("%Y-%m-%d"),
+            auto_adjust=True,
+        )
+        if hist is None or hist.empty or "Close" not in hist.columns:
+            return pd.Series(dtype=float)
+
+        df_idx = hist[["Close"]].dropna(subset=["Close"]).reset_index()
+        date_col = df_idx.columns[0]
+        df_idx["Date"] = pd.to_datetime(df_idx[date_col]).dt.strftime("%Y-%m-%d")
+        df_idx["Close"] = pd.to_numeric(df_idx["Close"], errors="coerce")
+        df_idx = df_idx.dropna(subset=["Close"]).groupby("Date", as_index=False)["Close"].last().sort_values("Date")
+        dt_index = pd.to_datetime(df_idx["Date"])
+        return pd.Series(df_idx["Close"].to_numpy(dtype=float), index=dt_index)
+    except Exception:
+        return pd.Series(dtype=float)
+
+
 def resolve_korean_ticker(
     company_name: str, manual_ticker: str = ""
-) -> tuple[list[str], str, str]:
+) -> tuple[list[str], str, str, str]:
     """
-    기업명 또는 수동 입력 티커로부터 yfinance 티커 후보 목록, 종목명, 6자리 종목코드를 반환합니다.
-    반환값: (candidates, resolved_name, code_6digit)
+    기업명 또는 수동 입력 티커로부터 yfinance 티커 후보 목록, 종목명, 6자리 종목코드, 시장구분을 반환합니다.
+    반환값: (candidates, resolved_name, code_6digit, market_label)
     """
     manual = manual_ticker.strip().upper()
     if manual:
         m_code = re.search(r"(\d{6})", manual)
         code_6 = m_code.group(1) if m_code else ""
+        mkt = "KOSDAQ" if manual.endswith(".KQ") else "KOSPI"
         if manual.endswith((".KS", ".KQ")):
-            return [manual], manual, code_6
+            return [manual], manual, code_6, mkt
         if re.fullmatch(r"\d{6}", manual):
-            return [f"{manual}.KS", f"{manual}.KQ"], manual, manual
-        return [manual], manual, code_6
+            return [f"{manual}.KS", f"{manual}.KQ"], manual, manual, mkt
+        return [manual], manual, code_6, mkt
 
     query = company_name.strip()
     if not query:
-        return [], "", ""
+        return [], "", "", "KOSPI"
 
     if re.fullmatch(r"\d{6}", query):
-        return [f"{query}.KS", f"{query}.KQ"], query, query
+        return [f"{query}.KS", f"{query}.KQ"], query, query, "KOSPI"
 
     upper_q = query.upper()
     if upper_q.endswith((".KS", ".KQ")):
         m_code = re.search(r"(\d{6})", upper_q)
-        return [upper_q], upper_q, (m_code.group(1) if m_code else "")
+        mkt = "KOSDAQ" if upper_q.endswith(".KQ") else "KOSPI"
+        return [upper_q], upper_q, (m_code.group(1) if m_code else ""), mkt
 
     candidates: list[str] = []
     resolved_name = query
     found_code = ""
+    market_label = "KOSPI"
     try:
         ac_url = (
             "https://ac.stock.naver.com/ac"
@@ -324,7 +355,9 @@ def resolve_korean_ticker(
                     found_code = code
                     if name and resolved_name == query:
                         resolved_name = name
-                    suffix = ".KQ" if "KOSDAQ" in market else ".KS"
+                    is_kq = "KOSDAQ" in market
+                    market_label = "KOSDAQ" if is_kq else "KOSPI"
+                    suffix = ".KQ" if is_kq else ".KS"
                     alt_suffix = ".KS" if suffix == ".KQ" else ".KQ"
                     for t in (f"{code}{suffix}", f"{code}{alt_suffix}"):
                         if t not in candidates:
@@ -349,6 +382,7 @@ def resolve_korean_ticker(
                     sym = str(q_item.get("symbol", "")).strip()
                     if sym.endswith((".KS", ".KQ")) and sym not in candidates:
                         candidates.append(sym)
+                        market_label = "KOSDAQ" if sym.endswith(".KQ") else "KOSPI"
                         m_code = re.search(r"(\d{6})", sym)
                         if m_code and not found_code:
                             found_code = m_code.group(1)
@@ -361,7 +395,7 @@ def resolve_korean_ticker(
         except Exception:
             pass
 
-    return candidates, resolved_name, found_code
+    return candidates, resolved_name, found_code, market_label
 
 
 def fetch_stock_history(
@@ -369,21 +403,22 @@ def fetch_stock_history(
     start_date: datetime,
     end_date: datetime,
     manual_ticker: str = "",
-) -> tuple[pd.DataFrame, str | None, str, str]:
+) -> tuple[pd.DataFrame, str | None, str, str, str]:
     """
-    검색 기간 및 최근 1년 차트용 일별 주가(종가, 거래량 및 이동평균선)를 가져옵니다.
-    반환값: (df_stock, ticker, resolved_name, code_6digit)
+    검색 기간 및 최근 1년 차트용 일별 주가(종가, 거래량 및 이동평균선)와 시장정보를 가져옵니다.
+    반환값: (df_stock, ticker, resolved_name, code_6digit, market_label)
     """
-    candidates, resolved_name, code_6 = resolve_korean_ticker(
+    candidates, resolved_name, code_6, market_label = resolve_korean_ticker(
         company_name, manual_ticker=manual_ticker
     )
     for ticker in candidates:
         df_stock = _try_yfinance_history(ticker, start_date, end_date)
         if not df_stock.empty:
-            return df_stock, ticker, resolved_name, code_6
+            resolved_mkt = "KOSDAQ" if str(ticker).endswith(".KQ") else ("KOSPI" if str(ticker).endswith(".KS") else market_label)
+            return df_stock, ticker, resolved_name, code_6, resolved_mkt
 
     fallback_ticker = candidates[0] if candidates else None
-    return pd.DataFrame(), fallback_ticker, resolved_name, code_6
+    return pd.DataFrame(), fallback_ticker, resolved_name, code_6, market_label
 
 
 def build_external_links(keyword: str, resolved_name: str, code_6: str) -> tuple[str, str]:
@@ -405,8 +440,45 @@ def build_external_links(keyword: str, resolved_name: str, code_6: str) -> tuple
 
 
 # ==============================================================================
-# 4. 13_RS.py 단계 분류 · 구간 블록 · 최근 돌파 감지 로직
+# 4. 13_RS.py 단계 분류 · 구간 블록 · Mansfield RS · 최근 돌파 감지 로직
 # ==============================================================================
+def _compute_mansfield_rs(s_series: pd.Series, bench_series: pd.Series) -> pd.Series:
+    """
+    13_RS.py 기준으로 종목 주가 대비 기준지수 상대강도(Mansfield RS, %)를 계산합니다.
+    """
+    s_clean = pd.to_numeric(s_series, errors="coerce").ffill().bfill()
+    if bench_series is None or bench_series.empty:
+        return pd.Series(0.0, index=s_series.index, dtype=float)
+
+    b_clean = pd.to_numeric(bench_series, errors="coerce").ffill().bfill()
+    bench_aligned = b_clean.reindex(s_series.index).ffill().bfill()
+
+    rs_ratio = s_clean / bench_aligned.replace(0.0, np.nan)
+    rs_ratio = rs_ratio.replace([np.inf, -np.inf], np.nan).ffill().bfill()
+
+    rs_ma = rs_ratio.rolling(window=252, min_periods=40).mean()
+    mrs = ((rs_ratio / rs_ma.replace(0.0, np.nan)) - 1.0) * 100.0
+    mrs = (
+        mrs.replace([np.inf, -np.inf], np.nan)
+        .interpolate(method="linear", limit_direction="both")
+        .fillna(0.0)
+    )
+    return mrs
+
+
+def _compute_vol_ratio_4w(vol_s: pd.Series) -> pd.Series:
+    """
+    각 봉 거래량의 직전 4주(20거래일 기준, 없으면 직전 4봉) 평균 거래량 대비 배수를 계산합니다.
+    """
+    v_clean = pd.to_numeric(vol_s, errors="coerce").fillna(0.0)
+    # 일봉 기준 직전 4주(20거래일) 평균; 데이터 길이가 짧을 경우 직전 4봉 평균 활용
+    win_20 = v_clean.shift(1).rolling(window=20, min_periods=5).mean()
+    win_4 = v_clean.shift(1).rolling(window=4, min_periods=1).mean()
+    avg_prior = win_20.combine_first(win_4)
+    ratio = np.where(avg_prior > 0, v_clean / avg_prior, 0.0)
+    return pd.Series(ratio, index=v_clean.index, dtype=float)
+
+
 def _classify_stage_sequence(
     price_s: pd.Series, ma_s: pd.Series, slope_lookback: int = 20
 ) -> list[str]:
@@ -482,31 +554,28 @@ def _build_stage_blocks(index_dt: pd.DatetimeIndex, stages: list[str]) -> list[d
 def _find_most_recent_breakout(
     price_s: pd.Series,
     ma_s: pd.Series,
-    vol_s: pd.Series,
-    vol_lookback: int = 4,
+    vol_ratio_s: pd.Series,
+    mrs_s: pd.Series,
     vol_mult: float = 2.0,
 ) -> dict:
     """
-    13_RS.py 기준으로 이동평균선 상향 돌파 + 직전 4봉 평균 거래량 대비 vol_mult(기본 2.0)배 이상인
-    가장 최근 돌파 시점을 반환합니다.
+    13_RS.py 기준으로 이동평균선 상향 돌파 + 최근 4주 평균 대비 거래량 vol_mult(기본 2.0)배 이상인
+    가장 최근 돌파 시점과 해당 시점의 거래량 배수 및 Mansfield RS 값을 반환합니다.
     """
     n = len(price_s)
-    curr_vol_last = float(vol_s.iloc[-1]) if n > 0 and not vol_s.empty else 0.0
-    prior_vol_last = (
-        vol_s.iloc[-(vol_lookback + 1) : -1]
-        if n >= (vol_lookback + 1)
-        else vol_s.iloc[:-1]
-    )
-    avg_prior_last = float(prior_vol_last.mean()) if not prior_vol_last.empty else 0.0
-    last_ratio = (curr_vol_last / avg_prior_last) if avg_prior_last > 0 else 0.0
+    curr_ratio_last = float(vol_ratio_s.iloc[-1]) if n > 0 and not vol_ratio_s.empty else 0.0
+    curr_mrs_last = float(mrs_s.iloc[-1]) if n > 0 and not mrs_s.empty else 0.0
 
-    if n < 2 or vol_s.empty:
+    if n < 2:
         return {
             "has_recent_breakout": False,
             "latest_breakout_dt": None,
             "latest_breakout_date_str": None,
             "latest_breakout_price": None,
-            "vol_ratio_4p": float(last_ratio),
+            "breakout_vol_ratio": float(curr_ratio_last),
+            "breakout_rs": float(curr_mrs_last),
+            "curr_vol_ratio_4w": float(curr_ratio_last),
+            "curr_rs": float(curr_mrs_last),
         }
 
     for pos in range(n - 1, 0, -1):
@@ -524,20 +593,23 @@ def _find_most_recent_breakout(
         if not crossed:
             continue
 
-        curr_vol = float(vol_s.iloc[pos])
-        prior_start = max(0, pos - vol_lookback)
-        prior_vol = vol_s.iloc[prior_start:pos]
-        avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
-        vol_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
+        ratio_val = float(vol_ratio_s.iloc[pos]) if pos < len(vol_ratio_s) else 0.0
+        mrs_val = float(mrs_s.iloc[pos]) if pos < len(mrs_s) else 0.0
 
-        if vol_ratio >= vol_mult:
+        if ratio_val >= vol_mult:
             dt_obj = pd.Timestamp(price_s.index[pos])
+            date_str = dt_obj.strftime("%Y-%m-%d")
+            summary_label = f"최근돌파: {date_str}, {ratio_val:.2f}배, RS {mrs_val:+.2f}%"
             return {
                 "has_recent_breakout": True,
                 "latest_breakout_dt": dt_obj,
-                "latest_breakout_date_str": dt_obj.strftime("%Y-%m-%d"),
+                "latest_breakout_date_str": date_str,
                 "latest_breakout_price": curr_close,
-                "vol_ratio_4p": float(vol_ratio),
+                "breakout_vol_ratio": float(ratio_val),
+                "breakout_rs": float(mrs_val),
+                "breakout_summary_text": summary_label,
+                "curr_vol_ratio_4w": float(curr_ratio_last),
+                "curr_rs": float(curr_mrs_last),
             }
 
     return {
@@ -545,7 +617,11 @@ def _find_most_recent_breakout(
         "latest_breakout_dt": None,
         "latest_breakout_date_str": None,
         "latest_breakout_price": None,
-        "vol_ratio_4p": float(last_ratio),
+        "breakout_vol_ratio": float(curr_ratio_last),
+        "breakout_rs": float(curr_mrs_last),
+        "breakout_summary_text": "",
+        "curr_vol_ratio_4w": float(curr_ratio_last),
+        "curr_rs": float(curr_mrs_last),
     }
 
 
@@ -580,11 +656,17 @@ def create_excel_with_hyperlinks(df, sheet_name="블로그글"):
 
 
 # ==============================================================================
-# 6. 차트 생성 (1단: 주가·이동평균선·주가 단계 / 2단: 거래량 / 3단: 블로그 검색량)
+# 6. 차트 생성
+#    1단: 주가 차트(주가·이동평균선·주가 단계·돌파)
+#    2단: 거래량(최근 4주 평균 대비 배수 포함)
+#    3단: Mansfield RS
+#    4단: 블로그 검색량
 # ==============================================================================
 def build_price_and_blog_chart(
     result_df: pd.DataFrame,
     df_stock: pd.DataFrame,
+    bench_series: pd.Series,
+    bench_label: str,
     keyword: str,
     ticker: str | None,
     start_date: datetime,
@@ -595,7 +677,7 @@ def build_price_and_blog_chart(
     all_dates_idx = pd.date_range(start=price_start_dt.normalize(), end=price_end_dt.normalize(), freq="D")
     base_df = pd.DataFrame({"Date": all_dates_idx.strftime("%Y-%m-%d")})
 
-    # 3단 블로그 일별 검색량 집계
+    # 블로그 일별 검색량 집계
     blog_counts = (
         result_df.groupby("날짜")
         .size()
@@ -612,8 +694,13 @@ def build_price_and_blog_chart(
         "latest_breakout_dt": None,
         "latest_breakout_date_str": None,
         "latest_breakout_price": None,
-        "vol_ratio_4p": 0.0,
+        "breakout_vol_ratio": 0.0,
+        "breakout_rs": 0.0,
+        "breakout_summary_text": "",
+        "curr_vol_ratio_4w": 0.0,
+        "curr_rs": 0.0,
         "ref_ma_label": "150일선",
+        "bench_label": bench_label,
     }
 
     top_title = (
@@ -623,17 +710,20 @@ def build_price_and_blog_chart(
     )
 
     fig = make_subplots(
-        rows=3,
+        rows=4,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.11,
-        row_heights=[0.50, 0.22, 0.28],
+        vertical_spacing=0.085,
+        row_heights=[0.42, 0.18, 0.18, 0.22],
         subplot_titles=(
             top_title,
-            "거래량",
+            "거래량 (최근 4주 평균 대비 배수)",
+            f"Mansfield RS (vs {bench_label}, %)",
             "블로그 검색량",
         ),
     )
+
+    mrs_y_min, mrs_y_max = -15.0, 15.0
 
     if has_stock:
         stock_cols = [c for c in ["Date", "Close", "Volume", "MA50", "MA150", "MA200"] if c in df_stock.columns]
@@ -651,7 +741,13 @@ def build_price_and_blog_chart(
                 if "Volume" in stock_win.columns
                 else pd.Series(0.0, index=s_dt_idx)
             )
-            s_vol_ma4 = s_vol.shift(1).rolling(window=4, min_periods=1).mean()
+            s_vol_ratio_4w = _compute_vol_ratio_4w(s_vol)
+
+            # 전체 이력 기반 Mansfield RS 계산 후 최근 1년 구간 정렬
+            full_dt_idx = pd.to_datetime(df_stock["Date"])
+            full_close_s = pd.Series(df_stock["Close"].to_numpy(dtype=float), index=full_dt_idx)
+            full_mrs_s = _compute_mansfield_rs(full_close_s, bench_series)
+            s_mrs = full_mrs_s.reindex(s_dt_idx).ffill().bfill().fillna(0.0)
 
             if "MA150" in stock_win.columns and stock_win["MA150"].notna().any():
                 s_stage_ma = pd.Series(stock_win["MA150"].to_numpy(dtype=float), index=s_dt_idx)
@@ -680,7 +776,7 @@ def build_price_and_blog_chart(
                     row=1,
                     col=1,
                 )
-                if span_bars >= 18:
+                if span_bars >= 20:
                     mid_dt = x0 + (x1 - x0) / 2
                     fig.add_annotation(
                         x=mid_dt,
@@ -688,8 +784,8 @@ def build_price_and_blog_chart(
                         yref="y domain",
                         text=style["short"],
                         showarrow=False,
-                        yshift=6,
-                        font=dict(size=9.5, color=style["line"]),
+                        yshift=5,
+                        font=dict(size=9, color=style["line"]),
                     )
 
             # 1단: 주가 라인 (단계별 색상)
@@ -746,28 +842,34 @@ def build_price_and_blog_chart(
                         col=1,
                     )
 
-            # 1단: 최근 돌파 시점 탐지 및 표시
+            # 최근 돌파 시점 탐지 (13_RS.py 규칙: 이동평균선 상향 돌파 + 거래량 2.0배 이상)
             for ma_col, ma_lbl in [("MA150", "150일선"), ("MA50", "50일선"), ("MA200", "200일선")]:
                 if ma_col in stock_win.columns and stock_win[ma_col].notna().any():
                     s_cand_ma = pd.Series(stock_win[ma_col].to_numpy(dtype=float), index=s_dt_idx)
-                    found = _find_most_recent_breakout(s_close, s_cand_ma, s_vol, vol_lookback=4, vol_mult=2.0)
+                    found = _find_most_recent_breakout(
+                        s_close, s_cand_ma, s_vol_ratio_4w, s_mrs, vol_mult=2.0
+                    )
                     if found["has_recent_breakout"]:
-                        brk_info = {**found, "ref_ma_label": ma_lbl}
+                        brk_info = {**found, "ref_ma_label": ma_lbl, "bench_label": bench_label}
                         break
-                    brk_info["vol_ratio_4p"] = found["vol_ratio_4p"]
+                    brk_info["curr_vol_ratio_4w"] = found["curr_vol_ratio_4w"]
+                    brk_info["curr_rs"] = found["curr_rs"]
                     brk_info["ref_ma_label"] = ma_lbl
 
             if brk_info["has_recent_breakout"] and brk_info["latest_breakout_dt"] is not None:
                 brk_dt_val = pd.Timestamp(brk_info["latest_breakout_dt"]).to_pydatetime()
                 brk_px_val = float(brk_info["latest_breakout_price"])
                 brk_d_str = str(brk_info["latest_breakout_date_str"])
+                brk_mult_val = float(brk_info["breakout_vol_ratio"])
+                brk_rs_val = float(brk_info["breakout_rs"])
+                brk_badge_text = f"최근돌파: {brk_d_str}, {brk_mult_val:.2f}배, RS {brk_rs_val:+.2f}%"
 
                 fig.add_trace(
                     go.Scatter(
                         x=[brk_dt_val],
                         y=[brk_px_val],
                         mode="markers",
-                        name=f"최근돌파 ({brk_d_str})",
+                        name=brk_badge_text,
                         marker=dict(
                             symbol="triangle-up",
                             size=13,
@@ -775,16 +877,20 @@ def build_price_and_blog_chart(
                             line=dict(color="#0f172a", width=1.3),
                         ),
                         hovertemplate=(
-                            f"최근 돌파: {brk_d_str}<br>"
-                            "돌파 주가: %{y:,.0f}원<br>"
-                            f"거래량(4봉평균비): {brk_info['vol_ratio_4p']:.2f}배 "
-                            f"({brk_info['ref_ma_label']} 돌파)<extra></extra>"
+                            f"{brk_badge_text}<br>"
+                            "돌파 주가: %{y:,.0f}원"
+                            "<extra></extra>"
                         ),
                     ),
                     row=1,
                     col=1,
                 )
-                for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain"), ("x3", "y3 domain")]:
+                for xref_name, yref_name in [
+                    ("x", "y domain"),
+                    ("x2", "y2 domain"),
+                    ("x3", "y3 domain"),
+                    ("x4", "y4 domain"),
+                ]:
                     fig.add_shape(
                         type="line",
                         x0=brk_dt_val,
@@ -794,15 +900,15 @@ def build_price_and_blog_chart(
                         xref=xref_name,
                         yref=yref_name,
                         line=dict(color="#facc15", width=1.2, dash="dot"),
-                        opacity=0.8,
+                        opacity=0.82,
                         layer="above",
                     )
                 fig.add_annotation(
                     x=0.015,
-                    y=0.95,
+                    y=0.94,
                     xref="x domain",
                     yref="y domain",
-                    text=f"<b>최근돌파 · {brk_d_str}</b>",
+                    text=f"<b>{brk_badge_text}</b>",
                     showarrow=False,
                     xanchor="left",
                     yanchor="top",
@@ -810,40 +916,61 @@ def build_price_and_blog_chart(
                     bordercolor="#fef08a",
                     borderwidth=1,
                     borderpad=3,
-                    font=dict(size=10.5, color="#0f172a"),
+                    font=dict(size=10, color="#0f172a"),
                 )
 
-            # 2단: 분리된 거래량 차트
+            # 2단: 거래량 (최근 4주 평균 대비 배수 포함)
             close_arr = s_close.to_numpy(dtype=float)
             prev_close_arr = np.roll(close_arr, 1)
             prev_close_arr[0] = close_arr[0] if len(close_arr) > 0 else 0.0
             vol_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(close_arr, prev_close_arr)]
+            vol_ratio_arr = s_vol_ratio_4w.to_numpy(dtype=float)
 
             fig.add_trace(
                 go.Bar(
                     x=s_vol.index,
                     y=s_vol.to_numpy(dtype=float),
-                    name="거래량",
+                    name="거래량 (4주평균비)",
                     marker=dict(color=vol_colors, opacity=0.75),
-                    hovertemplate="날짜: %{x|%Y-%m-%d}<br>거래량: %{y:,.0f}주<extra></extra>",
-                ),
-                row=2,
-                col=1,
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=s_vol_ma4.index,
-                    y=s_vol_ma4.to_numpy(dtype=float),
-                    mode="lines",
-                    name="4일 평균 거래량",
-                    line=dict(color="#38bdf8", width=1.4, dash="dot"),
-                    hovertemplate="날짜: %{x|%Y-%m-%d}<br>4일 평균 거래량: %{y:,.0f}주<extra></extra>",
+                    customdata=vol_ratio_arr,
+                    hovertemplate=(
+                        "날짜: %{x|%Y-%m-%d}<br>"
+                        "거래량: %{y:,.0f}주<br>"
+                        "최근 4주 평균 대비: %{customdata:.2f}배<extra></extra>"
+                    ),
                 ),
                 row=2,
                 col=1,
             )
 
-    # 3단: 블로그 검색량 차트
+            # 3단: Mansfield RS 분리 표시
+            mrs_arr = s_mrs.to_numpy(dtype=float)
+            mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
+            if mrs_finite.size > 0:
+                abs_b = max(abs(float(np.min(mrs_finite))), abs(float(np.max(mrs_finite))), 5.0)
+                mrs_y_min = -abs_b * 1.15
+                mrs_y_max = abs_b * 1.15
+                fig.add_hrect(y0=0.0, y1=mrs_y_max, fillcolor="rgba(16, 185, 129, 0.08)", line_width=0, row=3, col=1)
+                fig.add_hrect(y0=mrs_y_min, y1=0.0, fillcolor="rgba(239, 68, 68, 0.08)", line_width=0, row=3, col=1)
+                fig.add_hline(y=0.0, line=dict(color="#38bdf8", width=1.1, dash="solid"), row=3, col=1)
+
+            fig.add_trace(
+                go.Scatter(
+                    x=s_mrs.index,
+                    y=mrs_arr,
+                    mode="lines",
+                    name=f"Mansfield RS ({bench_label})",
+                    line=dict(color="#eab308", width=2.0),
+                    hovertemplate=(
+                        "날짜: %{x|%Y-%m-%d}<br>"
+                        f"Mansfield RS ({bench_label}): " + "%{y:+.2f}%<extra></extra>"
+                    ),
+                ),
+                row=3,
+                col=1,
+            )
+
+    # 4단: 블로그 검색량
     fig.add_trace(
         go.Bar(
             x=blog_merged["dt"],
@@ -852,27 +979,27 @@ def build_price_and_blog_chart(
             marker=dict(color="#22c55e"),
             hovertemplate="날짜: %{x|%Y-%m-%d}<br>블로그 검색량: %{y}건<extra></extra>",
         ),
-        row=3,
+        row=4,
         col=1,
     )
 
     for ann in fig.layout.annotations:
-        if ann.text and ann.text.startswith(("주가 차트", "거래량", "블로그 검색량")):
-            ann.font.size = 11.5
+        if ann.text and ann.text.startswith(("주가 차트", "거래량", "Mansfield RS", "블로그 검색량")):
+            ann.font.size = 11
             ann.font.color = "#e2e8f0"
 
     fig.update_layout(
         title=dict(
-            text=f"<b>📈 {keyword} — 주가 차트 · 거래량 · 블로그 검색량</b>",
-            font=dict(size=15, color="#f8fafc"),
+            text=f"<b>📈 {keyword} — 주가 · 거래량(4주비) · Mansfield RS · 블로그 검색량</b>",
+            font=dict(size=14.5, color="#f8fafc"),
             x=0.01,
-            y=0.985,
+            y=0.988,
         ),
         template="plotly_dark",
         paper_bgcolor="#0b1120",
         plot_bgcolor="#0f172a",
-        height=780,
-        margin=dict(l=58, r=20, t=120, b=55),
+        height=880,
+        margin=dict(l=60, r=20, t=125, b=55),
         hovermode="x unified",
         legend=dict(
             orientation="h",
@@ -880,70 +1007,75 @@ def build_price_and_blog_chart(
             y=1.055,
             xanchor="left",
             x=0.0,
-            font=dict(size=10),
+            font=dict(size=9.5),
             bgcolor="rgba(15, 23, 42, 0.75)",
         ),
     )
 
+    for r_idx in (1, 2, 3):
+        fig.update_xaxes(
+            type="date",
+            range=[price_start_dt, price_end_dt],
+            showgrid=True,
+            gridcolor="rgba(148, 163, 184, 0.12)",
+            tickfont=dict(size=9.5),
+            row=r_idx,
+            col=1,
+        )
+
     fig.update_xaxes(
         type="date",
         range=[price_start_dt, price_end_dt],
-        showgrid=True,
-        gridcolor="rgba(148, 163, 184, 0.12)",
-        tickfont=dict(size=10),
-        row=1,
-        col=1,
-    )
-    fig.update_xaxes(
-        type="date",
-        range=[price_start_dt, price_end_dt],
-        showgrid=True,
-        gridcolor="rgba(148, 163, 184, 0.12)",
-        tickfont=dict(size=10),
-        row=2,
-        col=1,
-    )
-    fig.update_xaxes(
-        type="date",
-        range=[price_start_dt, price_end_dt],
-        title=dict(text="날짜 (YYYY-MM-DD)", font=dict(size=11)),
+        title=dict(text="날짜 (YYYY-MM-DD)", font=dict(size=10.5)),
         tickformat="%Y-%m-%d",
         tickangle=-25,
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.12)",
-        tickfont=dict(size=10),
-        row=3,
+        tickfont=dict(size=9.5),
+        row=4,
         col=1,
     )
 
     fig.update_yaxes(
-        title=dict(text="주가 (원)", font=dict(size=11)),
+        title=dict(text="주가 (원)", font=dict(size=10.5)),
         tickformat=",",
-        tickfont=dict(size=10),
+        tickfont=dict(size=9.5),
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.14)",
         row=1,
         col=1,
     )
     fig.update_yaxes(
-        title=dict(text="거래량 (주)", font=dict(size=11)),
+        title=dict(text="거래량 (주)", font=dict(size=10.5)),
         tickformat=",",
-        tickfont=dict(size=9.5),
+        tickfont=dict(size=9),
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.14)",
         row=2,
+        col=1,
+    )
+    fig.update_yaxes(
+        title=dict(text="RS (%)", font=dict(size=10.5, color="#facc15")),
+        ticksuffix="%",
+        tickformat=".1f",
+        autorange=False,
+        range=[mrs_y_min, mrs_y_max],
+        tickfont=dict(size=9, color="#facc15"),
+        showgrid=True,
+        gridcolor="rgba(148, 163, 184, 0.14)",
+        row=3,
         col=1,
     )
 
     max_cnt = max(int(blog_merged["블로그건수"].max()), 1)
     fig.update_yaxes(
-        title=dict(text="검색량 (건)", font=dict(size=11)),
-        tickfont=dict(size=10),
+        title=dict(text="검색량 (건)", font=dict(size=10.5)),
+        tickfont=dict(size=9.5),
         range=[0, max_cnt * 1.25],
         dtick=max(1, max_cnt // 4),
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.14)",
-        row=3,
+        row=4,
         col=1,
     )
 
@@ -957,7 +1089,7 @@ def render():
     st.title("🔍 네이버 블로그 제목 키워드 검색기")
     st.markdown(
         "네이버 블로그에서 검색 키워드가 **제목에 포함된 글**만 필터링해 최근 작성일 순으로 확인하고, "
-        "**최근 1년 주가 차트(주가·이평선·주가 단계)·분리된 거래량·하단 블로그 검색량**을 함께 비교합니다."
+        "**최근 1년 주가 차트(주가·이평선·주가 단계·돌파)·거래량(4주 평균 배수)·Mansfield RS·블로그 검색량**을 함께 비교합니다."
     )
 
     with st.expander("🔑 네이버 API 키 설정", expanded=False):
@@ -1205,10 +1337,13 @@ def render():
             inplace=True,
         )
 
-        with st.spinner(f"'{clean_kw}' 주가 데이터를 조회하는 중입니다..."):
-            df_stock, ticker, resolved_name, code_6 = fetch_stock_history(
+        with st.spinner(f"'{clean_kw}' 주가 및 기준지수 데이터를 조회하는 중입니다..."):
+            df_stock, ticker, resolved_name, code_6, market_label = fetch_stock_history(
                 clean_kw, cutoff_dt, now_kst, manual_ticker=manual_ticker
             )
+            bench_ticker = "^KQ11" if market_label == "KOSDAQ" else "^KS11"
+            bench_label = "KOSDAQ" if market_label == "KOSDAQ" else "KOSPI"
+            bench_series = _fetch_benchmark_close(bench_ticker, cutoff_dt, now_kst) if not df_stock.empty else pd.Series(dtype=float)
 
         filter_notes = [f"기간: {start_str}~{end_str}", "제목 키워드 일치"]
         if include_list:
@@ -1275,10 +1410,12 @@ def render():
             )
 
         with right_col:
-            st.subheader("📊 주가 차트 · 거래량 · 블로그 검색량")
+            st.subheader("📊 주가 차트 · 거래량 · Mansfield RS · 블로그 검색량")
             fig, brk_info = build_price_and_blog_chart(
                 result_df=result_df,
                 df_stock=df_stock,
+                bench_series=bench_series,
+                bench_label=bench_label,
                 keyword=clean_kw,
                 ticker=ticker,
                 start_date=cutoff_dt,
@@ -1295,15 +1432,16 @@ def render():
                     "%Y-%m-%d"
                 )
                 code_badge = f" · 코드 `{code_6}`" if code_6 else ""
-                brk_summary = ""
-                if brk_info.get("has_recent_breakout") and brk_info.get("latest_breakout_date_str"):
-                    brk_summary = (
-                        f" | 최근 돌파: {brk_info['latest_breakout_date_str']} "
-                        f"({brk_info.get('ref_ma_label', '150일선')}, "
-                        f"거래량 {brk_info.get('vol_ratio_4p', 0.0):.2f}배)"
-                    )
+                vol_4w_str = f"4주평균비 {brk_info.get('curr_vol_ratio_4w', 0.0):.2f}배"
+                rs_now_str = f"RS {brk_info.get('curr_rs', 0.0):+.2f}%"
+                brk_summary = (
+                    f" | {brk_info['breakout_summary_text']}"
+                    if brk_info.get("has_recent_breakout") and brk_info.get("breakout_summary_text")
+                    else " | 최근돌파: -"
+                )
                 st.caption(
-                    f"{resolved_name} ({ticker}){code_badge} · {one_yr_start_str}~{end_str}{brk_summary}"
+                    f"{resolved_name} ({ticker}){code_badge} · {one_yr_start_str}~{end_str} | "
+                    f"{vol_4w_str} · {rs_now_str}{brk_summary}"
                 )
 
             st.plotly_chart(fig, use_container_width=True)
