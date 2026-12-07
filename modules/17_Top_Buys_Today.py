@@ -1905,25 +1905,25 @@ def render():
     fnguide_urls = [_build_fnguide_url(c) for c in codes_col]
     google_urls = [_build_google_search_url(c, n) for c, n in zip(codes_col, names_col)]
 
-    display_df = pd.DataFrame(index=sliced_result_df.index)
-    display_df[("종목 기본정보", "종목코드")] = sliced_result_df[("종목 기본정보", "종목코드")]
-    display_df[("종목 기본정보", "종목명")] = sliced_result_df[("종목 기본정보", "종목명")]
-    display_df[("종목 기본정보", "업종")] = sliced_result_df[("종목 기본정보", "업종")]
-    display_df[("종목 기본정보", "FnGuide")] = fnguide_urls
-    display_df[("종목 기본정보", "구글검색")] = google_urls
-    display_df[("종목 기본정보", "시가총액(억원)")] = sliced_result_df[("종목 기본정보", "시가총액(억원)")].map(
+    flat_df = pd.DataFrame(index=sliced_result_df.index)
+    flat_df["종목코드"] = sliced_result_df[("종목 기본정보", "종목코드")]
+    flat_df["종목명"] = sliced_result_df[("종목 기본정보", "종목명")]
+    flat_df["업종"] = sliced_result_df[("종목 기본정보", "업종")]
+    flat_df["FnGuide"] = fnguide_urls
+    flat_df["구글검색"] = google_urls
+    flat_df["시가총액(억원)"] = sliced_result_df[("종목 기본정보", "시가총액(억원)")].map(
         lambda x: f"{x:,}"
     )
-    for col_tuple in sliced_result_df.columns[4:]:
-        display_df[col_tuple] = sliced_result_df[col_tuple]
+    for grp_name, sub_name in sliced_result_df.columns[4:]:
+        flat_df[f"{grp_name} - {sub_name}"] = sliced_result_df[(grp_name, sub_name)]
 
     st.dataframe(
-        display_df,
+        flat_df,
         use_container_width=True,
         height=520,
         column_config={
-            ("종목 기본정보", "FnGuide"): st.column_config.LinkColumn("FnGuide"),
-            ("종목 기본정보", "구글검색"): st.column_config.LinkColumn("구글검색"),
+            "FnGuide": st.column_config.LinkColumn("FnGuide", display_text="FnGuide 열기 ↗"),
+            "구글검색": st.column_config.LinkColumn("구글검색", display_text="구글검색 열기 ↗"),
         },
     )
 
