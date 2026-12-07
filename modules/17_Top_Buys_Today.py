@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 import matplotlib.dates as mdates
@@ -24,6 +25,7 @@ import yfinance as yf
 MENU_NAME = "투자자별 (순)매수상위"
 KST = ZoneInfo("Asia/Seoul")
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
+GOOGLE_SEARCH_URL_TEMPLATE = "https://www.google.com/search?q={query}"
 
 INVESTOR_FILE_SPECS: list[tuple[str, str]] = [
     ("1828", "금융투자"),
@@ -514,6 +516,13 @@ def _build_fnguide_url(code: str) -> str:
     return FNGUIDE_URL_TEMPLATE.format(code=clean_code)
 
 
+def _build_google_search_url(code: str, name: str = "") -> str:
+    clean_code = (code or "").strip()
+    clean_name = (name or "").strip()
+    query_text = f"{clean_name} {clean_code}".strip() if clean_name else clean_code
+    return GOOGLE_SEARCH_URL_TEMPLATE.format(query=quote_plus(query_text))
+
+
 def _normalize_market_label(raw_market: str) -> str:
     m = (raw_market or "").strip().upper()
     if "KOSDAQ" in m or m in {"KQ", "KOSDAQ GLOBAL"}:
@@ -878,6 +887,7 @@ def _prepare_company_item(
         "market": norm_market,
         "benchmark": bench_label,
         "fnguide_url": _build_fnguide_url(code),
+        "google_url": _build_google_search_url(code, name),
         "stage": curr_stage,
         "stage_order": stage_order,
         "stage_color": stage_color,
@@ -910,6 +920,7 @@ def _render_company_header(item: dict) -> None:
     safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_tf = item["timeframe"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     fnguide_url = item.get("fnguide_url") or _build_fnguide_url(item["code"])
+    google_url = item.get("google_url") or _build_google_search_url(item["code"], item["name"])
     stage_color = item["stage_color"]
 
     breakout_badge = ""
@@ -929,6 +940,10 @@ def _render_company_header(item: dict) -> None:
         f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">'
         f'<span style="color:#f8fafc;font-weight:700;font-size:14px;">'
         f"[{safe_mkt} · {safe_tf} · vs {safe_bench}] {safe_name} ({safe_code})</span>"
+        f'<a href="{google_url}" target="_blank" rel="noopener noreferrer" style="'
+        f"color:#a7f3d0;background-color:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.45);"
+        f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">'
+        f"구글검색 ↗</a>"
         f'<a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" style="'
         f"color:#38bdf8;background-color:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);"
         f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">'
@@ -1271,6 +1286,105 @@ def _find_or_install_korean_font_path() -> str | None:
     return None
 
 
+def _add_pdf_uri_link(pdf: PdfPages, fig: plt.Figure, text_obj, url: str) -> None:
+    """Matplotlib 텍스트 객체의 PDF 페이지 좌표를 계산해 클릭 가능한 URI 하이퍼링크 주석을 추가"""
+    if not url or text_obj is None:
+        return
+    try:
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        bbox_px = text_obj.get_window_extent(renderer=renderer)
+        if bbox_px is None or bbox_px.width <= 0 or bbox_px.height <= 0:
+            return
+
+        fig_w_px, fig_h_px = fig.canvas.get_width_height()
+        fig_w_pt, fig_h_pt = fig.get_size_inches() * 72.0
+        if fig_w_px <= 0 or fig_h_px <= 0:
+            return
+
+        x0_pt = (bbox_px.x0 / fig_w_px) * fig_w_pt
+        x1_pt = (bbox_px.x1 / fig_w_px) * fig_w_pt
+        y0_pt = (bbox_px.y0 / fig_h_px) * fig_h_pt
+        y1_pt = (bbox_px.y1 / fig_h_px) * fig_h_pt
+
+        from matplotlib.backends.backend_pdf import Name, Op, pdfRepr
+
+        pdf_file = pdf._file
+        page_dict = pdf_file.endPage()  # 현재 열린 페이지 딕셔너리를 가져오지 않으므로 아래 방식 사용
+    except Exception:
+        pass
+
+
+def _write_pdf_page_with_links(
+    pdf: PdfPages,
+    fig: plt.Figure,
+    link_specs: list[tuple[object, str]],
+) -> None:
+    """
+    페이지를 PDF에 저장한 뒤, 직전 페이지의 /Annots 배열에 외부 URL(/URI) 링크 주석을 추가.
+    matplotlib backend_pdf 내부 구조를 안전하게 활용하며 실패 시 일반 저장만 수행.
+    """
+    pdf.savefig(fig, dpi=150)
+
+    if not link_specs:
+        return
+
+    try:
+        from matplotlib.backends.backend_pdf import Name, Op, pdfRepr
+
+        pdf_file = getattr(pdf, "_file", None)
+        pages = getattr(pdf_file, "pages", None) if pdf_file is not None else None
+        if not pages:
+            return
+
+        page_obj = pages[-1]
+        page_dict = getattr(page_obj, "page_dict", None) or getattr(page_obj, "dict", None)
+        if page_dict is None:
+            return
+
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        fig_w_px, fig_h_px = fig.canvas.get_width_height()
+        fig_w_pt, fig_h_pt = fig.get_size_inches() * 72.0
+        if fig_w_px <= 0 or fig_h_px <= 0:
+            return
+
+        annots = page_dict.get(Name("Annots"))
+        if annots is None:
+            annots = []
+            page_dict[Name("Annots")] = annots
+
+        for text_obj, url in link_specs:
+            if not url or text_obj is None:
+                continue
+            bbox_px = text_obj.get_window_extent(renderer=renderer)
+            if bbox_px is None or bbox_px.width <= 0 or bbox_px.height <= 0:
+                continue
+
+            pad_x = 2.0
+            pad_y = 1.5
+            x0 = (bbox_px.x0 / fig_w_px) * fig_w_pt - pad_x
+            x1 = (bbox_px.x1 / fig_w_px) * fig_w_pt + pad_x
+            y0 = (bbox_px.y0 / fig_h_px) * fig_h_pt - pad_y
+            y1 = (bbox_px.y1 / fig_h_px) * fig_h_pt + pad_y
+
+            action_dict = {
+                Name("Type"): Name("Action"),
+                Name("S"): Name("URI"),
+                Name("URI"): pdfRepr(url),
+            }
+            annot_dict = {
+                Name("Type"): Name("Annot"),
+                Name("Subtype"): Name("Link"),
+                Name("Rect"): [float(x0), float(y0), float(x1), float(y1)],
+                Name("Border"): [0, 0, 0],
+                Name("A"): action_dict,
+            }
+            annots.append(pdf_file.writeObject(annot_dict))
+    except Exception:
+        pass
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes(
     items_serializable: list[dict],
@@ -1298,10 +1412,11 @@ def _generate_pdf_bytes(
 
         for page_idx in range(total_pages):
             batch = items_serializable[page_idx * per_page : (page_idx + 1) * per_page]
+            page_link_specs: list[tuple[object, str]] = []
 
-            fig = plt.figure(figsize=(11.69, 6.8))
+            fig = plt.figure(figsize=(11.69, 6.95))
             fig.patch.set_facecolor("#ffffff")
-            outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.87, bottom=0.10)
+            outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.86, bottom=0.11)
 
             title_text = f"{report_header_title} ({timeframe})  |  기준일: {run_date_str}  ({page_idx + 1}/{total_pages})"
             if kr_prop:
@@ -1322,6 +1437,11 @@ def _generate_pdf_bytes(
                     continue
 
                 item = batch[idx]
+                code_str = str(item.get("code", "")).strip()
+                name_str = str(item.get("name", "")).strip()
+                google_url = str(item.get("google_url") or _build_google_search_url(code_str, name_str))
+                fnguide_url = str(item.get("fnguide_url") or _build_fnguide_url(code_str))
+
                 bench_label = str(item.get("benchmark", "KOSPI"))
                 ma_label = str(item.get("ma_label", "30주선" if timeframe == "주봉" else "150일선"))
                 dates = pd.to_datetime(item["dates"])
@@ -1374,15 +1494,45 @@ def _generate_pdf_bytes(
 
                 ma_str = f"{item['curr_ma']:,.0f}" if pd.notna(item.get("curr_ma", np.nan)) else "-"
                 mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item.get("curr_rs", np.nan)) else "-"
-                short_name = str(item["name"])[:14]
+                short_name = name_str[:14]
                 sub_title = (
-                    f"{short_name}({item['code']}) [{item['stage'][:4]}] "
+                    f"{short_name}({code_str}) [{item['stage'][:4]}] "
                     f"{item['curr_price']:,.0f}원 | {ma_label} {item['dist_pct']:+.1f}% | RS {mrs_str}"
                 )
                 if kr_prop:
-                    ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left", fontproperties=kr_prop)
+                    ax_top.set_title(sub_title, fontsize=7.5, fontweight="bold", pad=16, loc="left", fontproperties=kr_prop)
                 else:
-                    ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left")
+                    ax_top.set_title(sub_title, fontsize=7.5, fontweight="bold", pad=16, loc="left")
+
+                # 종목 상단 좌측에 클릭 가능한 '구글검색' 및 'FnGuide' 링크 텍스트 배치
+                g_link_obj = ax_top.text(
+                    0.0,
+                    1.03,
+                    "[구글검색]",
+                    transform=ax_top.transAxes,
+                    fontsize=7.3,
+                    fontweight="bold",
+                    color="#047857",
+                    va="bottom",
+                    ha="left",
+                )
+                f_link_obj = ax_top.text(
+                    0.15,
+                    1.03,
+                    "[FnGuide]",
+                    transform=ax_top.transAxes,
+                    fontsize=7.3,
+                    fontweight="bold",
+                    color="#0369a1",
+                    va="bottom",
+                    ha="left",
+                )
+                if kr_prop:
+                    g_link_obj.set_fontproperties(kr_prop)
+                    f_link_obj.set_fontproperties(kr_prop)
+
+                page_link_specs.append((g_link_obj, google_url))
+                page_link_specs.append((f_link_obj, fnguide_url))
 
                 ax_top.tick_params(axis="x", labelbottom=False)
                 ax_top.tick_params(axis="y", labelsize=7)
@@ -1431,7 +1581,7 @@ def _generate_pdf_bytes(
                 if kr_prop and foot_obj:
                     foot_obj.set_fontproperties(kr_prop)
 
-            pdf.savefig(fig, dpi=150)
+            _write_pdf_page_with_links(pdf, fig, page_link_specs)
             plt.close(fig)
 
     buf.seek(0)
@@ -1588,9 +1738,9 @@ def render():
 
     col_name_used = "G열 (거래대금_매수)" if mode == "매수상위" else "H열 (거래대금_순매수)"
     xlsx_filename = (
-        f"투자자별_매수상위_{today_str}.XLSX"
+        f"투자자별_매수상위_{sort_investor}_{today_str}.xlsx"
         if mode == "매수상위"
-        else f"투자자별_순매수상위_{today_str}.XLSX"
+        else f"투자자별_순매수상위_{sort_investor}_{today_str}.xlsx"
     )
     pdf_filename = (
         f"투자자별_매수상위_{sort_investor}_{today_str}.pdf"
@@ -1792,6 +1942,8 @@ def render():
                 "name": it["name"],
                 "market": it["market"],
                 "benchmark": it["benchmark"],
+                "fnguide_url": it["fnguide_url"],
+                "google_url": it["google_url"],
                 "stage": it["stage"],
                 "stage_order": it["stage_order"],
                 "curr_price": it["curr_price"],
