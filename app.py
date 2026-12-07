@@ -20,24 +20,26 @@ st.markdown(
 <style>
     /* 사이드바 내부 여백을 줄여 한 화면에 메뉴가 최대한 보이도록 구성 */
     div[data-testid="stSidebar"] > div:first-child {
-        padding-top: 0.5rem !important;
-        padding-bottom: 0.5rem !important;
+        padding-top: 0.45rem !important;
+        padding-bottom: 0.45rem !important;
     }
     .sidebar-header {
         font-size: 1.02rem;
         font-weight: bold;
         color: #f8fafc;
         margin-top: 0px;
-        margin-bottom: 5px;
+        margin-bottom: 4px;
+        text-align: left;
     }
     .menu-group-title {
-        font-size: 0.82rem;
+        font-size: 0.8rem;
         font-weight: 700;
         color: #38bdf8;
         margin-top: 0px;
-        margin-bottom: 2px;
+        margin-bottom: 1px;
         padding-left: 2px;
-        line-height: 1.1;
+        line-height: 1.05;
+        text-align: left;
     }
     .future-menu-box {
         border: 1.5px dashed #4B6B94;
@@ -56,11 +58,11 @@ st.markdown(
         background-color: #070c16 !important;
         border: 1px solid #131f33 !important;
         border-radius: 8px !important;
-        padding: 4px 6px 3px 6px !important;
-        margin-bottom: 5px !important;
+        padding: 3px 5px 3px 5px !important;
+        margin-bottom: 4px !important;
     }
     div[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
-        gap: 0.12rem !important;
+        gap: 0.08rem !important;
     }
     /* 메뉴 버튼을 기존 대비 약 70% 높이 및 좌측 정렬로 지정 */
     div[data-testid="stSidebar"] .stButton > button {
@@ -69,10 +71,10 @@ st.markdown(
         align-items: center !important;
         text-align: left !important;
         width: 100% !important;
-        padding: 0.16rem 0.5rem !important;
-        min-height: 1.15rem !important;
+        padding: 0.11rem 0.45rem !important;
+        min-height: 0.8rem !important;
         height: auto !important;
-        line-height: 1.1 !important;
+        line-height: 1.0 !important;
         font-size: 0.78rem !important;
         border-radius: 6px !important;
         background-color: #0a101d !important;
@@ -81,10 +83,17 @@ st.markdown(
         margin-bottom: 0px !important;
     }
     div[data-testid="stSidebar"] .stButton > button > div,
-    div[data-testid="stSidebar"] .stButton > button p {
+    div[data-testid="stSidebar"] .stButton > button div[data-testid="stMarkdownContainer"],
+    div[data-testid="stSidebar"] .stButton > button p,
+    div[data-testid="stSidebar"] .stButton > button span {
+        display: flex !important;
+        justify-content: flex-start !important;
+        align-items: center !important;
         text-align: left !important;
         width: 100% !important;
         margin: 0 !important;
+        padding: 0 !important;
+        line-height: 1.0 !important;
     }
     div[data-testid="stSidebar"] .stButton > button:hover {
         border-color: #2563eb !important;
@@ -265,7 +274,7 @@ def _render_drag_editor_board(
 
     html_code = f"""
     <div id="edit-dnd-root" style="font-family: sans-serif; color: #f8fafc;">
-      <div style="font-size:11px; color:#94a3b8; margin-bottom:5px;">
+      <div style="font-size:11px; color:#94a3b8; margin-bottom:5px; text-align:left;">
         항목을 끌어다 놓은 뒤 아래 [저장 및 반영] 버튼을 누르세요.
       </div>
       <div id="edit-dnd-groups"></div>
@@ -305,15 +314,16 @@ def _render_drag_editor_board(
           box.style.background = "#070c16";
           box.style.border = "1px solid #131f33";
           box.style.borderRadius = "9px";
-          box.style.padding = "5px 7px";
-          box.style.marginBottom = "6px";
+          box.style.padding = "4px 6px";
+          box.style.marginBottom = "5px";
 
           const hdr = document.createElement("div");
           hdr.textContent = grp;
           hdr.style.fontWeight = "700";
           hdr.style.fontSize = "12px";
           hdr.style.color = "#38bdf8";
-          hdr.style.marginBottom = "3px";
+          hdr.style.marginBottom = "2px";
+          hdr.style.textAlign = "left";
           box.appendChild(hdr);
 
           box.addEventListener("dragover", (e) => {{
@@ -340,11 +350,15 @@ def _render_drag_editor_board(
             const row = document.createElement("div");
             row.draggable = true;
             row.textContent = (isSel ? "● " : "⋮⋮ ") + label;
-            row.style.padding = "4px 8px";
-            row.style.margin = "2px 0";
+            row.style.display = "flex";
+            row.style.justifyContent = "flex-start";
+            row.style.alignItems = "center";
+            row.style.textAlign = "left";
+            row.style.padding = "2.5px 7px";
+            row.style.margin = "1.5px 0";
             row.style.borderRadius = "6px";
             row.style.fontSize = "11.5px";
-            row.style.lineHeight = "1.15";
+            row.style.lineHeight = "1.0";
             row.style.cursor = "grab";
             row.style.background = isSel ? "#071b40" : "#0a101d";
             row.style.color = "#f8fafc";
@@ -381,7 +395,7 @@ def _render_drag_editor_board(
       renderBoard();
     </script>
     """
-    components.html(html_code, height=520, scrolling=False)
+    components.html(html_code, height=460, scrolling=False)
 
 
 modules_dict, module_load_errors = load_modules()
@@ -501,3 +515,6 @@ if module_load_errors:
 selected_menu_name = st.session_state.get("selected_menu_name")
 if selected_menu_name and selected_menu_name in modules_dict:
     modules_dict[selected_menu_name].render()
+```[cite: 1]
+
+실제 브라우저에서 보셨을 때 버튼 높이(조금 더 줄이거나 넉넉히 둘지)나 글자 정렬 상태가 어떨지 확인해 보시고, 미세 조정이 필요하면 말씀해 주세요.
