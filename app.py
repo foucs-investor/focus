@@ -46,10 +46,10 @@ st.markdown(
         margin-top: 20px;
     }
     div[data-testid="stSidebar"] .stButton > button {
-        padding: 0.15rem 0.35rem;
-        min-height: 1.75rem;
-        line-height: 1.1;
-        font-size: 0.78rem;
+        padding: 0.22rem 0.45rem;
+        min-height: 1.9rem;
+        line-height: 1.2;
+        font-size: 0.82rem;
     }
 </style>
 """,
@@ -242,9 +242,9 @@ def _render_html5_drag_board(grouped_menus: dict[str, list[str]], selected_menu:
     html_code = f"""
     <div id="dnd-root" style="font-family: sans-serif; color: #f8fafc;">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-        <span style="font-size:12px; color:#94a3b8;">항목을 끌어다 놓은 뒤 [순서 적용]을 누르세요</span>
+        <span style="font-size:12px; color:#94a3b8;">끌어다 놓은 뒤 [순서 저장 및 보기] 클릭</span>
         <button id="apply-dnd-btn" style="background:#0284c7; color:#fff; border:none; border-radius:5px; padding:4px 10px; font-size:12px; font-weight:700; cursor:pointer;">
-          순서 적용
+          순서 저장 및 보기
         </button>
       </div>
       <div id="dnd-groups"></div>
@@ -324,8 +324,7 @@ def _render_html5_drag_board(grouped_menus: dict[str, list[str]], selected_menu:
               e.stopPropagation();
               if (!dragged) return;
               const moving = state[dragged.grp].splice(dragged.idx, 1)[0];
-              const targetIdx = (dragged.grp === grp && dragged.idx < idx) ? idx : idx;
-              state[grp].splice(targetIdx, 0, moving);
+              state[grp].splice(idx, 0, moving);
               dragged = null;
               renderBoard();
             }});
@@ -341,24 +340,28 @@ def _render_html5_drag_board(grouped_menus: dict[str, list[str]], selected_menu:
         const encoded = encodeURIComponent(JSON.stringify(state));
         const parentUrl = new URL(window.parent.location.href);
         parentUrl.searchParams.set("dnd_layout", encoded);
+        parentUrl.searchParams.set("exit_edit", "1");
         window.parent.location.href = parentUrl.toString();
       }});
 
       renderBoard();
     </script>
     """
-    components.html(html_code, height=560, scrolling=True)
+    components.html(html_code, height=540, scrolling=True)
 
 
 modules_dict, module_load_errors = load_modules()
 available_menu_names = list(modules_dict.keys())
+
+if "menu_edit_mode" not in st.session_state:
+    st.session_state["menu_edit_mode"] = False
 
 if "menu_layout" not in st.session_state:
     st.session_state["menu_layout"] = _sync_layout_with_modules(_load_saved_layout(), available_menu_names)
 else:
     st.session_state["menu_layout"] = _sync_layout_with_modules(st.session_state["menu_layout"], available_menu_names)
 
-# 쿼리 파라미터로 전달된 드래그 결과 반영
+# 쿼리 파라미터로 전달된 드래그 결과 반영 후 일반 보기 모드로 전환
 if "dnd_layout" in st.query_params:
     try:
         parsed_dnd = json.loads(st.query_params["dnd_layout"])
@@ -368,12 +371,16 @@ if "dnd_layout" in st.query_params:
             _save_layout(synced_dnd)
     except Exception:
         pass
-    finally:
-        try:
-            del st.query_params["dnd_layout"]
-        except Exception:
-            pass
-        st.rerun()
+    st.session_state["menu_edit_mode"] = False
+    try:
+        del st.query_params["dnd_layout"]
+    except Exception:
+        pass
+    try:
+        del st.query_params["exit_edit"]
+    except Exception:
+        pass
+    st.rerun()
 
 ordered_all_menus = [
     m for grp in GROUP_NAMES for m in st.session_state["menu_layout"].get(grp, [])
@@ -386,27 +393,85 @@ with st.sidebar:
     st.markdown('<div class="sidebar-header">📊 시장 지표</div>', unsafe_allow_html=True)
 
     if available_menu_names:
-        mode_tab = st.radio(
-            "메뉴 조작 방식",
-            options=["목록·버튼 이동", "드래그 재배치"],
-            index=0,
-            horizontal=True,
-            key="sidebar_menu_mode",
-            label_visibility="collapsed",
-        )
+        if st.session_state["menu_edit_mode"]:
+            c_done, c_rst = st.columns([1.3, 1.0])
+            with c_done:
+                if st.button("✅ 설정 완료", key="finish_menu_edit_btn", type="primary", use_container_width=True):
+                    _save_layout(st.session_state["menu_layout"])
+                    st.session_state["menu_edit_mode"] = False
+                    st.rerun()
+            with c_rst:
+                if st.button("초기화", key="reset_menu_layout_btn", use_container_width=True):
+                    reset_layout = _sync_layout_with_modules(DEFAULT_GROUP_MENUS, available_menu_names)
+                    st.session_state["menu_layout"] = reset_layout
+                    _save_layout(reset_layout)
+                    st.rerun()
 
-        if st.button("기본 순서 초기화", key="reset_menu_layout_btn", use_container_width=True):
-            reset_layout = _sync_layout_with_modules(DEFAULT_GROUP_MENUS, available_menu_names)
-            st.session_state["menu_layout"] = reset_layout
-            _save_layout(reset_layout)
-            st.rerun()
-
-        if mode_tab == "드래그 재배치":
-            _render_html5_drag_board(
-                st.session_state["menu_layout"],
-                st.session_state.get("selected_menu_name"),
+            edit_sub_mode = st.radio(
+                "순서 변경 방법",
+                options=["버튼/구분 이동", "드래그 보드"],
+                index=0,
+                horizontal=True,
+                key="menu_edit_sub_mode",
+                label_visibility="collapsed",
             )
+
+            if edit_sub_mode == "드래그 보드":
+                _render_html5_drag_board(
+                    st.session_state["menu_layout"],
+                    st.session_state.get("selected_menu_name"),
+                )
+            else:
+                for grp in GROUP_NAMES:
+                    st.markdown(f'<div class="menu-group-header">{grp}</div>', unsafe_allow_html=True)
+                    grp_items = st.session_state["menu_layout"].get(grp, [])
+                    if not grp_items:
+                        st.caption("등록된 메뉴가 없습니다.")
+                        continue
+
+                    for idx, menu_name in enumerate(grp_items):
+                        is_selected = st.session_state.get("selected_menu_name") == menu_name
+                        c_sel, c_up, c_dn, c_mv = st.columns([4.2, 0.85, 0.85, 1.4])
+                        with c_sel:
+                            btn_label = f"● {menu_name}" if is_selected else f"○ {menu_name}"
+                            if st.button(
+                                btn_label,
+                                key=f"edit_pick_{grp}_{idx}_{menu_name}",
+                                use_container_width=True,
+                            ):
+                                st.session_state["selected_menu_name"] = menu_name
+                                st.rerun()
+                        with c_up:
+                            if st.button("▲", key=f"up_{grp}_{idx}_{menu_name}", help="위로 이동"):
+                                moved = _move_menu_in_layout(st.session_state["menu_layout"], grp, idx, "up")
+                                st.session_state["menu_layout"] = moved
+                                _save_layout(moved)
+                                st.rerun()
+                        with c_dn:
+                            if st.button("▼", key=f"dn_{grp}_{idx}_{menu_name}", help="아래로 이동"):
+                                moved = _move_menu_in_layout(st.session_state["menu_layout"], grp, idx, "down")
+                                st.session_state["menu_layout"] = moved
+                                _save_layout(moved)
+                                st.rerun()
+                        with c_mv:
+                            other_groups = [g for g in GROUP_NAMES if g != grp]
+                            target_grp = st.selectbox(
+                                "구분",
+                                options=[""] + other_groups,
+                                index=0,
+                                key=f"mv_{grp}_{idx}_{menu_name}",
+                                label_visibility="collapsed",
+                            )
+                            if target_grp:
+                                moved = _move_menu_to_group(st.session_state["menu_layout"], grp, idx, target_grp)
+                                st.session_state["menu_layout"] = moved
+                                _save_layout(moved)
+                                st.rerun()
         else:
+            if st.button("⚙️ 메뉴 순서 설정", key="open_menu_edit_btn", use_container_width=True):
+                st.session_state["menu_edit_mode"] = True
+                st.rerun()
+
             for grp in GROUP_NAMES:
                 st.markdown(f'<div class="menu-group-header">{grp}</div>', unsafe_allow_html=True)
                 grp_items = st.session_state["menu_layout"].get(grp, [])
@@ -416,43 +481,15 @@ with st.sidebar:
 
                 for idx, menu_name in enumerate(grp_items):
                     is_selected = st.session_state.get("selected_menu_name") == menu_name
-                    c_sel, c_up, c_dn, c_mv = st.columns([4.3, 0.85, 0.85, 1.35])
-                    with c_sel:
-                        btn_label = f"● {menu_name}" if is_selected else f"○ {menu_name}"
-                        if st.button(
-                            btn_label,
-                            key=f"pick_{grp}_{idx}_{menu_name}",
-                            type="primary" if is_selected else "secondary",
-                            use_container_width=True,
-                        ):
-                            st.session_state["selected_menu_name"] = menu_name
-                            st.rerun()
-                    with c_up:
-                        if st.button("▲", key=f"up_{grp}_{idx}_{menu_name}", help="위로 이동"):
-                            moved = _move_menu_in_layout(st.session_state["menu_layout"], grp, idx, "up")
-                            st.session_state["menu_layout"] = moved
-                            _save_layout(moved)
-                            st.rerun()
-                    with c_dn:
-                        if st.button("▼", key=f"dn_{grp}_{idx}_{menu_name}", help="아래로 이동"):
-                            moved = _move_menu_in_layout(st.session_state["menu_layout"], grp, idx, "down")
-                            st.session_state["menu_layout"] = moved
-                            _save_layout(moved)
-                            st.rerun()
-                    with c_mv:
-                        other_groups = [g for g in GROUP_NAMES if g != grp]
-                        target_grp = st.selectbox(
-                            "구분",
-                            options=[""] + other_groups,
-                            index=0,
-                            key=f"mv_{grp}_{idx}_{menu_name}",
-                            label_visibility="collapsed",
-                        )
-                        if target_grp:
-                            moved = _move_menu_to_group(st.session_state["menu_layout"], grp, idx, target_grp)
-                            st.session_state["menu_layout"] = moved
-                            _save_layout(moved)
-                            st.rerun()
+                    btn_label = f"● {menu_name}" if is_selected else f"○ {menu_name}"
+                    if st.button(
+                        btn_label,
+                        key=f"view_nav_{grp}_{idx}_{menu_name}",
+                        type="primary" if is_selected else "secondary",
+                        use_container_width=True,
+                    ):
+                        st.session_state["selected_menu_name"] = menu_name
+                        st.rerun()
     else:
         st.warning("modules 폴더에 등록할 프로그램 파일이 없습니다.")
 
