@@ -110,7 +110,6 @@ def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
     records: list[dict] = []
     seen_codes: set[str] = set()
 
-    # 1) 헤더 기반 파싱
     if code_col is not None or name_col is not None:
         for _, row in raw_df.iterrows():
             raw_code = str(row[code_col]).strip() if code_col is not None else ""
@@ -134,7 +133,6 @@ def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
             market = _normalize_market_label(str(row[market_col]).strip()) if market_col is not None else "KOSPI"
             records.append({"code": code, "name": name, "market": market})
 
-    # 2) 헤더가 없거나 A열=코드, B열=종목명 구조인 경우 재시도
     if not records:
         try:
             df_no_hdr = pd.read_excel(BytesIO(file_bytes), header=None, dtype=str)
@@ -342,6 +340,10 @@ def _build_stage_blocks(series_close: pd.Series, stages: list[str]) -> list[dict
 def _find_most_recent_breakout(
     s_series: pd.Series, ma_line: pd.Series, vol_series: pd.Series, vol_lookback: int = 20, vol_mult: float = 2.0
 ) -> dict:
+    """
+    13_rs.py 공용 최근 돌파 시점 탐지:
+    직전 봉 종가 <= 이평선 & 현재 봉 종가 >= 이평선 상향 돌파 + 직전 N봉 평균 거래량 대비 vol_mult배 이상
+    """
     n = len(s_series)
     curr_vol_last = float(vol_series.iloc[-1]) if n > 0 and not vol_series.empty else 0.0
     prior_vol_last = vol_series.iloc[-(vol_lookback + 1) : -1] if n >= (vol_lookback + 1) else vol_series.iloc[:-1]
@@ -376,10 +378,7 @@ def _find_most_recent_breakout(
 
 
 def detect_cup_with_handle_geometry(s_daily_full: pd.Series, strict_mode: bool = False) -> dict | None:
-    """
-    컵 위드 핸들(Cup with Handle) 패턴 감지 및 Cup 곡선 / Handle 하락 채널 좌표 산출.
-    strict_mode=False(기본값)에서는 현실적인 베이스 조정/핸들 범위를 허용해 누락을 방지합니다.
-    """
+    """컵 위드 핸들(Cup with Handle) 패턴 감지 및 Cup 곡선 / Handle 하락 채널 좌표 산출"""
     if s_daily_full is None or len(s_daily_full) < 80:
         return None
 
@@ -389,7 +388,6 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series, strict_mode: bool =
     curr_px = float(df.iloc[-1])
     curr_ma200 = float(ma200_s.iloc[-1]) if pd.notna(ma200_s.iloc[-1]) else np.nan
 
-    # 엄격 모드일 때만 200일선 위 강제, 기본 모드에서는 200일선 -5% 이내 베이스 형성까지 허용
     if np.isfinite(curr_ma200) and curr_ma200 > 0:
         min_ratio = 1.00 if strict_mode else 0.95
         if curr_px < curr_ma200 * min_ratio:
@@ -407,7 +405,6 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series, strict_mode: bool =
     if len(after_left) < 20:
         return None
 
-    # 핸들 구간(최근 5~25일)을 제외한 앞쪽에서 컵 바닥 탐색
     handle_len = min(25, max(7, len(after_left) // 5))
     cup_search_area = after_left.iloc[:-handle_len] if len(after_left) > handle_len + 10 else after_left.iloc[:-5]
     if len(cup_search_area) < 10:
@@ -451,7 +448,6 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series, strict_mode: bool =
     if curr_px < handle_low * 0.94:
         return None
 
-    # Cup 하단 부드러운 포물선 곡선 생성
     cup_sub = df.loc[left_rim_idx:right_rim_idx]
     if len(cup_sub) >= 5:
         t_cup = np.linspace(-1.0, 1.0, len(cup_sub))
@@ -469,7 +465,6 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series, strict_mode: bool =
         ]
         cup_curve_prices = [left_rim_px, cup_bottom_px, right_rim_px]
 
-    # Handle 상·하단 하락 채널 라인 생성
     h_vals = handle_df.to_numpy(dtype=float)
     x_num = np.arange(len(h_vals), dtype=float)
     slope_raw = float(np.polyfit(x_num, h_vals, 1)[0]) if len(h_vals) >= 2 else 0.0
@@ -560,6 +555,7 @@ def _analyze_stock_item(
     curr_mrs = float(mrs_view.iloc[-1]) if not mrs_view.empty else 0.0
     dist_pct = ((curr_price - curr_ma200) / curr_ma200 * 100.0) if (np.isfinite(curr_ma200) and curr_ma200 > 0) else 0.0
 
+    # 13_rs.py 최근 돌파 탐지 적용
     brk = _find_most_recent_breakout(s_view, ma_view, v_view, vol_lookback=20, vol_mult=2.0)
 
     return {
@@ -594,7 +590,7 @@ def _analyze_stock_item(
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
-    """13_RS 스타일 3단 차트 + Cup & Handle 곡선/채널 오버레이 Plotly JSON 생성"""
+    """13_rs 스타일 3단 차트 + Cup & Handle + 최근 돌파 표기 Plotly JSON 생성"""
     dates = pd.to_datetime(item["dates"])
     s_close = pd.Series(item["closes"], index=dates, dtype=float)
     vol_s = pd.Series(item["vols"], index=dates, dtype=float)
@@ -618,6 +614,10 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
 
     bench_label = str(item.get("benchmark", "KOSPI"))
     cwh = item.get("cwh_info") or {}
+    is_breakout = bool(item.get("is_breakout", False))
+    brk_date_str = str(item.get("latest_breakout_date_str") or "")
+    brk_px = item.get("latest_breakout_price")
+    vol_ratio = float(item.get("vol_ratio", 0.0))
 
     fig = make_subplots(
         rows=3,
@@ -755,19 +755,54 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
             col=1,
         )
 
-    if item.get("is_breakout") and item.get("latest_breakout_date_str") and item.get("latest_breakout_price") is not None:
-        brk_x = pd.Timestamp(item["latest_breakout_date_str"]).to_pydatetime()
-        brk_y = float(item["latest_breakout_price"])
+    # 13_rs.py 최근 돌파 마커 · 수직 점선 · 배지 표기
+    if is_breakout and brk_date_str and brk_px is not None:
+        brk_x_val = pd.Timestamp(brk_date_str).to_pydatetime()
+        marker_name = f"최근 돌파 ({brk_date_str})"
+        box_label = f"<b>최근돌파 · {brk_date_str}</b>"
         fig.add_trace(
             go.Scatter(
-                x=[brk_x],
-                y=[brk_y],
+                x=[brk_x_val],
+                y=[float(brk_px)],
                 mode="markers",
-                name=f"최근 돌파 ({item['latest_breakout_date_str']})",
-                marker=dict(symbol="triangle-up", size=13, color="#facc15", line=dict(color="#0f172a", width=1.2)),
+                name=marker_name,
+                marker=dict(symbol="triangle-up", size=14, color="#facc15", line=dict(color="#0f172a", width=1.3)),
+                hovertemplate=(
+                    "최근 돌파 시기: %{x|%Y-%m-%d}<br>"
+                    "돌파 시점 종가: %{y:,.0f}원<br>"
+                    f"돌파 거래량(직전 20일평균비): {vol_ratio:.2f}배 (200일선 상향돌파)<extra></extra>"
+                ),
             ),
             row=1,
             col=1,
+        )
+        for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain"), ("x3", "y3 domain")]:
+            fig.add_shape(
+                type="line",
+                x0=brk_x_val,
+                x1=brk_x_val,
+                y0=0,
+                y1=1,
+                xref=xref_name,
+                yref=yref_name,
+                line=dict(color="#facc15", width=1.3, dash="dot"),
+                opacity=0.85,
+                layer="above",
+            )
+        fig.add_annotation(
+            x=0.015,
+            y=0.96,
+            xref="x domain",
+            yref="y domain",
+            text=box_label,
+            showarrow=False,
+            xanchor="left",
+            yanchor="top",
+            bgcolor="#f59e0b",
+            bordercolor="#fef08a",
+            borderwidth=1.2,
+            borderpad=4,
+            font=dict(size=12, color="#0f172a"),
         )
 
     vol_arr = vol_s.to_numpy(dtype=float)
@@ -824,9 +859,14 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
         if item.get("is_cwh_match")
         else "CWH 미충족(참고용)"
     )
+    brk_summary = (
+        f" | 최근 돌파일: {brk_date_str} (거래량 {vol_ratio:.2f}배)"
+        if (is_breakout and brk_date_str)
+        else " | 최근 200일선 돌파 이력: 없음"
+    )
     footer_summary = (
         f"시장: {item['market']} (vs {bench_label}) | 현재가: {item['curr_price']:,.0f}원 | "
-        f"200일선: {ma_str}원 ({item['dist_pct']:+.2f}%) | {cwh_tag} | Mansfield RS: {item['curr_rs']:+.2f}%"
+        f"200일선: {ma_str}원 ({item['dist_pct']:+.2f}%) | {cwh_tag} | Mansfield RS: {item['curr_rs']:+.2f}%{brk_summary}"
     )
     fig.add_annotation(
         x=0.0,
@@ -940,7 +980,7 @@ def _find_korean_font_path() -> str | None:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
-    """13_RS 스타일 3단 차트 + Cup & Handle 오버레이 PDF 생성"""
+    """13_rs 스타일 3단 차트 + Cup & Handle + 최근 돌파 오버레이 PDF 생성"""
     font_path = _find_korean_font_path()
     kr_prop = fm.FontProperties(fname=font_path) if font_path else None
     if font_path:
@@ -1039,6 +1079,38 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
                     if kr_prop and h_txt:
                         h_txt.set_fontproperties(kr_prop)
 
+                # 13_rs.py 최근 돌파 표기
+                brk_d_str = str(it.get("latest_breakout_date_str") or "").strip()
+                if it.get("is_breakout") and brk_d_str:
+                    brk_dt = pd.to_datetime(brk_d_str)
+                    brk_px = it.get("latest_breakout_price")
+                    if brk_px is None and len(closes) > 0:
+                        brk_px = float(closes[-1])
+                    if brk_px is not None:
+                        ax_top.scatter(
+                            [brk_dt],
+                            [float(brk_px)],
+                            marker="^",
+                            color="#f59e0b",
+                            edgecolor="#111827",
+                            s=44,
+                            zorder=5,
+                        )
+                    for ax_sub in (ax_top, ax_vol, ax_bot):
+                        ax_sub.axvline(brk_dt, color="#d97706", linewidth=0.9, linestyle=":", alpha=0.75)
+                    brk_box = ax_top.text(
+                        0.03,
+                        0.84,
+                        f"최근돌파: {brk_d_str}",
+                        transform=ax_top.transAxes,
+                        fontsize=7.5,
+                        fontweight="bold",
+                        color="#111827",
+                        bbox=dict(boxstyle="round,pad=0.22", facecolor="#fbbf24", edgecolor="#b45309", lw=0.8),
+                    )
+                    if kr_prop and brk_box:
+                        brk_box.set_fontproperties(kr_prop)
+
                 sub_title = (
                     f"{str(it['name'])[:14]}({it['code']}) [{it['stage'][:4]}] "
                     f"{it['curr_price']:,.0f}원 | 200일선 {it['dist_pct']:+.1f}% | RS {it['curr_rs']:+.2f}%"
@@ -1051,7 +1123,7 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
                 ax_top.tick_params(axis="x", labelbottom=False)
                 ax_top.tick_params(axis="y", labelsize=7)
                 ax_top.grid(True, linestyle="--", alpha=0.3)
-                leg = ax_top.legend(loc="upper left", fontsize=6.2, frameon=True)
+                leg = ax_top.legend(loc="upper right", fontsize=6.0, frameon=True)
                 if kr_prop and leg:
                     for t in leg.get_texts():
                         t.set_fontproperties(kr_prop)
@@ -1086,8 +1158,12 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
                     if it.get("is_cwh_match")
                     else "CWH 미충족(참고)"
                 )
-                foot_txt = f"{it['market']}(일봉 · vs {bench_label}) | {cwh_txt}"
-                f_obj = ax_bot.text(0.0, -0.46, foot_txt, transform=ax_bot.transAxes, fontsize=6.8, color="#475569")
+                brk_foot = f" | 최근돌파 {brk_d_str}" if (it.get("is_breakout") and brk_d_str) else ""
+                foot_txt = (
+                    f"{it['market']}(일봉 · vs {bench_label}) | 200일선 {it['curr_ma']:,.0f}원 | "
+                    f"거래량 {it.get('vol_ratio', 0.0):.1f}배 | {cwh_txt}{brk_foot}"
+                )
+                f_obj = ax_bot.text(0.0, -0.46, foot_txt, transform=ax_bot.transAxes, fontsize=6.6, color="#475569")
                 if kr_prop and f_obj:
                     f_obj.set_fontproperties(kr_prop)
 
@@ -1105,7 +1181,7 @@ def render():
     pdf_file_name = f"cup_with_handle_{file_date_str}.pdf"
 
     st.title("📈 컵 위드 핸들(Cup with Handle) 패턴 종목 분석 및 PDF 생성")
-    st.caption("13_RS 스타일 3단 차트(주가/이평선/CWH · 거래량 · Mansfield RS)와 PDF 리포트를 생성합니다.")
+    st.caption("13_RS 스타일 3단 차트(주가/이평선/CWH/최근돌파 · 거래량 · Mansfield RS)와 PDF 리포트를 생성합니다.")
     st.markdown("---")
 
     st.subheader("1. 분석할 종목 엑셀 파일 업로드")
@@ -1148,7 +1224,7 @@ def render():
         all_analyzed: list[dict] = []
         failed_codes: list[str] = []
         total_items = len(df_data)
-        progress_bar = st.progress(0.0, text="종목별 주가 데이터 조회 및 컵 위드 핸들 분석 중입니다...")
+        progress_bar = st.progress(0.0, text="종목별 주가 데이터 조회 및 컵 위드 핸들·최근 돌파 분석 중입니다...")
         completed = 0
 
         rows_list = list(df_data.itertuples(index=False))
@@ -1192,8 +1268,14 @@ def render():
             target_items = all_analyzed
             fallback_used = False
 
-        # CWH 부합 종목 우선 -> 2단계 우선 -> RS 내림차순 정렬
-        target_items.sort(key=lambda x: (0 if x["is_cwh_match"] else 1, x["stage_order"], -x["curr_rs"]))
+        target_items.sort(
+            key=lambda x: (
+                0 if x["is_cwh_match"] else 1,
+                0 if x["is_breakout"] else 1,
+                x["stage_order"],
+                -x["curr_rs"],
+            )
+        )
 
         with st.spinner("13_RS 3단 차트 및 PDF 파일을 생성하는 중입니다..."):
             pdf_bytes = _generate_pdf_bytes_13rs_cwh(target_items, run_date_str)
@@ -1218,6 +1300,7 @@ def render():
         total_loaded = cached.get("total_loaded", len(items))
         fallback_used = cached.get("fallback_used", False)
         dl_name = cached.get("pdf_file_name", pdf_file_name)
+        brk_cnt = sum(1 for x in items if x.get("is_breakout"))
 
         if fallback_used:
             st.warning(
@@ -1225,7 +1308,7 @@ def render():
             )
         else:
             st.success(
-                f"분석 완료! 전체 **{total_loaded:,}개** 중 CWH 부합 **{cwh_count:,}개** (출력 **{len(items):,}개**) · PDF 준비 완료"
+                f"분석 완료! 전체 **{total_loaded:,}개** 중 CWH 부합 **{cwh_count:,}개**, 최근 돌파 **{brk_cnt:,}개** (출력 **{len(items):,}개**) · PDF 준비 완료"
             )
 
         st.download_button(
