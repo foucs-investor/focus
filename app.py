@@ -159,16 +159,15 @@ def _load_saved_layout() -> dict[str, list[str]]:
     return {grp: list(items) for grp, items in DEFAULT_GROUP_MENUS.items()}
 
 
-def _save_layout(layout: dict[str, list[str]]) -> bool:
+def _save_layout(layout: dict[str, list[str]]) -> tuple[bool, str]:
     try:
         LAYOUT_CONFIG_PATH.write_text(
             json.dumps(layout, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        return True
+        return True, f"파일 저장 완료 ({LAYOUT_CONFIG_PATH.name})"
     except Exception as exc:
-        print(f"[save_layout] 저장 실패: {exc}")
-        return False
+        return False, f"파일 저장 실패(세션에만 적용됨): {exc}"
 
 
 def _sync_layout_with_modules(layout: dict[str, list[str]], available_menus: list[str]) -> dict[str, list[str]]:
@@ -198,7 +197,6 @@ def _sync_layout_with_modules(layout: dict[str, list[str]], available_menus: lis
 
 
 def _decode_compact_payload(raw_payload: str, index_to_menu: list[str]) -> dict[str, list[str]] | None:
-    """인덱스 기반 압축 포맷 또는 일반 JSON 포맷을 복원"""
     if not raw_payload:
         return None
     text = unquote(raw_payload).strip()
@@ -228,7 +226,7 @@ def _render_html5_drag_mode(
     selected_menu: str | None,
     all_menus: list[str],
 ) -> None:
-    """드래그 결과를 인덱스 배열로 압축해 Python 서버로 정확히 전달하는 드래그 보드"""
+    """드래그 모드 전용 HTML5 드래그 앤 드롭 보드"""
     menu_to_idx = {name: i for i, name in enumerate(all_menus)}
     compact_groups = {
         grp: [menu_to_idx[m] for m in grouped_menus.get(grp, []) if m in menu_to_idx]
@@ -242,9 +240,9 @@ def _render_html5_drag_mode(
     html_code = f"""
     <div id="dnd-root" style="font-family: sans-serif; color: #f8fafc;">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-        <span style="font-size:11.5px; color:#94a3b8;">드래그 후 [저장 및 반영] 클릭</span>
-        <button id="save-dnd-btn" type="button" style="background:#0284c7; color:#fff; border:none; border-radius:5px; padding:5px 10px; font-size:12px; font-weight:700; cursor:pointer;">
-          저장 및 반영
+        <span style="font-size:11.5px; color:#94a3b8;">드래그 후 [저장] 클릭</span>
+        <button id="save-dnd-btn" type="button" style="background:#0284c7; color:#fff; border:none; border-radius:5px; padding:5px 12px; font-size:12px; font-weight:700; cursor:pointer;">
+          저장
         </button>
       </div>
       <div id="dnd-groups"></div>
@@ -323,8 +321,8 @@ def _render_html5_drag_mode(
               e.preventDefault();
               e.stopPropagation();
               if (!dragged) return;
-              const movedId = state[dragged.grp].splice(dragged.idx, 1)[0];
-              state[grp].splice(idx, 0, movedId);
+              const moving = state[dragged.grp].splice(dragged.idx, 1)[0];
+              state[grp].splice(idx, 0, moving);
               dragged = null;
               renderBoard();
             }});
@@ -360,7 +358,7 @@ if "menu_layout" not in st.session_state:
 else:
     st.session_state["menu_layout"] = _sync_layout_with_modules(st.session_state["menu_layout"], available_menu_names)
 
-# 브라우저에서 전달된 드래그 순서(dnd_payload) 수신 -> JSON 파일 저장 및 세션 반영
+# 브라우저에서 전달된 드래그 순서(dnd_payload) 수신 -> 세션 및 JSON 저장 + 알림 메시지 예약
 if "dnd_payload" in st.query_params:
     raw_q = st.query_params.get("dnd_payload", "")
     decoded_layout = _decode_compact_payload(str(raw_q), available_menu_names)
@@ -372,9 +370,22 @@ if "dnd_payload" in st.query_params:
     if decoded_layout is not None:
         synced_new = _sync_layout_with_modules(decoded_layout, available_menu_names)
         st.session_state["menu_layout"] = synced_new
-        _save_layout(synced_new)
+        ok_save, save_msg = _save_layout(synced_new)
+        st.session_state["save_alert_msg"] = f"✅ 메뉴 순서가 저장되고 적용되었습니다. ({save_msg})"
+    else:
+        st.session_state["save_alert_msg"] = "⚠️ 변경된 메뉴 데이터를 읽지 못해 이전 순서가 유지되었습니다."
+
     st.session_state["menu_drag_mode"] = False
     st.rerun()
+
+# 직전 저장 알림 메시지 표시
+alert_banner = st.session_state.pop("save_alert_msg", None)
+if alert_banner:
+    st.toast(alert_banner)
+    if alert_banner.startswith("✅"):
+        st.success(alert_banner)
+    else:
+        st.warning(alert_banner)
 
 ordered_all_menus = [
     m for grp in GROUP_NAMES for m in st.session_state["menu_layout"].get(grp, [])
@@ -390,15 +401,16 @@ with st.sidebar:
         if st.session_state["menu_drag_mode"]:
             c_cancel, c_rst = st.columns([1, 1])
             with c_cancel:
-                if st.button("목록으로", key="cancel_drag_mode_btn", use_container_width=True):
+                if st.button("취소", key="cancel_drag_mode_btn", use_container_width=True):
                     st.session_state["menu_drag_mode"] = False
                     st.rerun()
             with c_rst:
                 if st.button("기본값 복원", key="reset_menu_layout_btn", use_container_width=True):
                     reset_layout = _sync_layout_with_modules(DEFAULT_GROUP_MENUS, available_menu_names)
                     st.session_state["menu_layout"] = reset_layout
-                    _save_layout(reset_layout)
+                    ok_r, msg_r = _save_layout(reset_layout)
                     st.session_state["menu_drag_mode"] = False
+                    st.session_state["save_alert_msg"] = f"✅ 기본 메뉴 순서로 복원되었습니다. ({msg_r})"
                     st.rerun()
 
             _render_html5_drag_mode(
