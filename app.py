@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import traceback
+from urllib.parse import unquote
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -50,12 +51,12 @@ GROUP_NAMES = ["매일", "매주", "수시로"]
 DEFAULT_GROUP_MENUS: dict[str, list[str]] = {
     "매일": [
         "오늘 시장",
-        "📈 전종목 사이클 분석 (PDF 출력)",
         "주가 상대 비교",
+        "📈 전종목 사이클 분석 (PDF 출력)",
         "자료찾기_FROM_NAVER",
-        "가격분석",
     ],
     "매주": [
+        "가격분석",
         "기업별 이격도",
         "cup_with_handle",
         "📈 전종목 PSR 분석",
@@ -63,9 +64,9 @@ DEFAULT_GROUP_MENUS: dict[str, list[str]] = {
         "아마존 트레킹",
         "와인스타인 4단계 분석",
         "섹터별 주식단계",
-        "FTD 체크",
     ],
     "수시로": [
+        "FTD 체크",
         "기업별 RS",
         "기업별 특징",
         "주요 일정",
@@ -169,10 +170,43 @@ def _sync_layout_with_modules(layout: dict[str, list[str]], available_menus: lis
     return synced
 
 
-def _render_drag_editor(grouped_menus: dict[str, list[str]], selected_menu: str | None) -> None:
-    """수정 모드: 항목을 드래그해 순서와 구분을 바꾸는 보드"""
-    payload_json = json.dumps(grouped_menus, ensure_ascii=False)
-    sel_json = json.dumps(selected_menu or "", ensure_ascii=False)
+def _decode_layout_payload(raw_val: str, index_to_menu: list[str]) -> dict[str, list[str]] | None:
+    if not raw_val:
+        return None
+    try:
+        parsed = json.loads(unquote(raw_val).strip())
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    out: dict[str, list[str]] = {grp: [] for grp in GROUP_NAMES}
+    for grp in GROUP_NAMES:
+        vals = parsed.get(grp, [])
+        if not isinstance(vals, list):
+            continue
+        for v in vals:
+            if isinstance(v, int) and 0 <= v < len(index_to_menu):
+                out[grp].append(index_to_menu[v])
+            elif isinstance(v, str):
+                out[grp].append(v)
+    return out
+
+
+def _render_drag_editor_board(
+    grouped_menus: dict[str, list[str]],
+    selected_menu: str | None,
+    all_menus: list[str],
+) -> None:
+    """수정 모드: 드래그로 순서/구분을 바꾸고 부모 입력창(dnd_layout_input)과 쿼리에 동기화"""
+    menu_to_idx = {name: i for i, name in enumerate(all_menus)}
+    compact_groups = {
+        grp: [menu_to_idx[m] for m in grouped_menus.get(grp, []) if m in menu_to_idx]
+        for grp in GROUP_NAMES
+    }
+
+    menus_json = json.dumps(all_menus, ensure_ascii=False)
+    compact_json = json.dumps(compact_groups, ensure_ascii=False)
+    sel_idx = menu_to_idx.get(selected_menu or "", -1)
 
     html_code = f"""
     <div id="edit-dnd-root" style="font-family: sans-serif; color: #f8fafc;">
@@ -182,35 +216,49 @@ def _render_drag_editor(grouped_menus: dict[str, list[str]], selected_menu: str 
       <div id="edit-dnd-groups"></div>
     </div>
     <script>
-      const initialGroups = {payload_json};
-      const selectedMenu = {sel_json};
+      const menuNames = {menus_json};
+      const initialCompact = {compact_json};
+      const selectedIdx = {sel_idx};
       const groupOrder = ["매일", "매주", "수시로"];
-      let state = JSON.parse(JSON.stringify(initialGroups));
+      let state = JSON.parse(JSON.stringify(initialCompact));
       let dragged = null;
 
-      function pushOrderState() {{
+      function syncOrder() {{
+        const serialized = JSON.stringify(state);
         try {{
-          window.parent.postMessage({{ type: "MENU_DND_ORDER", payload: state }}, "*");
+          window.parent.sessionStorage.setItem("cwh_dnd_order_json", serialized);
+        }} catch (e) {{}}
+        try {{
+          const doc = window.parent.document;
+          const els = doc.querySelectorAll('textarea[aria-label="dnd_layout_input"], input[aria-label="dnd_layout_input"]');
+          els.forEach((el) => {{
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set
+              || Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+            if (setter) setter.call(el, serialized);
+            else el.value = serialized;
+            el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+          }});
         }} catch (e) {{}}
       }}
 
-      function renderEditBoard() {{
+      function renderBoard() {{
         const container = document.getElementById("edit-dnd-groups");
         container.innerHTML = "";
         groupOrder.forEach((grp) => {{
           const box = document.createElement("div");
-          box.style.background = "#0f172a";
-          box.style.border = "1px solid #1e293b";
-          box.style.borderRadius = "8px";
-          box.style.padding = "8px";
-          box.style.marginBottom = "10px";
+          box.style.background = "#080d18";
+          box.style.border = "1px solid #152238";
+          box.style.borderRadius = "10px";
+          box.style.padding = "10px";
+          box.style.marginBottom = "12px";
 
           const hdr = document.createElement("div");
           hdr.textContent = grp;
           hdr.style.fontWeight = "700";
-          hdr.style.fontSize = "13.5px";
+          hdr.style.fontSize = "14px";
           hdr.style.color = "#38bdf8";
-          hdr.style.marginBottom = "6px";
+          hdr.style.marginBottom = "8px";
           box.appendChild(hdr);
 
           box.addEventListener("dragover", (e) => {{
@@ -218,31 +266,33 @@ def _render_drag_editor(grouped_menus: dict[str, list[str]], selected_menu: str 
             box.style.borderColor = "#38bdf8";
           }});
           box.addEventListener("dragleave", () => {{
-            box.style.borderColor = "#1e293b";
+            box.style.borderColor = "#152238";
           }});
           box.addEventListener("drop", (e) => {{
             e.preventDefault();
-            box.style.borderColor = "#1e293b";
+            box.style.borderColor = "#152238";
             if (!dragged) return;
-            const moved = state[dragged.grp].splice(dragged.idx, 1)[0];
-            state[grp].push(moved);
+            const movedId = state[dragged.grp].splice(dragged.idx, 1)[0];
+            state[grp].push(movedId);
             dragged = null;
-            pushOrderState();
-            renderEditBoard();
+            syncOrder();
+            renderBoard();
           }});
 
-          (state[grp] || []).forEach((item, idx) => {{
+          (state[grp] || []).forEach((menuId, idx) => {{
+            const label = menuNames[menuId] || "";
+            const isSel = menuId === selectedIdx;
             const row = document.createElement("div");
             row.draggable = true;
-            row.textContent = (item === selectedMenu ? "● " : "⋮⋮ ") + item;
-            row.style.padding = "6px 9px";
-            row.style.margin = "4px 0";
-            row.style.borderRadius = "6px";
-            row.style.fontSize = "12.5px";
+            row.textContent = (isSel ? "● " : "⋮⋮ ") + label;
+            row.style.padding = "8px 11px";
+            row.style.margin = "6px 0";
+            row.style.borderRadius = "8px";
+            row.style.fontSize = "13px";
             row.style.cursor = "grab";
-            row.style.background = item === selectedMenu ? "#172554" : "#111827";
+            row.style.background = isSel ? "#091e47" : "#0b1220";
             row.style.color = "#f8fafc";
-            row.style.border = item === selectedMenu ? "1px solid #3b82f6" : "1px solid #1f2937";
+            row.style.border = isSel ? "1px solid #2563eb" : "1px solid #1e293b";
 
             row.addEventListener("dragstart", () => {{
               dragged = {{ grp, idx }};
@@ -257,11 +307,11 @@ def _render_drag_editor(grouped_menus: dict[str, list[str]], selected_menu: str 
               e.preventDefault();
               e.stopPropagation();
               if (!dragged) return;
-              const moved = state[dragged.grp].splice(dragged.idx, 1)[0];
-              state[grp].splice(idx, 0, moved);
+              const movedId = state[dragged.grp].splice(dragged.idx, 1)[0];
+              state[grp].splice(idx, 0, movedId);
               dragged = null;
-              pushOrderState();
-              renderEditBoard();
+              syncOrder();
+              renderBoard();
             }});
 
             box.appendChild(row);
@@ -271,55 +321,71 @@ def _render_drag_editor(grouped_menus: dict[str, list[str]], selected_menu: str 
         }});
       }}
 
-      pushOrderState();
-      renderEditBoard();
+      syncOrder();
+      renderBoard();
     </script>
     """
     components.html(html_code, height=560, scrolling=True)
 
 
-def _render_result_menu_cards(grouped_menus: dict[str, list[str]], selected_menu: str | None) -> None:
-    """결과 메뉴 화면: 이전 드래그 방식 화면처럼 그룹 카드와 메뉴 항목으로 표시"""
+def _render_result_menu_view(grouped_menus: dict[str, list[str]], selected_menu: str | None) -> None:
+    """메뉴 순서 결정 이후 화면: 첨부 이미지(image_6865b7.png)와 동일한 그룹 카드/행 스타일 + 클릭 실행"""
     payload_json = json.dumps(grouped_menus, ensure_ascii=False)
     sel_json = json.dumps(selected_menu or "", ensure_ascii=False)
 
     html_code = f"""
-    <div id="view-board-root" style="font-family: sans-serif; color: #f8fafc;">
-      <div id="view-board-groups"></div>
+    <div id="result-menu-root" style="font-family: sans-serif; color: #f8fafc;">
+      <div id="result-menu-groups"></div>
     </div>
     <script>
       const groupedMenus = {payload_json};
       const selectedMenu = {sel_json};
       const groupOrder = ["매일", "매주", "수시로"];
-      const container = document.getElementById("view-board-groups");
+      const container = document.getElementById("result-menu-groups");
 
       groupOrder.forEach((grp) => {{
         const box = document.createElement("div");
-        box.style.background = "#0f172a";
-        box.style.border = "1px solid #1e293b";
-        box.style.borderRadius = "8px";
-        box.style.padding = "8px";
-        box.style.marginBottom = "10px";
+        box.style.background = "#080d18";
+        box.style.border = "1px solid #152238";
+        box.style.borderRadius = "10px";
+        box.style.padding = "10px";
+        box.style.marginBottom = "14px";
 
         const hdr = document.createElement("div");
         hdr.textContent = grp;
         hdr.style.fontWeight = "700";
-        hdr.style.fontSize = "13.5px";
+        hdr.style.fontSize = "14.5px";
         hdr.style.color = "#38bdf8";
-        hdr.style.marginBottom = "6px";
+        hdr.style.marginBottom = "8px";
         box.appendChild(hdr);
 
         (groupedMenus[grp] || []).forEach((item) => {{
           const row = document.createElement("div");
           const isSel = item === selectedMenu;
           row.textContent = (isSel ? "● " : "⋮⋮ ") + item;
-          row.style.padding = "6px 9px";
-          row.style.margin = "4px 0";
-          row.style.borderRadius = "6px";
-          row.style.fontSize = "12.5px";
-          row.style.background = isSel ? "#172554" : "#111827";
+          row.style.padding = "9px 12px";
+          row.style.margin = "6px 0";
+          row.style.borderRadius = "8px";
+          row.style.fontSize = "13.5px";
+          row.style.cursor = "pointer";
+          row.style.background = isSel ? "#091e47" : "#0b1220";
           row.style.color = "#f8fafc";
-          row.style.border = isSel ? "1px solid #3b82f6" : "1px solid #1f2937";
+          row.style.border = isSel ? "1px solid #2563eb" : "1px solid #1e293b";
+
+          row.addEventListener("mouseenter", () => {{
+            if (!isSel) row.style.borderColor = "#334155";
+          }});
+          row.addEventListener("mouseleave", () => {{
+            if (!isSel) row.style.borderColor = "#1e293b";
+          }});
+          row.addEventListener("click", () => {{
+            try {{
+              const parentUrl = new URL(window.parent.location.href);
+              parentUrl.searchParams.set("pick_menu", encodeURIComponent(item));
+              window.parent.location.href = parentUrl.toString();
+            }} catch (e) {{}}
+          }});
+
           box.appendChild(row);
         }});
 
@@ -327,7 +393,7 @@ def _render_result_menu_cards(grouped_menus: dict[str, list[str]], selected_menu
       }});
     </script>
     """
-    components.html(html_code, height=540, scrolling=True)
+    components.html(html_code, height=580, scrolling=True)
 
 
 modules_dict, module_load_errors = load_modules()
@@ -340,6 +406,18 @@ if "menu_layout" not in st.session_state:
     st.session_state["menu_layout"] = _sync_layout_with_modules(_load_saved_layout(), available_menu_names)
 else:
     st.session_state["menu_layout"] = _sync_layout_with_modules(st.session_state["menu_layout"], available_menu_names)
+
+# 결과 메뉴 카드 클릭 시 해당 메뉴 선택
+if "pick_menu" in st.query_params:
+    picked_raw = str(st.query_params.get("pick_menu", "") or "")
+    picked_name = unquote(picked_raw).strip()
+    try:
+        del st.query_params["pick_menu"]
+    except Exception:
+        pass
+    if picked_name in modules_dict:
+        st.session_state["selected_menu_name"] = picked_name
+    st.rerun()
 
 alert_banner = st.session_state.pop("save_alert_msg", None)
 if alert_banner:
@@ -358,17 +436,29 @@ with st.sidebar:
 
     if available_menu_names:
         if st.session_state["menu_drag_mode"]:
-            _render_drag_editor(
+            _render_drag_editor_board(
                 st.session_state["menu_layout"],
                 st.session_state.get("selected_menu_name"),
+                available_menu_names,
+            )
+
+            synced_raw = st.text_input(
+                "dnd_layout_input",
+                value="",
+                key="dnd_layout_input_widget",
+                label_visibility="collapsed",
             )
 
             c_save, c_cancel, c_rst = st.columns([1.2, 0.9, 1.0])
             with c_save:
                 if st.button("✅ 저장 및 반영", key="save_dnd_layout_btn", type="primary", use_container_width=True):
-                    applied = _sync_layout_with_modules(st.session_state["menu_layout"], available_menu_names)
-                    st.session_state["menu_layout"] = applied
-                    _, f_msg = _save_layout(applied)
+                    decoded = _decode_layout_payload(synced_raw, available_menu_names)
+                    target = _sync_layout_with_modules(
+                        decoded if decoded is not None else st.session_state["menu_layout"],
+                        available_menu_names,
+                    )
+                    st.session_state["menu_layout"] = target
+                    _, f_msg = _save_layout(target)
                     st.session_state["menu_drag_mode"] = False
                     st.session_state["save_alert_msg"] = f"메뉴 순서가 저장되고 적용되었습니다. ({f_msg})"
                     st.rerun()
@@ -389,25 +479,10 @@ with st.sidebar:
                 st.session_state["menu_drag_mode"] = True
                 st.rerun()
 
-            _render_result_menu_cards(
+            _render_result_menu_view(
                 st.session_state["menu_layout"],
                 st.session_state.get("selected_menu_name"),
             )
-
-            st.caption("메뉴 실행 선택")
-            for grp in GROUP_NAMES:
-                grp_items = st.session_state["menu_layout"].get(grp, [])
-                for idx, menu_name in enumerate(grp_items):
-                    is_selected = st.session_state.get("selected_menu_name") == menu_name
-                    prefix = "● " if is_selected else "○ "
-                    if st.button(
-                        f"[{grp}] {prefix}{menu_name}",
-                        key=f"exec_nav_{grp}_{idx}_{menu_name}",
-                        type="primary" if is_selected else "secondary",
-                        use_container_width=True,
-                    ):
-                        st.session_state["selected_menu_name"] = menu_name
-                        st.rerun()
     else:
         st.warning("modules 폴더에 등록할 프로그램 파일이 없습니다.")
 
