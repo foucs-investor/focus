@@ -7,8 +7,8 @@ import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
-from openpyxl import load_workbook
 import numpy as np
+from openpyxl import load_workbook
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -26,6 +26,34 @@ DEFAULT_CLIENT_ID = "b0IWGOne3WaxxRJD4tV_"
 DEFAULT_CLIENT_SECRET = "YOyQkfImmL"
 
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
+
+STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
+    "1단계 (바닥/기초)": {
+        "line": "#10b981",
+        "fill": "rgba(16, 185, 129, 0.10)",
+        "short": "1단계 (S1)",
+    },
+    "2단계 (상승 국면)": {
+        "line": "#22c55e",
+        "fill": "rgba(34, 197, 94, 0.14)",
+        "short": "2단계 (S2)",
+    },
+    "3단계 (천장/횡보)": {
+        "line": "#f59e0b",
+        "fill": "rgba(245, 158, 11, 0.12)",
+        "short": "3단계 (S3)",
+    },
+    "4단계 (하락 국면)": {
+        "line": "#ef4444",
+        "fill": "rgba(239, 68, 68, 0.12)",
+        "short": "4단계 (S4)",
+    },
+    "데이터 부족": {
+        "line": "#94a3b8",
+        "fill": "rgba(148, 163, 184, 0.08)",
+        "short": "N/A",
+    },
+}
 
 
 # ==============================================================================
@@ -191,7 +219,7 @@ def _title_contains_keyword(title: str, keyword: str) -> bool:
 def _try_yfinance_history(
     ticker: str, start_date: datetime, end_date: datetime
 ) -> pd.DataFrame:
-    """주어진 티커로 yfinance 일별 종가, 거래량 및 50일/200일 이동평균선 데이터를 조회합니다."""
+    """주어진 티커로 yfinance 일별 종가, 거래량 및 50일/150일/200일 이동평균선 데이터를 조회합니다."""
     try:
         one_year_start = end_date - timedelta(days=365)
         effective_start = min(start_date, one_year_start)
@@ -211,21 +239,24 @@ def _try_yfinance_history(
 
         df_stock = hist[cols_to_use].dropna(subset=["Close"]).reset_index()
         if "Volume" not in df_stock.columns:
-            df_stock["Volume"] = 0
+            df_stock["Volume"] = 0.0
         else:
-            df_stock["Volume"] = df_stock["Volume"].fillna(0)
+            df_stock["Volume"] = pd.to_numeric(df_stock["Volume"], errors="coerce").fillna(0.0)
+
+        df_stock["Close"] = pd.to_numeric(df_stock["Close"], errors="coerce")
+        df_stock = df_stock.dropna(subset=["Close"])
 
         date_col = df_stock.columns[0]
-        df_stock["Date"] = pd.to_datetime(df_stock[date_col]).dt.strftime(
-            "%Y-%m-%d"
-        )
+        df_stock["Date"] = pd.to_datetime(df_stock[date_col]).dt.strftime("%Y-%m-%d")
         df_stock = (
             df_stock.groupby("Date", as_index=False)
             .agg({"Close": "last", "Volume": "last"})
             .sort_values("Date")
+            .reset_index(drop=True)
         )
-        df_stock["MA50"] = df_stock["Close"].rolling(window=50, min_periods=1).mean()
-        df_stock["MA200"] = df_stock["Close"].rolling(window=200, min_periods=1).mean()
+        df_stock["MA50"] = df_stock["Close"].rolling(window=50, min_periods=10).mean()
+        df_stock["MA150"] = df_stock["Close"].rolling(window=150, min_periods=30).mean()
+        df_stock["MA200"] = df_stock["Close"].rolling(window=200, min_periods=40).mean()
 
         start_str = effective_start.strftime("%Y-%m-%d")
         end_str = end_date.strftime("%Y-%m-%d")
@@ -233,7 +264,7 @@ def _try_yfinance_history(
             (df_stock["Date"] >= start_str) & (df_stock["Date"] <= end_str)
         ].reset_index(drop=True)
 
-        return df_stock[["Date", "Close", "Volume", "MA50", "MA200"]]
+        return df_stock[["Date", "Close", "Volume", "MA50", "MA150", "MA200"]]
     except Exception:
         return pd.DataFrame()
 
@@ -340,7 +371,7 @@ def fetch_stock_history(
     manual_ticker: str = "",
 ) -> tuple[pd.DataFrame, str | None, str, str]:
     """
-    검색 기간 및 최근 1년 차트용 일별 주가(종가, 거래량 및 50일/200일 이동평균선)를 가져옵니다.
+    검색 기간 및 최근 1년 차트용 일별 주가(종가, 거래량 및 이동평균선)를 가져옵니다.
     반환값: (df_stock, ticker, resolved_name, code_6digit)
     """
     candidates, resolved_name, code_6 = resolve_korean_ticker(
@@ -357,27 +388,97 @@ def fetch_stock_history(
 
 def build_external_links(keyword: str, resolved_name: str, code_6: str) -> tuple[str, str]:
     """
-    Google 뉴스(최근 1주) 검색 URL과 FnGuide URL을 생성합니다.
+    기업명만으로 Google 뉴스(최근 1주) 검색 URL을 생성하고,
+    종목코드가 있으면 FnGuide URL을 생성합니다.
     """
-    target_name = (resolved_name or keyword).strip()
-    google_query = f"{target_name} {code_6}".strip() if code_6 else target_name
+    company_query = (resolved_name or keyword).strip()
     google_url = (
         "https://www.google.com/search?q="
-        f"{urllib.parse.quote(google_query)}"
+        f"{urllib.parse.quote(company_query)}"
         "&newwindow=1&tbm=nws&tbs=qdr:w"
     )
     if code_6 and re.fullmatch(r"\d{6}", code_6):
         fnguide_url = FNGUIDE_URL_TEMPLATE.format(code=code_6)
     else:
-        fnguide_url = (
-            "https://wcomp.fnguide.com/?c_id=AA&menu_type=01"
-        )
+        fnguide_url = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01"
     return google_url, fnguide_url
 
 
 # ==============================================================================
-# 4. 최근 돌파 감지 로직 (13_RS.py 규칙 적용)
+# 4. 13_RS.py 단계 분류 · 구간 블록 · 최근 돌파 감지 로직
 # ==============================================================================
+def _classify_stage_sequence(
+    price_s: pd.Series, ma_s: pd.Series, slope_lookback: int = 20
+) -> list[str]:
+    stages: list[str] = []
+    closes = price_s.to_numpy(dtype=float)
+    mas = ma_s.to_numpy(dtype=float)
+    prev_trend: str | None = None
+
+    for i in range(len(price_s)):
+        c_val = closes[i]
+        m_val = mas[i]
+        prev_idx = max(0, i - slope_lookback)
+        prev_m = mas[prev_idx]
+
+        if not (np.isfinite(c_val) and np.isfinite(m_val) and np.isfinite(prev_m)) or m_val <= 0:
+            stages.append("데이터 부족")
+            continue
+
+        ma_slope_pct = ((m_val - prev_m) / prev_m * 100.0) if prev_m > 0 else 0.0
+
+        if c_val >= m_val and ma_slope_pct > 0.15:
+            stage = "2단계 (상승 국면)"
+            prev_trend = "2단계"
+        elif c_val < m_val and ma_slope_pct < -0.15:
+            stage = "4단계 (하락 국면)"
+            prev_trend = "4단계"
+        else:
+            if prev_trend == "2단계":
+                stage = "3단계 (천장/횡보)"
+            elif prev_trend == "4단계":
+                stage = "1단계 (바닥/기초)"
+            else:
+                stage = "3단계 (천장/횡보)" if c_val >= m_val else "1단계 (바닥/기초)"
+
+        stages.append(stage)
+
+    return stages
+
+
+def _build_stage_blocks(index_dt: pd.DatetimeIndex, stages: list[str]) -> list[dict]:
+    blocks: list[dict] = []
+    if len(index_dt) == 0 or not stages:
+        return blocks
+
+    start_idx = 0
+    cur_stage = stages[0]
+    for i in range(1, len(stages)):
+        if stages[i] != cur_stage:
+            blocks.append(
+                {
+                    "stage": cur_stage,
+                    "start_idx": start_idx,
+                    "end_idx": i - 1,
+                    "start_date": index_dt[start_idx],
+                    "end_date": index_dt[i - 1],
+                }
+            )
+            start_idx = i
+            cur_stage = stages[i]
+
+    blocks.append(
+        {
+            "stage": cur_stage,
+            "start_idx": start_idx,
+            "end_idx": len(stages) - 1,
+            "start_date": index_dt[start_idx],
+            "end_date": index_dt[len(stages) - 1],
+        }
+    )
+    return blocks
+
+
 def _find_most_recent_breakout(
     price_s: pd.Series,
     ma_s: pd.Series,
@@ -386,7 +487,7 @@ def _find_most_recent_breakout(
     vol_mult: float = 2.0,
 ) -> dict:
     """
-    이동평균선 상향 돌파 + 직전 4봉 평균 거래량 대비 vol_mult(기본 2.0)배 이상인
+    13_RS.py 기준으로 이동평균선 상향 돌파 + 직전 4봉 평균 거래량 대비 vol_mult(기본 2.0)배 이상인
     가장 최근 돌파 시점을 반환합니다.
     """
     n = len(price_s)
@@ -402,10 +503,10 @@ def _find_most_recent_breakout(
     if n < 2 or vol_s.empty:
         return {
             "has_recent_breakout": False,
+            "latest_breakout_dt": None,
             "latest_breakout_date_str": None,
             "latest_breakout_price": None,
             "vol_ratio_4p": float(last_ratio),
-            "ref_ma_label": None,
         }
 
     for pos in range(n - 1, 0, -1):
@@ -430,16 +531,18 @@ def _find_most_recent_breakout(
         vol_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
 
         if vol_ratio >= vol_mult:
-            date_label = str(price_s.index[pos])
+            dt_obj = pd.Timestamp(price_s.index[pos])
             return {
                 "has_recent_breakout": True,
-                "latest_breakout_date_str": date_label,
+                "latest_breakout_dt": dt_obj,
+                "latest_breakout_date_str": dt_obj.strftime("%Y-%m-%d"),
                 "latest_breakout_price": curr_close,
                 "vol_ratio_4p": float(vol_ratio),
             }
 
     return {
         "has_recent_breakout": False,
+        "latest_breakout_dt": None,
         "latest_breakout_date_str": None,
         "latest_breakout_price": None,
         "vol_ratio_4p": float(last_ratio),
@@ -477,7 +580,7 @@ def create_excel_with_hyperlinks(df, sheet_name="블로그글"):
 
 
 # ==============================================================================
-# 6. 차트 생성 (13_RS.py 돌파 로직 + 하단 블로그 검색량 유지 + 글자 겹침 방지)
+# 6. 차트 생성 (상단: 13_RS.py 형태 주가·단계·돌파·거래량 / 하단: 블로그 검색량)
 # ==============================================================================
 def build_price_and_blog_chart(
     result_df: pd.DataFrame,
@@ -487,230 +590,278 @@ def build_price_and_blog_chart(
     start_date: datetime,
     end_date: datetime,
 ) -> tuple[go.Figure, dict]:
-    price_start_dt = end_date - timedelta(days=365)
-    price_dates = pd.date_range(
-        start=price_start_dt.strftime("%Y-%m-%d"),
-        end=end_date.strftime("%Y-%m-%d"),
-        freq="D",
-    )
-    price_base_df = pd.DataFrame({"Date": price_dates.strftime("%Y-%m-%d")})
+    price_start_dt = pd.Timestamp(end_date) - timedelta(days=365)
+    price_end_dt = pd.Timestamp(end_date)
+    all_dates_idx = pd.date_range(start=price_start_dt.normalize(), end=price_end_dt.normalize(), freq="D")
+    base_df = pd.DataFrame({"Date": all_dates_idx.strftime("%Y-%m-%d")})
 
-    has_stock = not df_stock.empty
-    if has_stock:
-        stock_cols = [
-            c for c in ["Date", "Close", "Volume", "MA50", "MA200"] if c in df_stock.columns
-        ]
-        price_merged = pd.merge(
-            price_base_df, df_stock[stock_cols], on="Date", how="left"
-        )
-        price_merged["Close"] = price_merged["Close"].ffill().bfill()
-        if "Volume" in price_merged.columns:
-            price_merged["Volume"] = price_merged["Volume"].fillna(0).astype(float)
-        if "MA50" in price_merged.columns:
-            price_merged["MA50"] = price_merged["MA50"].ffill().bfill()
-        if "MA200" in price_merged.columns:
-            price_merged["MA200"] = price_merged["MA200"].ffill().bfill()
-    else:
-        price_merged = price_base_df.copy()
-
-    price_merged["DateNum"] = price_merged["Date"].str.replace("-", "", regex=False)
-
+    # 블로그 일별 검색량 집계 (기존 로직 유지)
     blog_counts = (
         result_df.groupby("날짜")
         .size()
         .reset_index(name="블로그건수")
         .rename(columns={"날짜": "Date"})
     )
-    blog_merged = pd.merge(price_base_df, blog_counts, on="Date", how="left")
+    blog_merged = pd.merge(base_df, blog_counts, on="Date", how="left")
     blog_merged["블로그건수"] = blog_merged["블로그건수"].fillna(0).astype(int)
-    blog_merged["DateNum"] = blog_merged["Date"].str.replace("-", "", regex=False)
+    blog_merged["dt"] = pd.to_datetime(blog_merged["Date"])
 
-    # 13_RS.py 규칙 기반 최근 돌파 탐색 (MA50 우선, 없으면 MA200 기준)
+    has_stock = not df_stock.empty and "Close" in df_stock.columns
     brk_info: dict = {
         "has_recent_breakout": False,
+        "latest_breakout_dt": None,
         "latest_breakout_date_str": None,
         "latest_breakout_price": None,
         "vol_ratio_4p": 0.0,
-        "ref_ma_label": "50일선",
+        "ref_ma_label": "150일선",
     }
-    if has_stock and "Close" in price_merged.columns and "Volume" in price_merged.columns:
-        s_close_idx = pd.Series(
-            price_merged["Close"].to_numpy(dtype=float),
-            index=price_merged["DateNum"].tolist(),
-        )
-        s_vol_idx = pd.Series(
-            price_merged["Volume"].to_numpy(dtype=float),
-            index=price_merged["DateNum"].tolist(),
-        )
-        for ma_col, ma_lbl in [("MA50", "50일선"), ("MA200", "200일선")]:
-            if ma_col in price_merged.columns:
-                s_ma_idx = pd.Series(
-                    price_merged[ma_col].to_numpy(dtype=float),
-                    index=price_merged["DateNum"].tolist(),
-                )
-                found = _find_most_recent_breakout(
-                    s_close_idx, s_ma_idx, s_vol_idx, vol_lookback=4, vol_mult=2.0
-                )
-                if found["has_recent_breakout"]:
-                    brk_info = {**found, "ref_ma_label": ma_lbl}
-                    break
-                brk_info["vol_ratio_4p"] = found["vol_ratio_4p"]
-                brk_info["ref_ma_label"] = ma_lbl
-
-    top_title = (
-        f"주가·이평선·거래량 ({ticker})"
-        if (has_stock and ticker)
-        else "주가·이평선·거래량 (최근 1년)"
-    )
 
     fig = make_subplots(
         rows=2,
         cols=1,
         shared_xaxes=True,
         vertical_spacing=0.14,
-        row_heights=[0.67, 0.33],
-        specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
-        subplot_titles=(top_title, "블로그 검색량 (건)"),
+        row_heights=[0.68, 0.32],
+        subplot_titles=(
+            f"주가·4단계·돌파·거래량 (최근 1년 · {ticker})"
+            if (has_stock and ticker)
+            else "주가·4단계·돌파·거래량 (최근 1년)",
+            "블로그 검색량 (일별 글 건수)",
+        ),
     )
 
     if has_stock:
-        if "Volume" in price_merged.columns:
-            fig.add_trace(
-                go.Bar(
-                    x=price_merged["DateNum"],
-                    y=price_merged["Volume"],
-                    name="거래량",
-                    marker=dict(color="rgba(148, 163, 184, 0.28)"),
-                    hovertemplate="날짜: %{x}<br>거래량: %{y:,.0f}주<extra></extra>",
-                ),
-                row=1,
-                col=1,
-                secondary_y=True,
-            )
+        stock_cols = [c for c in ["Date", "Close", "Volume", "MA50", "MA150", "MA200"] if c in df_stock.columns]
+        stock_win = df_stock[stock_cols].copy()
+        stock_win = stock_win[
+            (stock_win["Date"] >= price_start_dt.strftime("%Y-%m-%d"))
+            & (stock_win["Date"] <= price_end_dt.strftime("%Y-%m-%d"))
+        ].sort_values("Date").reset_index(drop=True)
 
-        label_name = f"{keyword} 종가"
-        fig.add_trace(
-            go.Scatter(
-                x=price_merged["DateNum"],
-                y=price_merged["Close"],
-                name=label_name,
-                mode="lines",
-                line=dict(color="#38bdf8", width=2.3),
-                hovertemplate="날짜: %{x}<br>종가: %{y:,.0f}원<extra></extra>",
-            ),
-            row=1,
-            col=1,
-            secondary_y=False,
-        )
-        if "MA50" in price_merged.columns:
-            fig.add_trace(
-                go.Scatter(
-                    x=price_merged["DateNum"],
-                    y=price_merged["MA50"],
-                    name="50일선",
-                    mode="lines",
-                    line=dict(color="#f59e0b", width=1.6),
-                    hovertemplate="날짜: %{x}<br>50일선: %{y:,.0f}원<extra></extra>",
-                ),
-                row=1,
-                col=1,
-                secondary_y=False,
+        if not stock_win.empty:
+            s_dt_idx = pd.to_datetime(stock_win["Date"])
+            s_close = pd.Series(stock_win["Close"].to_numpy(dtype=float), index=s_dt_idx)
+            s_vol = (
+                pd.Series(stock_win["Volume"].to_numpy(dtype=float), index=s_dt_idx)
+                if "Volume" in stock_win.columns
+                else pd.Series(0.0, index=s_dt_idx)
             )
-        if "MA200" in price_merged.columns:
-            fig.add_trace(
-                go.Scatter(
-                    x=price_merged["DateNum"],
-                    y=price_merged["MA200"],
-                    name="200일선",
-                    mode="lines",
-                    line=dict(color="#ef4444", width=1.6),
-                    hovertemplate="날짜: %{x}<br>200일선: %{y:,.0f}원<extra></extra>",
-                ),
-                row=1,
-                col=1,
-                secondary_y=False,
-            )
+            s_vol_ma4 = s_vol.shift(1).rolling(window=4, min_periods=1).mean()
 
-        if brk_info["has_recent_breakout"] and brk_info["latest_breakout_date_str"]:
-            brk_x_str = str(brk_info["latest_breakout_date_str"])
-            brk_y_val = float(brk_info["latest_breakout_price"])
-            brk_disp_date = f"{brk_x_str[:4]}-{brk_x_str[4:6]}-{brk_x_str[6:8]}"
+            if "MA150" in stock_win.columns and stock_win["MA150"].notna().any():
+                s_stage_ma = pd.Series(stock_win["MA150"].to_numpy(dtype=float), index=s_dt_idx)
+                stage_ma_lbl = "150일선"
+            elif "MA50" in stock_win.columns and stock_win["MA50"].notna().any():
+                s_stage_ma = pd.Series(stock_win["MA50"].to_numpy(dtype=float), index=s_dt_idx)
+                stage_ma_lbl = "50일선"
+            else:
+                s_stage_ma = s_close.rolling(window=20, min_periods=5).mean()
+                stage_ma_lbl = "20일선"
 
-            fig.add_trace(
-                go.Scatter(
-                    x=[brk_x_str],
-                    y=[brk_y_val],
-                    mode="markers",
-                    name=f"최근돌파 ({brk_disp_date})",
-                    marker=dict(
-                        symbol="triangle-up",
-                        size=13,
-                        color="#facc15",
-                        line=dict(color="#0f172a", width=1.2),
+            stages = _classify_stage_sequence(s_close, s_stage_ma, slope_lookback=20)
+            stage_series = pd.Series(stages, index=s_dt_idx, dtype=str)
+            stage_blocks = _build_stage_blocks(s_dt_idx, stages)
+
+            # 13_RS.py 스타일: 단계별 구간 음영 및 짧은 라벨
+            for blk in stage_blocks:
+                st_lbl = blk["stage"]
+                style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE["데이터 부족"])
+                x0 = blk["start_date"]
+                x1 = blk["end_date"]
+                span_bars = blk["end_idx"] - blk["start_idx"] + 1
+                fig.add_vrect(
+                    x0=x0,
+                    x1=x1,
+                    fillcolor=style["fill"],
+                    line_width=0,
+                    layer="below",
+                    row=1,
+                    col=1,
+                )
+                if span_bars >= 18:
+                    mid_dt = x0 + (x1 - x0) / 2
+                    fig.add_annotation(
+                        x=mid_dt,
+                        y=1.0,
+                        yref="y domain",
+                        text=style["short"],
+                        showarrow=False,
+                        yshift=6,
+                        font=dict(size=9.5, color=style["line"]),
+                    )
+
+            # 13_RS.py 스타일: 단계별 종가 라인
+            seen_stages: set[str] = set()
+            for blk in stage_blocks:
+                s_i = blk["start_idx"]
+                e_i = min(len(s_close) - 1, blk["end_idx"] + 1)
+                seg_slice = s_close.iloc[s_i : e_i + 1]
+                if seg_slice.empty:
+                    continue
+                st_lbl = blk["stage"]
+                style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE["데이터 부족"])
+                show_leg = st_lbl not in seen_stages
+                seen_stages.add(st_lbl)
+                seg_stages = stage_series.iloc[s_i : e_i + 1].tolist()
+                fig.add_trace(
+                    go.Scatter(
+                        x=seg_slice.index,
+                        y=seg_slice.values,
+                        mode="lines",
+                        name=st_lbl,
+                        legendgroup=st_lbl,
+                        showlegend=show_leg,
+                        line=dict(color=style["line"], width=2.2),
+                        customdata=seg_stages,
+                        hovertemplate=(
+                            "날짜: %{x|%Y-%m-%d}<br>"
+                            "종가: %{y:,.0f}원<br>"
+                            "단계: %{customdata}<extra></extra>"
+                        ),
                     ),
-                    hovertemplate=(
-                        f"최근 돌파: {brk_disp_date}<br>"
-                        "돌파 종가: %{y:,.0f}원<br>"
-                        f"거래량 비율: {brk_info['vol_ratio_4p']:.2f}배 "
-                        f"({brk_info['ref_ma_label']} 돌파)<extra></extra>"
-                    ),
-                ),
-                row=1,
-                col=1,
-                secondary_y=False,
-            )
-
-            for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain")]:
-                fig.add_shape(
-                    type="line",
-                    x0=brk_x_str,
-                    x1=brk_x_str,
-                    y0=0,
-                    y1=1,
-                    xref=xref_name,
-                    yref=yref_name,
-                    line=dict(color="#facc15", width=1.2, dash="dot"),
-                    opacity=0.8,
-                    layer="above",
+                    row=1,
+                    col=1,
                 )
 
-            fig.add_annotation(
-                x=0.015,
-                y=0.95,
-                xref="x domain",
-                yref="y domain",
-                text=f"<b>최근돌파 · {brk_disp_date}</b>",
-                showarrow=False,
-                xanchor="left",
-                yanchor="top",
-                bgcolor="#f59e0b",
-                bordercolor="#fef08a",
-                borderwidth=1,
-                borderpad=3,
-                font=dict(size=10.5, color="#0f172a"),
+            # 이동평균선 표시
+            for col_name, line_lbl, line_col, dash_pat in [
+                ("MA150", "150일선", "#f97316", "dash"),
+                ("MA50", "50일선", "#38bdf8", "dot"),
+                ("MA200", "200일선", "#a855f7", "dashdot"),
+            ]:
+                if col_name in stock_win.columns and stock_win[col_name].notna().any():
+                    s_m = pd.Series(stock_win[col_name].to_numpy(dtype=float), index=s_dt_idx)
+                    fig.add_trace(
+                        go.Scatter(
+                            x=s_m.index,
+                            y=s_m.values,
+                            mode="lines",
+                            name=line_lbl,
+                            line=dict(color=line_col, width=1.6, dash=dash_pat),
+                            hovertemplate=f"날짜: %{{x|%Y-%m-%d}}<br>{line_lbl}: %{{y:,.0f}}원<extra></extra>",
+                        ),
+                        row=1,
+                        col=1,
+                    )
+
+            # 13_RS.py 스타일: 최근 돌파 시점 탐지 및 표시
+            for ma_col, ma_lbl in [("MA150", "150일선"), ("MA50", "50일선"), ("MA200", "200일선")]:
+                if ma_col in stock_win.columns and stock_win[ma_col].notna().any():
+                    s_cand_ma = pd.Series(stock_win[ma_col].to_numpy(dtype=float), index=s_dt_idx)
+                    found = _find_most_recent_breakout(s_close, s_cand_ma, s_vol, vol_lookback=4, vol_mult=2.0)
+                    if found["has_recent_breakout"]:
+                        brk_info = {**found, "ref_ma_label": ma_lbl}
+                        break
+                    brk_info["vol_ratio_4p"] = found["vol_ratio_4p"]
+                    brk_info["ref_ma_label"] = ma_lbl
+
+            if brk_info["has_recent_breakout"] and brk_info["latest_breakout_dt"] is not None:
+                brk_dt_val = pd.Timestamp(brk_info["latest_breakout_dt"]).to_pydatetime()
+                brk_px_val = float(brk_info["latest_breakout_price"])
+                brk_d_str = str(brk_info["latest_breakout_date_str"])
+
+                fig.add_trace(
+                    go.Scatter(
+                        x=[brk_dt_val],
+                        y=[brk_px_val],
+                        mode="markers",
+                        name=f"최근돌파 ({brk_d_str})",
+                        marker=dict(
+                            symbol="triangle-up",
+                            size=14,
+                            color="#facc15",
+                            line=dict(color="#0f172a", width=1.3),
+                        ),
+                        hovertemplate=(
+                            f"최근 돌파: {brk_d_str}<br>"
+                            "돌파 종가: %{y:,.0f}원<br>"
+                            f"거래량(4봉평균비): {brk_info['vol_ratio_4p']:.2f}배 "
+                            f"({brk_info['ref_ma_label']} 돌파)<extra></extra>"
+                        ),
+                    ),
+                    row=1,
+                    col=1,
+                )
+                for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain")]:
+                    fig.add_shape(
+                        type="line",
+                        x0=brk_dt_val,
+                        x1=brk_dt_val,
+                        y0=0,
+                        y1=1,
+                        xref=xref_name,
+                        yref=yref_name,
+                        line=dict(color="#facc15", width=1.2, dash="dot"),
+                        opacity=0.85,
+                        layer="above",
+                    )
+                fig.add_annotation(
+                    x=0.015,
+                    y=0.95,
+                    xref="x domain",
+                    yref="y domain",
+                    text=f"<b>최근돌파 · {brk_d_str}</b>",
+                    showarrow=False,
+                    xanchor="left",
+                    yanchor="top",
+                    bgcolor="#f59e0b",
+                    bordercolor="#fef08a",
+                    borderwidth=1,
+                    borderpad=3,
+                    font=dict(size=10.5, color="#0f172a"),
+                )
+
+            # 13_RS.py 스타일: 등락 색상 거래량 막대 + 4봉 평균선
+            close_arr = s_close.to_numpy(dtype=float)
+            prev_close_arr = np.roll(close_arr, 1)
+            prev_close_arr[0] = close_arr[0] if len(close_arr) > 0 else 0.0
+            vol_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(close_arr, prev_close_arr)]
+
+            fig.add_trace(
+                go.Bar(
+                    x=s_vol.index,
+                    y=s_vol.to_numpy(dtype=float),
+                    name="일별 거래량",
+                    marker=dict(color=vol_colors, opacity=0.72),
+                    hovertemplate="날짜: %{x|%Y-%m-%d}<br>거래량: %{y:,.0f}주<extra></extra>",
+                ),
+                row=1,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=s_vol_ma4.index,
+                    y=s_vol_ma4.to_numpy(dtype=float),
+                    mode="lines",
+                    name="4일 평균 거래량",
+                    line=dict(color="#38bdf8", width=1.4, dash="dot"),
+                    hovertemplate="날짜: %{x|%Y-%m-%d}<br>4일 평균 거래량: %{y:,.0f}주<extra></extra>",
+                ),
+                row=1,
+                col=1,
             )
 
+    # 하단 차트: 블로그 검색량 (기존 유지)
     fig.add_trace(
         go.Bar(
-            x=blog_merged["DateNum"],
+            x=blog_merged["dt"],
             y=blog_merged["블로그건수"],
-            name="블로그 검색량",
+            name="블로그 검색량 (건)",
             marker=dict(color="#22c55e"),
-            hovertemplate="날짜: %{x}<br>블로그 검색량: %{y}건<extra></extra>",
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>블로그 검색량: %{y}건<extra></extra>",
         ),
         row=2,
         col=1,
-        secondary_y=False,
     )
 
-    # 서브플롯 타이틀 폰트 크기/위치 조정으로 겹침 방지
     for ann in fig.layout.annotations:
-        ann.font.size = 12
-        ann.font.color = "#e2e8f0"
+        if ann.text and ann.text.startswith(("주가·", "블로그 검색량")):
+            ann.font.size = 11.5
+            ann.font.color = "#e2e8f0"
 
     fig.update_layout(
         title=dict(
-            text=f"<b>📈 {keyword} — 주가·돌파 & 블로그 검색량</b>",
+            text=f"<b>📈 {keyword} — 주가(4단계·돌파) & 블로그 검색량</b>",
             font=dict(size=15, color="#f8fafc"),
             x=0.01,
             y=0.98,
@@ -718,24 +869,23 @@ def build_price_and_blog_chart(
         template="plotly_dark",
         paper_bgcolor="#0b1120",
         plot_bgcolor="#0f172a",
-        height=690,
-        margin=dict(l=55, r=20, t=105, b=55),
+        height=720,
+        margin=dict(l=55, r=20, t=115, b=55),
         hovermode="x unified",
         legend=dict(
             orientation="h",
             yanchor="bottom",
-            y=1.07,
+            y=1.06,
             xanchor="left",
             x=0.0,
-            font=dict(size=10.5),
+            font=dict(size=10),
             bgcolor="rgba(15, 23, 42, 0.75)",
         ),
     )
 
     fig.update_xaxes(
-        type="category",
-        tickmode="auto",
-        nticks=7,
+        type="date",
+        range=[price_start_dt, price_end_dt],
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.12)",
         tickfont=dict(size=10),
@@ -743,10 +893,10 @@ def build_price_and_blog_chart(
         col=1,
     )
     fig.update_xaxes(
-        type="category",
-        title=dict(text="날짜 (YYYYMMDD)", font=dict(size=11)),
-        tickmode="auto",
-        nticks=7,
+        type="date",
+        range=[price_start_dt, price_end_dt],
+        title=dict(text="날짜 (YYYY-MM-DD)", font=dict(size=11)),
+        tickformat="%Y-%m-%d",
         tickangle=-25,
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.12)",
@@ -756,37 +906,18 @@ def build_price_and_blog_chart(
     )
 
     fig.update_yaxes(
-        title=dict(
-            text="주가 (원)" if has_stock else "주가 (없음)",
-            font=dict(size=11),
-        ),
+        title=dict(text="가격 / 거래량", font=dict(size=11)),
         tickformat=",",
         tickfont=dict(size=10),
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.14)",
         row=1,
         col=1,
-        secondary_y=False,
-    )
-
-    max_vol = (
-        float(price_merged["Volume"].max())
-        if (has_stock and "Volume" in price_merged.columns)
-        else 1.0
-    )
-    fig.update_yaxes(
-        title_text="",
-        range=[0, max(max_vol, 1.0) * 4.2],
-        showgrid=False,
-        showticklabels=False,
-        row=1,
-        col=1,
-        secondary_y=True,
     )
 
     max_cnt = max(int(blog_merged["블로그건수"].max()), 1)
     fig.update_yaxes(
-        title=dict(text="검색량 (건)", font=dict(size=11)),
+        title=dict(text="블로그 건수", font=dict(size=11)),
         tickfont=dict(size=10),
         range=[0, max_cnt * 1.25],
         dtick=max(1, max_cnt // 4),
@@ -794,7 +925,6 @@ def build_price_and_blog_chart(
         gridcolor="rgba(148, 163, 184, 0.14)",
         row=2,
         col=1,
-        secondary_y=False,
     )
 
     return fig, brk_info
@@ -807,7 +937,7 @@ def render():
     st.title("🔍 네이버 블로그 제목 키워드 검색기")
     st.markdown(
         "네이버 블로그에서 검색 키워드가 **제목에 포함된 글**만 필터링해 최근 작성일 순으로 확인하고, "
-        "**최근 1년 주가·50일/200일 이평선·최근 돌파 시점·거래량과 하단 블로그 검색량**을 함께 비교합니다."
+        "**최근 1년 주가·4단계·최근 돌파 시점·거래량과 하단 블로그 검색량**을 함께 비교합니다."
     )
 
     with st.expander("🔑 네이버 API 키 설정", expanded=False):
@@ -1147,10 +1277,9 @@ def render():
                 code_badge = f" · 코드 `{code_6}`" if code_6 else ""
                 brk_summary = ""
                 if brk_info.get("has_recent_breakout") and brk_info.get("latest_breakout_date_str"):
-                    raw_d = str(brk_info["latest_breakout_date_str"])
-                    fmt_d = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"
                     brk_summary = (
-                        f" | 최근 돌파: {fmt_d} ({brk_info.get('ref_ma_label', '이평선')}, "
+                        f" | 최근 돌파: {brk_info['latest_breakout_date_str']} "
+                        f"({brk_info.get('ref_ma_label', '150일선')}, "
                         f"거래량 {brk_info.get('vol_ratio_4p', 0.0):.2f}배)"
                     )
                 st.caption(
