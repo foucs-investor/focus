@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import traceback
 import streamlit as st
+import streamlit.components.v1 as components
 
 st.set_page_config(
     page_title="시장 분석 대시보드",
@@ -45,8 +46,8 @@ st.markdown(
         margin-top: 20px;
     }
     div[data-testid="stSidebar"] .stButton > button {
-        padding: 0.15rem 0.4rem;
-        min-height: 1.8rem;
+        padding: 0.15rem 0.35rem;
+        min-height: 1.75rem;
         line-height: 1.1;
         font-size: 0.78rem;
     }
@@ -179,7 +180,6 @@ def _sync_layout_with_modules(layout: dict[str, list[str]], available_menus: lis
                 synced[grp].append(menu_name)
                 seen.add(menu_name)
 
-    # 기본 그룹 순서에 따라 아직 배치되지 않은 메뉴 추가
     for grp in GROUP_NAMES:
         for def_menu in DEFAULT_GROUP_MENUS.get(grp, []):
             if def_menu in avail_set and def_menu not in seen:
@@ -197,7 +197,6 @@ def _sync_layout_with_modules(layout: dict[str, list[str]], available_menus: lis
 def _move_menu_in_layout(
     layout: dict[str, list[str]], grp: str, idx: int, direction: str
 ) -> dict[str, list[str]]:
-    """구분 내 위/아래 이동 또는 인접 구분으로 이동"""
     new_layout = {g: list(v) for g, v in layout.items()}
     items = new_layout[grp]
     if idx < 0 or idx >= len(items):
@@ -235,28 +234,120 @@ def _move_menu_to_group(
     return new_layout
 
 
-def _try_render_sortables(grouped_menus: dict[str, list[str]]) -> dict[str, list[str]] | None:
-    """streamlit-sortables가 설치된 경우 드래그 앤 드롭 컨테이너 제공"""
-    try:
-        from streamlit_sortables import sort_items  # type: ignore
-    except ImportError:
-        return None
+def _render_html5_drag_board(grouped_menus: dict[str, list[str]], selected_menu: str | None) -> None:
+    """외부 라이브러리 없이 동작하는 HTML5 드래그 앤 드롭 보드"""
+    payload_json = json.dumps(grouped_menus, ensure_ascii=False)
+    sel_json = json.dumps(selected_menu or "", ensure_ascii=False)
 
-    containers = [
-        {"header": grp, "items": list(grouped_menus.get(grp, []))}
-        for grp in GROUP_NAMES
-    ]
-    sorted_containers = sort_items(containers, multi_containers=True, key="sidebar_menu_sortables")
-    if isinstance(sorted_containers, list):
-        updated: dict[str, list[str]] = {grp: [] for grp in GROUP_NAMES}
-        for box in sorted_containers:
-            if isinstance(box, dict):
-                hdr = str(box.get("header", "")).strip()
-                itms = box.get("items", [])
-                if hdr in updated and isinstance(itms, list):
-                    updated[hdr] = [str(x) for x in itms]
-        return updated
-    return None
+    html_code = f"""
+    <div id="dnd-root" style="font-family: sans-serif; color: #f8fafc;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <span style="font-size:12px; color:#94a3b8;">항목을 끌어다 놓은 뒤 [순서 적용]을 누르세요</span>
+        <button id="apply-dnd-btn" style="background:#0284c7; color:#fff; border:none; border-radius:5px; padding:4px 10px; font-size:12px; font-weight:700; cursor:pointer;">
+          순서 적용
+        </button>
+      </div>
+      <div id="dnd-groups"></div>
+    </div>
+    <script>
+      const initialGroups = {payload_json};
+      const selectedMenu = {sel_json};
+      const groupOrder = ["매일", "매주", "수시로"];
+      let state = JSON.parse(JSON.stringify(initialGroups));
+      let dragged = null;
+
+      function renderBoard() {{
+        const container = document.getElementById("dnd-groups");
+        container.innerHTML = "";
+        groupOrder.forEach((grp) => {{
+          const box = document.createElement("div");
+          box.style.background = "#0f172a";
+          box.style.border = "1px solid #334155";
+          box.style.borderRadius = "6px";
+          box.style.padding = "6px";
+          box.style.marginBottom = "8px";
+          box.dataset.group = grp;
+
+          const hdr = document.createElement("div");
+          hdr.textContent = grp;
+          hdr.style.fontWeight = "700";
+          hdr.style.fontSize = "13px";
+          hdr.style.color = "#38bdf8";
+          hdr.style.marginBottom = "4px";
+          box.appendChild(hdr);
+
+          box.addEventListener("dragover", (e) => {{
+            e.preventDefault();
+            box.style.borderColor = "#38bdf8";
+          }});
+          box.addEventListener("dragleave", () => {{
+            box.style.borderColor = "#334155";
+          }});
+          box.addEventListener("drop", (e) => {{
+            e.preventDefault();
+            box.style.borderColor = "#334155";
+            if (!dragged) return;
+            const fromGrp = dragged.grp;
+            const fromIdx = dragged.idx;
+            const item = state[fromGrp].splice(fromIdx, 1)[0];
+            state[grp].push(item);
+            dragged = null;
+            renderBoard();
+          }});
+
+          (state[grp] || []).forEach((item, idx) => {{
+            const row = document.createElement("div");
+            row.draggable = true;
+            row.textContent = (item === selectedMenu ? "● " : "⋮⋮ ") + item;
+            row.style.padding = "5px 8px";
+            row.style.margin = "3px 0";
+            row.style.borderRadius = "4px";
+            row.style.fontSize = "12.5px";
+            row.style.cursor = "grab";
+            row.style.background = item === selectedMenu ? "#1d4ed8" : "#1e293b";
+            row.style.color = "#f8fafc";
+            row.style.border = "1px solid #475569";
+
+            row.addEventListener("dragstart", () => {{
+              dragged = {{ grp, idx }};
+              row.style.opacity = "0.5";
+            }});
+            row.addEventListener("dragend", () => {{
+              row.style.opacity = "1";
+              dragged = null;
+            }});
+            row.addEventListener("dragover", (e) => {{
+              e.preventDefault();
+            }});
+            row.addEventListener("drop", (e) => {{
+              e.preventDefault();
+              e.stopPropagation();
+              if (!dragged) return;
+              const moving = state[dragged.grp].splice(dragged.idx, 1)[0];
+              const targetIdx = (dragged.grp === grp && dragged.idx < idx) ? idx : idx;
+              state[grp].splice(targetIdx, 0, moving);
+              dragged = null;
+              renderBoard();
+            }});
+
+            box.appendChild(row);
+          }});
+
+          container.appendChild(box);
+        }});
+      }}
+
+      document.getElementById("apply-dnd-btn").addEventListener("click", () => {{
+        const encoded = encodeURIComponent(JSON.stringify(state));
+        const parentUrl = new URL(window.parent.location.href);
+        parentUrl.searchParams.set("dnd_layout", encoded);
+        window.parent.location.href = parentUrl.toString();
+      }});
+
+      renderBoard();
+    </script>
+    """
+    components.html(html_code, height=560, scrolling=True)
 
 
 modules_dict, module_load_errors = load_modules()
@@ -266,6 +357,23 @@ if "menu_layout" not in st.session_state:
     st.session_state["menu_layout"] = _sync_layout_with_modules(_load_saved_layout(), available_menu_names)
 else:
     st.session_state["menu_layout"] = _sync_layout_with_modules(st.session_state["menu_layout"], available_menu_names)
+
+# 쿼리 파라미터로 전달된 드래그 결과 반영
+if "dnd_layout" in st.query_params:
+    try:
+        parsed_dnd = json.loads(st.query_params["dnd_layout"])
+        if isinstance(parsed_dnd, dict):
+            synced_dnd = _sync_layout_with_modules(parsed_dnd, available_menu_names)
+            st.session_state["menu_layout"] = synced_dnd
+            _save_layout(synced_dnd)
+    except Exception:
+        pass
+    finally:
+        try:
+            del st.query_params["dnd_layout"]
+        except Exception:
+            pass
+        st.rerun()
 
 ordered_all_menus = [
     m for grp in GROUP_NAMES for m in st.session_state["menu_layout"].get(grp, [])
@@ -278,50 +386,43 @@ with st.sidebar:
     st.markdown('<div class="sidebar-header">📊 시장 지표</div>', unsafe_allow_html=True)
 
     if available_menu_names:
-        edit_order_mode = st.toggle(
-            "↕️ 위치 변경 모드 (위/아래·구분 이동)",
-            value=False,
-            key="menu_order_edit_mode",
+        mode_tab = st.radio(
+            "메뉴 조작 방식",
+            options=["목록·버튼 이동", "드래그 재배치"],
+            index=0,
+            horizontal=True,
+            key="sidebar_menu_mode",
+            label_visibility="collapsed",
         )
 
-        if edit_order_mode:
-            col_rst1, col_rst2 = st.columns([1, 1])
-            with col_rst1:
-                if st.button("기본 순서 초기화", key="reset_menu_layout_btn", use_container_width=True):
-                    reset_layout = _sync_layout_with_modules(DEFAULT_GROUP_MENUS, available_menu_names)
-                    st.session_state["menu_layout"] = reset_layout
-                    _save_layout(reset_layout)
-                    st.rerun()
-            with col_rst2:
-                use_dnd = st.checkbox("드래그 모드", value=False, key="use_drag_sortables_chk")
+        if st.button("기본 순서 초기화", key="reset_menu_layout_btn", use_container_width=True):
+            reset_layout = _sync_layout_with_modules(DEFAULT_GROUP_MENUS, available_menu_names)
+            st.session_state["menu_layout"] = reset_layout
+            _save_layout(reset_layout)
+            st.rerun()
 
-            if use_dnd:
-                dnd_result = _try_render_sortables(st.session_state["menu_layout"])
-                if dnd_result is None:
-                    st.caption("💡 드래그 모드는 `pip install streamlit-sortables` 후 사용할 수 있습니다. 아래 버튼으로 바로 이동하세요.")
-                else:
-                    synced_dnd = _sync_layout_with_modules(dnd_result, available_menu_names)
-                    if synced_dnd != st.session_state["menu_layout"]:
-                        st.session_state["menu_layout"] = synced_dnd
-                        _save_layout(synced_dnd)
-                        st.rerun()
+        if mode_tab == "드래그 재배치":
+            _render_html5_drag_board(
+                st.session_state["menu_layout"],
+                st.session_state.get("selected_menu_name"),
+            )
+        else:
+            for grp in GROUP_NAMES:
+                st.markdown(f'<div class="menu-group-header">{grp}</div>', unsafe_allow_html=True)
+                grp_items = st.session_state["menu_layout"].get(grp, [])
+                if not grp_items:
+                    st.caption("등록된 메뉴가 없습니다.")
+                    continue
 
-        for grp in GROUP_NAMES:
-            st.markdown(f'<div class="menu-group-header">{grp}</div>', unsafe_allow_html=True)
-            grp_items = st.session_state["menu_layout"].get(grp, [])
-            if not grp_items:
-                st.caption("등록된 메뉴가 없습니다.")
-                continue
-
-            for idx, menu_name in enumerate(grp_items):
-                is_selected = st.session_state.get("selected_menu_name") == menu_name
-                if edit_order_mode:
-                    c_sel, c_up, c_dn, c_mv = st.columns([4.4, 0.85, 0.85, 1.3])
+                for idx, menu_name in enumerate(grp_items):
+                    is_selected = st.session_state.get("selected_menu_name") == menu_name
+                    c_sel, c_up, c_dn, c_mv = st.columns([4.3, 0.85, 0.85, 1.35])
                     with c_sel:
                         btn_label = f"● {menu_name}" if is_selected else f"○ {menu_name}"
                         if st.button(
                             btn_label,
                             key=f"pick_{grp}_{idx}_{menu_name}",
+                            type="primary" if is_selected else "secondary",
                             use_container_width=True,
                         ):
                             st.session_state["selected_menu_name"] = menu_name
@@ -352,16 +453,6 @@ with st.sidebar:
                             st.session_state["menu_layout"] = moved
                             _save_layout(moved)
                             st.rerun()
-                else:
-                    btn_label = f"● {menu_name}" if is_selected else f"○ {menu_name}"
-                    if st.button(
-                        btn_label,
-                        key=f"nav_{grp}_{idx}_{menu_name}",
-                        type="primary" if is_selected else "secondary",
-                        use_container_width=True,
-                    ):
-                        st.session_state["selected_menu_name"] = menu_name
-                        st.rerun()
     else:
         st.warning("modules 폴더에 등록할 프로그램 파일이 없습니다.")
 
