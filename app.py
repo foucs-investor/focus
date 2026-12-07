@@ -18,52 +18,64 @@ st.set_page_config(
 st.markdown(
     """
 <style>
+    /* 사이드바 내부 여백을 줄여 한 화면에 메뉴가 최대한 보이도록 구성 */
+    div[data-testid="stSidebar"] > div:first-child {
+        padding-top: 0.6rem !important;
+        padding-bottom: 0.6rem !important;
+    }
     .sidebar-header {
-        font-size: 1.15rem;
+        font-size: 1.05rem;
         font-weight: bold;
         color: #f8fafc;
-        margin-top: 6px;
-        margin-bottom: 10px;
+        margin-top: 0px;
+        margin-bottom: 6px;
     }
     .menu-group-title {
-        font-size: 0.96rem;
+        font-size: 0.84rem;
         font-weight: 700;
         color: #38bdf8;
-        margin-top: 2px;
-        margin-bottom: 8px;
+        margin-top: 0px;
+        margin-bottom: 3px;
         padding-left: 2px;
+        line-height: 1.15;
     }
     .future-menu-box {
-        border: 2px dashed #4B6B94;
+        border: 1.5px dashed #4B6B94;
         background-color: #132238;
-        border-radius: 10px;
-        padding: 14px;
+        border-radius: 8px;
+        padding: 8px 10px;
         text-align: center;
         color: #dbeafe;
         font-weight: bold;
-        margin-top: 20px;
+        margin-top: 8px;
+        font-size: 0.8rem;
+        line-height: 1.25;
     }
-    /* 사이드바 내 그룹 카드(st.container(border=True))를 첨부 이미지 스타일로 지정 */
+    /* 사이드바 내 그룹 카드(st.container(border=True)) 컴팩트 스타일 */
     div[data-testid="stSidebar"] div[data-testid="stVerticalBlockBorderWrapper"] {
         background-color: #070c16 !important;
         border: 1px solid #131f33 !important;
-        border-radius: 12px !important;
-        padding: 10px 10px 8px 10px !important;
-        margin-bottom: 12px !important;
+        border-radius: 9px !important;
+        padding: 5px 7px 4px 7px !important;
+        margin-bottom: 6px !important;
     }
-    /* 메뉴 버튼을 좌측 정렬 다크 행 스타일로 지정 */
+    div[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
+        gap: 0.16rem !important;
+    }
+    /* 메뉴 버튼을 조밀한 좌측 정렬 다크 행 스타일로 지정 */
     div[data-testid="stSidebar"] .stButton > button {
         justify-content: flex-start !important;
         text-align: left !important;
-        padding: 0.62rem 0.85rem !important;
-        min-height: 2.65rem !important;
-        line-height: 1.3 !important;
-        font-size: 0.92rem !important;
-        border-radius: 10px !important;
+        padding: 0.24rem 0.55rem !important;
+        min-height: 1.65rem !important;
+        height: auto !important;
+        line-height: 1.15 !important;
+        font-size: 0.8rem !important;
+        border-radius: 6px !important;
         background-color: #0a101d !important;
         color: #f8fafc !important;
         border: 1px solid #172236 !important;
-        margin-bottom: 4px !important;
+        margin-bottom: 0px !important;
     }
     div[data-testid="stSidebar"] .stButton > button:hover {
         border-color: #2563eb !important;
@@ -244,7 +256,7 @@ def _render_drag_editor_board(
 
     html_code = f"""
     <div id="edit-dnd-root" style="font-family: sans-serif; color: #f8fafc;">
-      <div style="font-size:11.5px; color:#94a3b8; margin-bottom:8px;">
+      <div style="font-size:11px; color:#94a3b8; margin-bottom:5px;">
         항목을 끌어다 놓은 뒤 아래 [저장 및 반영] 버튼을 누르세요.
       </div>
       <div id="edit-dnd-groups"></div>
@@ -283,16 +295,16 @@ def _render_drag_editor_board(
           const box = document.createElement("div");
           box.style.background = "#070c16";
           box.style.border = "1px solid #131f33";
-          box.style.borderRadius = "12px";
-          box.style.padding = "10px";
-          box.style.marginBottom = "12px";
+          box.style.borderRadius = "9px";
+          box.style.padding = "5px 7px";
+          box.style.marginBottom = "6px";
 
           const hdr = document.createElement("div");
           hdr.textContent = grp;
           hdr.style.fontWeight = "700";
-          hdr.style.fontSize = "14px";
+          hdr.style.fontSize = "12px";
           hdr.style.color = "#38bdf8";
-          hdr.style.marginBottom = "8px";
+          hdr.style.marginBottom = "3px";
           box.appendChild(hdr);
 
           box.addEventListener("dragover", (e) => {{
@@ -319,10 +331,11 @@ def _render_drag_editor_board(
             const row = document.createElement("div");
             row.draggable = true;
             row.textContent = (isSel ? "● " : "⋮⋮ ") + label;
-            row.style.padding = "9px 12px";
-            row.style.margin = "6px 0";
-            row.style.borderRadius = "10px";
-            row.style.fontSize = "13px";
+            row.style.padding = "4px 8px";
+            row.style.margin = "2px 0";
+            row.style.borderRadius = "6px";
+            row.style.fontSize = "11.5px";
+            row.style.lineHeight = "1.15";
             row.style.cursor = "grab";
             row.style.background = isSel ? "#071b40" : "#0a101d";
             row.style.color = "#f8fafc";
@@ -359,7 +372,7 @@ def _render_drag_editor_board(
       renderBoard();
     </script>
     """
-    components.html(html_code, height=560, scrolling=True)
+    components.html(html_code, height=520, scrolling=False)
 
 
 modules_dict, module_load_errors = load_modules()
@@ -463,8 +476,8 @@ with st.sidebar:
         """
     <div class="future-menu-box">
         💡 자동 모듈 로더 가동 중<br>
-        <span style="font-size:0.85rem; font-weight:normal; color:#cbd5e1;">
-            (modules 폴더에 .py 파일만 추가하면 앱 수정 없이 자동 반영됩니다)
+        <span style="font-size:0.75rem; font-weight:normal; color:#cbd5e1;">
+            (modules 폴더에 .py 파일만 추가하면 자동 반영)
         </span>
     </div>
     """,
