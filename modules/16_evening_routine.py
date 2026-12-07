@@ -84,7 +84,6 @@ SECTOR_KEYWORDS: list[tuple[str, list[str]]] = [
 
 
 def _build_fnguide_url(code: str) -> str:
-    """종목코드 기준 FnGuide 기업정보 URL 생성"""
     clean_code = "".join(ch for ch in str(code or "").strip().split(".")[0] if ch.isalnum())
     if clean_code.isdigit():
         clean_code = clean_code.zfill(6)
@@ -92,7 +91,6 @@ def _build_fnguide_url(code: str) -> str:
 
 
 def _build_google_news_url(name: str) -> str:
-    """기업명 기준 Google 뉴스 검색 URL 생성"""
     query_text = quote_plus(str(name or "").strip())
     return (
         f"https://www.google.com/search?q={query_text}"
@@ -110,7 +108,6 @@ def _format_recent_breakout_label(
     rs_val: float | None,
     rs_fmt: str = "+.1f",
 ) -> str:
-    """최근돌파: 돌파일자 / 최근4주 평균 거래량 대비 몇배 / RS 수치 포맷"""
     d_part = str(date_str or "").strip() or "-"
     v_val = float(vol_ratio_4w) if (vol_ratio_4w is not None and np.isfinite(vol_ratio_4w)) else 0.0
     v_part = f"{v_val:.1f}배"
@@ -122,7 +119,6 @@ def _format_recent_breakout_label(
 
 
 def _sanitize_filename_part(text: str) -> str:
-    """파일명에 사용할 수 없는 문자를 안전하게 치환"""
     cleaned = "".join(
         ch if ch.isalnum() or ch in {"_", "-"} or ("\uac00" <= ch <= "\ud7a3") else "_"
         for ch in (text or "").strip()
@@ -133,14 +129,12 @@ def _sanitize_filename_part(text: str) -> str:
 
 
 def _build_timeframe_pdf_filename(base_prefix: str, timeframe: str, file_date_str: str) -> str:
-    """선택 주기(일봉/주봉)와 오늘 날짜를 반영한 PDF 파일명 생성"""
     safe_prefix = _sanitize_filename_part(base_prefix)
     safe_tf = "일봉" if timeframe == "일봉" else "주봉"
     return f"{safe_prefix}_{safe_tf}_{file_date_str}.PDF"
 
 
 def _normalize_market_label(raw_market: str) -> str:
-    """시장 구분 문자열 정규화"""
     m = (raw_market or "").strip().upper()
     if "KOSDAQ GLOBAL" in m:
         return "KOSDAQ GLOBAL"
@@ -152,12 +146,10 @@ def _normalize_market_label(raw_market: str) -> str:
 
 
 def _is_kosdaq_market(market: str) -> bool:
-    """코스닥 여부 판별"""
     return "KOSDAQ" in (market or "").strip().upper() or (market or "").strip().upper() == "KQ"
 
 
 def _infer_sector(name: str, provided_sector: str | None) -> str:
-    """엑셀에 섹터 컬럼이 있으면 우선 사용하고, 없으면 종목명 키워드로 추정"""
     if provided_sector and str(provided_sector).strip() and str(provided_sector).strip().lower() not in {"nan", "none", "null"}:
         return str(provided_sector).strip()
     low = (name or "").lower()
@@ -168,10 +160,6 @@ def _infer_sector(name: str, provided_sector: str | None) -> str:
 
 
 def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
-    """
-    업로드된 엑셀(.xlsx / .xls)에서 종목코드, 종목명, 시장구분, 섹터 컬럼 추출
-    반환: (정규화된 DataFrame, 안내/오류 메시지)
-    """
     try:
         raw_df = pd.read_excel(BytesIO(file_bytes), dtype=str)
     except Exception as exc:
@@ -181,7 +169,6 @@ def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
         return pd.DataFrame(), "업로드된 엑셀 파일에 데이터가 없습니다."
 
     cols_map = {str(c).strip().lower(): c for c in raw_df.columns}
-
     code_col = next((cols_map[k] for k in ["종목코드", "코드", "code", "symbol", "ticker", "종목번호"] if k in cols_map), None)
     name_col = next((cols_map[k] for k in ["종목명", "기업명", "이름", "name", "company", "종목"] if k in cols_map), None)
     market_col = next((cols_map[k] for k in ["시장구분", "시장", "market", "소속시장", "거래소"] if k in cols_map), None)
@@ -235,7 +222,6 @@ def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_benchmarks_daily() -> tuple[pd.Series, pd.Series]:
-    """벤치마크(KOSPI ^KS11, KOSDAQ ^KQ11) 최근 약 4.5년 일봉 종가 조회"""
     end_dt = datetime.now(KST).replace(tzinfo=None)
     start_dt = end_dt - timedelta(days=365 * 4 + 200)
 
@@ -270,7 +256,6 @@ def _fetch_benchmarks_daily() -> tuple[pd.Series, pd.Series]:
 
 
 def _extract_close_and_volume(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
-    """DataFrame에서 Close와 Volume 시리즈를 대소문자 구분 없이 추출"""
     if df is None or df.empty:
         return pd.Series(dtype=float), pd.Series(dtype=float)
 
@@ -301,7 +286,6 @@ def _extract_close_and_volume(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
-    """개별 종목 최근 약 4.5년 일봉 종가 및 거래량 조회 (충분한 200일선 이력 및 거래량 보완 포함)"""
     end_dt = datetime.now(KST).replace(tzinfo=None)
     start_dt = end_dt - timedelta(days=365 * 4 + 200)
 
@@ -353,7 +337,6 @@ def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
     return pd.DataFrame({"Close": close_s, "Volume": vol_s})
 
 
-# --- 13_RS.py 로직 통합(주봉 30주선 / 일봉 200일선 / 최근 돌파 탐지 / PDF 생성) ---
 def _compute_mansfield_rs_13rs(s_weekly: pd.Series, bench_daily: pd.Series) -> tuple[pd.Series, pd.Series]:
     s_clean = pd.to_numeric(s_weekly, errors="coerce").ffill().bfill()
     if bench_daily is None or bench_daily.empty:
@@ -475,11 +458,6 @@ def _find_most_recent_breakout_13rs(
     vol_mult: float = 2.0,
     ref_4w_vol_series: pd.Series | None = None,
 ) -> dict:
-    """
-    주봉(30주선) 및 일봉(200일선) 공용 최근 돌파 시점 탐지:
-    직전 봉 종가 <= 이평선 & 현재 봉 종가 >= 이평선 상향 돌파 + 직전 N봉 평균 거래량 대비 vol_mult배 이상
-    돌파 시점의 날짜, 최근 4주 평균 거래량 대비 배수, RS 수치를 함께 반환
-    """
     n = len(s_series)
     ref_4w = ref_4w_vol_series if ref_4w_vol_series is not None else vol_series
 
@@ -641,7 +619,6 @@ def _prepare_daily_200ma_payload_13rs(
 
 
 def _enrich_item_with_13rs_payload(item: dict, ohlcv_df: pd.DataFrame, kospi_daily: pd.Series, kosdaq_daily: pd.Series) -> dict:
-    """13_RS.py 차트 및 PDF 출력에 필요한 주봉 거래량·최근 돌파·일봉 200일선 페이로드 보강"""
     s_daily_full, v_daily_full = _extract_close_and_volume(ohlcv_df)
     if s_daily_full.empty or len(s_daily_full) < 20:
         item.setdefault("weekly_vol", pd.Series(0.0, index=item["weekly_close"].index))
@@ -703,7 +680,6 @@ def _enrich_item_with_13rs_payload(item: dict, ohlcv_df: pd.DataFrame, kospi_dai
 
 
 def _render_company_header_13rs(item: dict, override_payload: dict | None = None) -> None:
-    """13_RS.py 상단 헤더 배너 렌더링 (주봉/일봉 모두 최근 돌파 일자·4주 거래량비·RS 표기)"""
     safe_name = item["name"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_mkt = item["market"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_bench = item["benchmark"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -760,7 +736,6 @@ def _render_company_header_13rs(item: dict, override_payload: dict | None = None
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
-    """직렬화된 단일 차트 데이터로부터 Plotly JSON 생성 (다운로드 클릭 시 재계산 방지)"""
     is_daily = bool(item_chart_dict.get("is_daily", False))
     dates = pd.to_datetime(item_chart_dict["dates"])
     s_close = pd.Series(item_chart_dict["closes"], index=dates, dtype=float)
@@ -1078,11 +1053,10 @@ def _fit_text_fontsize_to_axis_width(
     ax: plt.Axes,
     text_str: str,
     kr_prop: fm.FontProperties | None,
-    max_fontsize: float = 6.5,
-    min_fontsize: float = 3.2,
-    width_ratio: float = 0.90,
+    max_fontsize: float = 6.2,
+    min_fontsize: float = 2.8,
+    width_ratio: float = 0.88,
 ) -> float:
-    """차트(축) 가로 폭 안에 한 줄로 들어가도록 폰트 크기를 자동 축소하여 반환"""
     if not text_str:
         return max_fontsize
     fig.canvas.draw()
@@ -1091,7 +1065,7 @@ def _fit_text_fontsize_to_axis_width(
     target_px = max(12.0, float(ax_bbox.width) * width_ratio)
 
     chosen = min_fontsize
-    steps = 36
+    steps = 40
     for step_i in range(steps):
         cand = max_fontsize - (max_fontsize - min_fontsize) * (step_i / max(1, steps - 1))
         probe = fig.text(
@@ -1115,10 +1089,9 @@ def _shrink_artist_to_axis_width(
     ax: plt.Axes,
     artist_obj,
     initial_fontsize: float,
-    min_fontsize: float = 3.0,
-    width_ratio: float = 0.92,
+    min_fontsize: float = 2.6,
+    width_ratio: float = 0.90,
 ) -> None:
-    """실제 배치된 matplotlib 텍스트 아티스트의 렌더링 폭을 축 가로 길이 내에 맞춤"""
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     ax_bbox = ax.get_window_extent(renderer=renderer)
@@ -1127,18 +1100,19 @@ def _shrink_artist_to_axis_width(
     fs = float(initial_fontsize)
     artist_obj.set_fontsize(fs)
     fig.canvas.draw()
-    while fs > min_fontsize:
+    guard = 0
+    while fs > min_fontsize and guard < 40:
+        guard += 1
         t_bbox = artist_obj.get_window_extent(renderer=renderer)
         if float(t_bbox.width) <= max_px:
             break
-        fs = max(min_fontsize, round(fs - 0.2, 2))
+        fs = max(min_fontsize, round(fs - 0.25, 2))
         artist_obj.set_fontsize(fs)
         fig.canvas.draw()
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, report_title: str) -> bytes:
-    """13_RS.py 방식의 3단 차트(일봉/주봉 종가 & 이평선, 거래량 & 평균거래량, Mansfield RS) PDF 생성"""
     font_path = _find_korean_font_path_13rs()
     kr_prop = fm.FontProperties(fname=font_path) if font_path else None
     if font_path:
@@ -1157,9 +1131,9 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
 
         for page_idx in range(total_pages):
             batch = items_serializable[page_idx * per_page : (page_idx + 1) * per_page]
-            fig = plt.figure(figsize=(11.69, 7.0))
+            fig = plt.figure(figsize=(11.69, 7.1))
             fig.patch.set_facecolor("#ffffff")
-            outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.83, bottom=0.11)
+            outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.82, bottom=0.11)
 
             title_text = f"{report_title}  |  기준일: {run_date_str}  ({page_idx + 1}/{total_pages})"
             if kr_prop:
@@ -1230,13 +1204,15 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
                         0.84,
                         brk_badge_txt,
                         transform=ax_top.transAxes,
-                        fontsize=6.2,
+                        fontsize=5.8,
                         fontweight="bold",
                         color="#111827",
-                        bbox=dict(boxstyle="round,pad=0.20", facecolor="#fbbf24", edgecolor="#b45309", lw=0.8),
+                        bbox=dict(boxstyle="round,pad=0.18", facecolor="#fbbf24", edgecolor="#b45309", lw=0.8),
                     )
                     if kr_prop and brk_box:
                         brk_box.set_fontproperties(kr_prop)
+                    if brk_box:
+                        _shrink_artist_to_axis_width(fig, ax_top, brk_box, initial_fontsize=5.8, min_fontsize=3.2, width_ratio=0.72)
 
                 ma_str = f"{item['curr_ma']:,.0f}" if pd.notna(item.get("curr_ma", np.nan)) else "-"
                 mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item.get("curr_rs", np.nan)) else "-"
@@ -1246,58 +1222,61 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
                     f"{item['curr_price']:,.0f}원 | {ma_short} {item['dist_pct']:+.1f}% | RS {mrs_str}"
                 )
 
-                # 기업명(차트 제목) 위쪽에 FnGuide 및 구글검색 링크 표시 (클릭 가능한 PDF 링크 포함)
                 fnguide_url = _build_fnguide_url(item["code"])
                 google_url = _build_google_news_url(item["name"])
-                link_bar_txt = f"FnGuide ({item['code']})  |  구글검색 ({short_name})"
-                link_obj = ax_top.text(
+                fn_label = f"FnGuide ({item['code']})"
+                gg_label = f"구글검색 ({short_name})"
+
+                fn_obj = ax_top.text(
                     0.0,
-                    1.13,
-                    link_bar_txt,
+                    1.15,
+                    fn_label,
                     transform=ax_top.transAxes,
-                    fontsize=7.2,
+                    fontsize=6.8,
                     fontweight="bold",
                     color="#0284c7",
                     va="bottom",
                     ha="left",
                     url=fnguide_url,
                 )
-                if kr_prop and link_obj:
-                    link_obj.set_fontproperties(kr_prop)
+                if kr_prop and fn_obj:
+                    fn_obj.set_fontproperties(kr_prop)
 
                 fig.canvas.draw()
                 renderer = fig.canvas.get_renderer()
-                if link_obj:
-                    l_bbox = link_obj.get_window_extent(renderer=renderer)
-                    l_fig_bbox = l_bbox.transformed(fig.transFigure.inverted())
-                    mid_x = float(l_fig_bbox.x0 + l_fig_bbox.width * 0.5)
-                    g_obj = fig.text(
-                        mid_x,
-                        float(l_fig_bbox.y0),
-                        f"구글검색 ({short_name})",
-                        fontsize=7.2,
-                        fontweight="bold",
-                        color="#b45309",
-                        va="bottom",
-                        ha="left",
-                        alpha=0.01,
-                        url=google_url,
-                    )
-                    if kr_prop and g_obj:
-                        g_obj.set_fontproperties(kr_prop)
+                gg_x_axes = 0.28
+                if fn_obj:
+                    fn_bbox_disp = fn_obj.get_window_extent(renderer=renderer)
+                    fn_bbox_axes = fn_bbox_disp.transformed(ax_top.transAxes.inverted())
+                    gg_x_axes = float(fn_bbox_axes.x1) + 0.03
+
+                gg_obj = ax_top.text(
+                    gg_x_axes,
+                    1.15,
+                    gg_label,
+                    transform=ax_top.transAxes,
+                    fontsize=6.8,
+                    fontweight="bold",
+                    color="#b45309",
+                    va="bottom",
+                    ha="left",
+                    url=google_url,
+                )
+                if kr_prop and gg_obj:
+                    gg_obj.set_fontproperties(kr_prop)
 
                 if kr_prop:
-                    title_obj = ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left", fontproperties=kr_prop)
+                    title_obj = ax_top.set_title(sub_title, fontsize=7.4, fontweight="bold", pad=5, loc="left", fontproperties=kr_prop)
                 else:
-                    title_obj = ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left")
+                    title_obj = ax_top.set_title(sub_title, fontsize=7.4, fontweight="bold", pad=5, loc="left")
                 if title_obj:
-                    _shrink_artist_to_axis_width(fig, ax_top, title_obj, initial_fontsize=7.6, min_fontsize=5.2, width_ratio=0.96)
+                    _shrink_artist_to_axis_width(fig, ax_top, title_obj, initial_fontsize=7.4, min_fontsize=4.5, width_ratio=0.92)
 
                 ax_top.tick_params(axis="x", labelbottom=False)
                 ax_top.tick_params(axis="y", labelsize=7)
                 ax_top.grid(True, linestyle="--", alpha=0.3)
 
-                leg = ax_top.legend(loc="upper right", fontsize=6.5, frameon=True)
+                leg = ax_top.legend(loc="upper right", fontsize=6.2, frameon=True)
                 if kr_prop and leg:
                     for txt in leg.get_texts():
                         txt.set_fontproperties(kr_prop)
@@ -1349,9 +1328,9 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
                     ax=ax_bot,
                     text_str=foot_txt,
                     kr_prop=kr_prop,
-                    max_fontsize=6.5,
-                    min_fontsize=3.0,
-                    width_ratio=0.90,
+                    max_fontsize=6.2,
+                    min_fontsize=2.6,
+                    width_ratio=0.88,
                 )
                 foot_obj = ax_bot.text(
                     0.0,
@@ -1369,8 +1348,8 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
                         ax=ax_bot,
                         artist_obj=foot_obj,
                         initial_fontsize=fitted_fs,
-                        min_fontsize=2.8,
-                        width_ratio=0.94,
+                        min_fontsize=2.4,
+                        width_ratio=0.90,
                     )
 
             pdf.savefig(fig, dpi=150)
