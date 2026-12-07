@@ -404,29 +404,29 @@ def _build_fnguide_url(code: str) -> str:
 
 
 def _build_google_search_url(code: str, name: str = "") -> str:
-    clean_code = (code or "").strip()
     clean_name = (name or "").strip()
-    query_text = f"{clean_name} {clean_code}".strip() if clean_name else clean_code
+    clean_code = (code or "").strip()
+    query_text = clean_name if clean_name else clean_code
     return GOOGLE_SEARCH_URL_TEMPLATE.format(query=quote_plus(query_text))
 
 
 def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
     """
     2단 병합 헤더 구조로 엑셀 파일 생성 (화면에 표시된 갯수만큼만 출력)
-    업종(3열)과 시가총액(억원)(5열) 사이에 FnGuide(4열) 링크 열 추가
+    업종(3열)과 시가총액(억원)(6열) 사이에 FnGuide(4열), 구글검색(5열) 링크 열 추가
     """
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "투자자별_순매수상위" if mode == "순매수상위" else "투자자별_매수상위"
-    ws.freeze_panes = "F3"
+    ws.freeze_panes = "G3"
 
     mcap_rank_group = "시가총액 대비 매수 순위" if mode == "매수상위" else "시가총액 대비 순매수 순위"
     amt_rank_group = "매수대금 순위" if mode == "매수상위" else "순매수대금 순위"
 
     group_specs = [
-        (1, 5, "종목 기본정보", "164E63"),
-        (6, 11, mcap_rank_group, "0F766E"),
-        (12, 17, amt_rank_group, "15803D"),
+        (1, 6, "종목 기본정보", "164E63"),
+        (7, 12, mcap_rank_group, "0F766E"),
+        (13, 18, amt_rank_group, "15803D"),
     ]
     thin_side = Side(border_style="thin", color="CBD5E1")
     med_divider = Side(border_style="medium", color="475569")
@@ -444,39 +444,39 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
             cell.font = font
             cell.alignment = Alignment(horizontal="center", vertical="center")
             cell.border = Border(
-                left=med_divider if c_idx in {6, 12} else thin_side,
+                left=med_divider if c_idx in {7, 13} else thin_side,
                 right=thin_side,
                 top=thin_side,
                 bottom=thin_side,
             )
 
-    # 기존 df 컬럼(16개): [코드, 종목명, 업종, 시가총액(억원), 순위 6개, 순위 6개]
-    # 변경 후 헤더(17개): [코드, 종목명, 업종, FnGuide, 시가총액(억원), 순위 6개, 순위 6개]
     orig_sub_headers = [col_tuple[1] for col_tuple in df.columns]
     sub_headers = [
         orig_sub_headers[0],
         orig_sub_headers[1],
         orig_sub_headers[2],
         "FnGuide",
+        "구글검색",
         *orig_sub_headers[3:],
     ]
 
     ws.row_dimensions[2].height = 22
     for c_idx, h_text in enumerate(sub_headers, start=1):
         cell = ws.cell(row=2, column=c_idx, value=h_text)
-        bg_hex = "1E293B" if c_idx <= 11 else "1D4ED8"
+        bg_hex = "1E293B" if c_idx <= 12 else "1D4ED8"
         cell.fill = PatternFill(start_color=bg_hex, end_color=bg_hex, fill_type="solid")
         cell.font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
         cell.alignment = Alignment(horizontal="center", vertical="center")
         cell.border = Border(
-            left=med_divider if c_idx in {6, 12} else thin_side,
+            left=med_divider if c_idx in {7, 13} else thin_side,
             right=thin_side,
             top=thin_side,
             bottom=med_divider,
         )
 
     body_font = Font(name="맑은 고딕", size=10, color="111827")
-    link_font = Font(name="맑은 고딕", size=10, bold=True, color="0369A1", underline="single")
+    fnguide_link_font = Font(name="맑은 고딕", size=10, bold=True, color="0369A1", underline="single")
+    google_link_font = Font(name="맑은 고딕", size=10, bold=True, color="047857", underline="single")
     top_rank_fill = PatternFill(start_color="FEF9C3", end_color="FEF9C3", fill_type="solid")
     top_rank_font = Font(name="맑은 고딕", size=10, bold=True, color="B91C1C")
     zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
@@ -484,13 +484,19 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
     for r_offset, row_vals in enumerate(df.itertuples(index=False), start=3):
         ws.row_dimensions[r_offset].height = 20
         code_val = str(row_vals[0] or "").strip()
+        name_val = str(row_vals[1] or "").strip()
         fnguide_url = _build_fnguide_url(code_val)
+        google_url = _build_google_search_url(code_val, name_val)
+
+        fnguide_label = f"FnGuide-{name_val}" if name_val else "FnGuide"
+        google_label = f"{name_val}-구글검색" if name_val else "구글검색"
 
         expanded_vals = [
             row_vals[0],
             row_vals[1],
             row_vals[2],
-            "FnGuide",
+            fnguide_label,
+            google_label,
             *row_vals[3:],
         ]
 
@@ -501,7 +507,7 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
                 cell.fill = zebra_fill
 
             cell.border = Border(
-                left=med_divider if c_idx in {6, 12} else thin_side,
+                left=med_divider if c_idx in {7, 13} else thin_side,
                 right=thin_side,
                 top=thin_side,
                 bottom=thin_side,
@@ -513,11 +519,16 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
             elif c_idx in {2, 3}:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
             elif c_idx == 4:
-                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.alignment = Alignment(horizontal="left", vertical="center")
                 if code_val:
                     cell.hyperlink = fnguide_url
-                    cell.font = link_font
+                    cell.font = fnguide_link_font
             elif c_idx == 5:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+                if name_val or code_val:
+                    cell.hyperlink = google_url
+                    cell.font = google_link_font
+            elif c_idx == 6:
                 cell.alignment = Alignment(horizontal="right", vertical="center")
                 cell.number_format = "#,##0"
             else:
@@ -527,7 +538,7 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
                     cell.fill = top_rank_fill
                     cell.font = top_rank_font
 
-    col_widths = {1: 12, 2: 20, 3: 18, 4: 12, 5: 15}
+    col_widths = {1: 12, 2: 20, 3: 18, 4: 22, 5: 22, 6: 15}
     for c_idx in range(1, len(sub_headers) + 1):
         col_letter = get_column_letter(c_idx)
         ws.column_dimensions[col_letter].width = col_widths.get(c_idx, 11)
@@ -971,11 +982,11 @@ def _render_company_header(item: dict) -> None:
         f'<a href="{google_url}" target="_blank" rel="noopener noreferrer" style="'
         f"color:#a7f3d0;background-color:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.45);"
         f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">'
-        f"구글검색 ↗</a>"
+        f"{safe_name}-구글검색 ↗</a>"
         f'<a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" style="'
         f"color:#38bdf8;background-color:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);"
         f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">'
-        f"FnGuide ↗</a>"
+        f"FnGuide-{safe_name} ↗</a>"
         f"{breakout_badge}</div>"
         f'<span style="background-color:{stage_color};color:#ffffff;padding:2px 10px;'
         f'border-radius:12px;font-size:12px;font-weight:700;flex-shrink:0;margin-left:8px;">'
@@ -1506,7 +1517,7 @@ def _generate_pdf_bytes(
                 g_link_obj = ax_top.text(
                     0.0,
                     1.03,
-                    "[구글검색]",
+                    f"[{name_str}-구글검색]",
                     transform=ax_top.transAxes,
                     fontsize=7.3,
                     fontweight="bold",
@@ -1515,9 +1526,9 @@ def _generate_pdf_bytes(
                     ha="left",
                 )
                 f_link_obj = ax_top.text(
-                    0.15,
+                    0.26,
                     1.03,
-                    "[FnGuide]",
+                    f"[FnGuide-{name_str}]",
                     transform=ax_top.transAxes,
                     fontsize=7.3,
                     fontweight="bold",
@@ -1889,9 +1900,32 @@ def render():
             key="download_top_buys_today_xlsx",
         )
 
-    display_df = sliced_result_df.copy()
-    display_df[("종목 기본정보", "시가총액(억원)")] = display_df[("종목 기본정보", "시가총액(억원)")].map(lambda x: f"{x:,}")
-    st.dataframe(display_df, use_container_width=True, height=520)
+    codes_col = sliced_result_df[("종목 기본정보", "종목코드")].astype(str)
+    names_col = sliced_result_df[("종목 기본정보", "종목명")].astype(str)
+    fnguide_urls = [_build_fnguide_url(c) for c in codes_col]
+    google_urls = [_build_google_search_url(c, n) for c, n in zip(codes_col, names_col)]
+
+    display_df = pd.DataFrame(index=sliced_result_df.index)
+    display_df[("종목 기본정보", "종목코드")] = sliced_result_df[("종목 기본정보", "종목코드")]
+    display_df[("종목 기본정보", "종목명")] = sliced_result_df[("종목 기본정보", "종목명")]
+    display_df[("종목 기본정보", "업종")] = sliced_result_df[("종목 기본정보", "업종")]
+    display_df[("종목 기본정보", "FnGuide")] = fnguide_urls
+    display_df[("종목 기본정보", "구글검색")] = google_urls
+    display_df[("종목 기본정보", "시가총액(억원)")] = sliced_result_df[("종목 기본정보", "시가총액(억원)")].map(
+        lambda x: f"{x:,}"
+    )
+    for col_tuple in sliced_result_df.columns[4:]:
+        display_df[col_tuple] = sliced_result_df[col_tuple]
+
+    st.dataframe(
+        display_df,
+        use_container_width=True,
+        height=520,
+        column_config={
+            ("종목 기본정보", "FnGuide"): st.column_config.LinkColumn("FnGuide"),
+            ("종목 기본정보", "구글검색"): st.column_config.LinkColumn("구글검색"),
+        },
+    )
 
     # ==========================================================================
     # 하단: 버튼 클릭 시에만 작동하는 13_RS.py 기준 차트 및 PDF 생성/다운로드
