@@ -31,8 +31,8 @@ STAGE_4 = "4단계 (하락 국면)"
 STAGE_NA = "데이터 부족"
 
 STAGE_SORT_ORDER: dict[str, int] = {
-    STAGE_1: 1,
-    STAGE_2: 2,
+    STAGE_2: 1,
+    STAGE_1: 2,
     STAGE_3: 3,
     STAGE_4: 4,
     STAGE_NA: 99,
@@ -94,13 +94,23 @@ def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
         return pd.DataFrame(), "업로드된 엑셀 파일에 데이터가 없습니다."
 
     cols_map = {str(c).strip().lower(): c for c in raw_df.columns}
-    code_col = next((cols_map[k] for k in ["종목코드", "코드", "code", "symbol", "ticker", "종목번호"] if k in cols_map), None)
-    name_col = next((cols_map[k] for k in ["종목명", "기업명", "이름", "name", "company", "종목"] if k in cols_map), None)
-    market_col = next((cols_map[k] for k in ["시장구분", "시장", "market", "소속시장", "거래소"] if k in cols_map), None)
+    code_col = next(
+        (cols_map[k] for k in ["종목코드", "코드", "code", "symbol", "ticker", "종목번호"] if k in cols_map),
+        None,
+    )
+    name_col = next(
+        (cols_map[k] for k in ["종목명", "기업명", "이름", "name", "company", "종목"] if k in cols_map),
+        None,
+    )
+    market_col = next(
+        (cols_map[k] for k in ["시장구분", "시장", "market", "소속시장", "거래소"] if k in cols_map),
+        None,
+    )
 
     records: list[dict] = []
     seen_codes: set[str] = set()
 
+    # 1) 헤더 기반 파싱
     if code_col is not None or name_col is not None:
         for _, row in raw_df.iterrows():
             raw_code = str(row[code_col]).strip() if code_col is not None else ""
@@ -123,24 +133,31 @@ def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
             name = raw_name if raw_name and raw_name.lower() not in {"", "nan", "none"} else code
             market = _normalize_market_label(str(row[market_col]).strip()) if market_col is not None else "KOSPI"
             records.append({"code": code, "name": name, "market": market})
-    else:
+
+    # 2) 헤더가 없거나 A열=코드, B열=종목명 구조인 경우 재시도
+    if not records:
         try:
-            df_no_hdr = pd.read_excel(BytesIO(file_bytes), header=None, dtype=str).iloc[1:, :2].dropna()
-            for _, row in df_no_hdr.iterrows():
-                digits = "".join(ch for ch in str(row.iloc[0]).strip().split(".")[0] if ch.isalnum())
-                if not digits:
+            df_no_hdr = pd.read_excel(BytesIO(file_bytes), header=None, dtype=str)
+            for idx_r in range(len(df_no_hdr)):
+                row = df_no_hdr.iloc[idx_r]
+                if len(row) < 1:
                     continue
-                code = digits.zfill(6) if digits.isdigit() else digits[:6].upper()
+                raw_c = str(row.iloc[0]).strip()
+                digits = "".join(ch for ch in raw_c.split(".")[0] if ch.isalnum())
+                if not digits or not digits.isdigit():
+                    continue
+                code = digits.zfill(6)
                 if code in seen_codes:
                     continue
                 seen_codes.add(code)
-                name = str(row.iloc[1]).strip() or code
+                raw_n = str(row.iloc[1]).strip() if len(row) >= 2 else ""
+                name = raw_n if raw_n and raw_n.lower() not in {"", "nan", "none"} else code
                 records.append({"code": code, "name": name, "market": "KOSPI"})
         except Exception as exc:
             return pd.DataFrame(), f"엑셀 컬럼 파싱 실패: {exc}"
 
     if not records:
-        return pd.DataFrame(), "유효한 6자리 종목코드를 찾지 못했습니다."
+        return pd.DataFrame(), "유효한 6자리 종목코드를 찾지 못했습니다. (A열: 종목코드, B열: 종목명 확인)"
 
     return pd.DataFrame(records), None
 
@@ -186,7 +203,9 @@ def _fetch_benchmarks_daily() -> tuple[pd.Series, pd.Series]:
         except Exception:
             pass
         try:
-            df_y = yf.download(yf_sym, start=start_dt, end=end_dt + timedelta(days=1), auto_adjust=True, progress=False)
+            df_y = yf.download(
+                yf_sym, start=start_dt, end=end_dt + timedelta(days=1), auto_adjust=True, progress=False
+            )
             df_c = _extract_ohlcv(df_y)
             if not df_c.empty:
                 return df_c["Close"]
@@ -210,7 +229,7 @@ def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
         pass
 
     has_vol = (not df_out.empty) and (float(df_out["Volume"].sum()) > 0.0)
-    if len(df_out) < 200 or not has_vol:
+    if len(df_out) < 120 or not has_vol:
         suffixes = [".KQ", ".KS"] if _is_kosdaq_market(market) else [".KS", ".KQ"]
         for sfx in suffixes:
             try:
@@ -228,7 +247,7 @@ def _fetch_stock_daily_ohlcv(code: str, market: str) -> pd.DataFrame:
                     elif not has_vol and float(df_y["Volume"].sum()) > 0.0:
                         df_out["Volume"] = df_y["Volume"].reindex(df_out.index).fillna(0.0)
                         has_vol = True
-                    if len(df_out) >= 200 and has_vol:
+                    if len(df_out) >= 120 and has_vol:
                         break
             except Exception:
                 continue
@@ -356,48 +375,67 @@ def _find_most_recent_breakout(
     }
 
 
-def detect_cup_with_handle_geometry(s_daily_full: pd.Series) -> dict | None:
-    """컵 위드 핸들(Cup with Handle) 패턴 감지 및 Cup 곡선 / Handle 하락 채널 좌표 산출"""
-    if s_daily_full is None or len(s_daily_full) < 200:
+def detect_cup_with_handle_geometry(s_daily_full: pd.Series, strict_mode: bool = False) -> dict | None:
+    """
+    컵 위드 핸들(Cup with Handle) 패턴 감지 및 Cup 곡선 / Handle 하락 채널 좌표 산출.
+    strict_mode=False(기본값)에서는 현실적인 베이스 조정/핸들 범위를 허용해 누락을 방지합니다.
+    """
+    if s_daily_full is None or len(s_daily_full) < 80:
         return None
 
-    df = s_daily_full.iloc[-200:].copy()
-    ma200_s = s_daily_full.rolling(window=200, min_periods=50).mean().reindex(df.index)
+    lookback = min(220, len(s_daily_full))
+    df = s_daily_full.iloc[-lookback:].copy()
+    ma200_s = s_daily_full.rolling(window=200, min_periods=min(50, len(s_daily_full) // 2)).mean().reindex(df.index)
     curr_px = float(df.iloc[-1])
     curr_ma200 = float(ma200_s.iloc[-1]) if pd.notna(ma200_s.iloc[-1]) else np.nan
-    if not np.isfinite(curr_ma200) or curr_px < curr_ma200:
-        return None
+
+    # 엄격 모드일 때만 200일선 위 강제, 기본 모드에서는 200일선 -5% 이내 베이스 형성까지 허용
+    if np.isfinite(curr_ma200) and curr_ma200 > 0:
+        min_ratio = 1.00 if strict_mode else 0.95
+        if curr_px < curr_ma200 * min_ratio:
+            return None
 
     n = len(df)
-    first_half = df.iloc[: int(n * 0.6)]
-    if first_half.empty:
+    first_part = df.iloc[: int(n * 0.65)]
+    if len(first_part) < 10:
         return None
 
-    left_rim_idx = first_half.idxmax()
-    left_rim_px = float(first_half.loc[left_rim_idx])
+    left_rim_idx = first_part.idxmax()
+    left_rim_px = float(first_part.loc[left_rim_idx])
 
     after_left = df.loc[left_rim_idx:]
-    if len(after_left) < 30:
+    if len(after_left) < 20:
         return None
 
-    cup_bottom_idx = after_left.idxmin()
-    cup_bottom_px = float(after_left.loc[cup_bottom_idx])
+    # 핸들 구간(최근 5~25일)을 제외한 앞쪽에서 컵 바닥 탐색
+    handle_len = min(25, max(7, len(after_left) // 5))
+    cup_search_area = after_left.iloc[:-handle_len] if len(after_left) > handle_len + 10 else after_left.iloc[:-5]
+    if len(cup_search_area) < 10:
+        return None
+
+    cup_bottom_idx = cup_search_area.idxmin()
+    cup_bottom_px = float(cup_search_area.loc[cup_bottom_idx])
     cup_depth = (left_rim_px - cup_bottom_px) / left_rim_px if left_rim_px > 0 else 0.0
-    if not (0.10 <= cup_depth <= 0.45):
+
+    min_depth, max_depth = (0.10, 0.45) if strict_mode else (0.06, 0.55)
+    if not (min_depth <= cup_depth <= max_depth):
         return None
 
-    after_bottom = df.loc[cup_bottom_idx:]
-    if len(after_bottom) < 15:
+    after_bottom = cup_search_area.loc[cup_bottom_idx:]
+    if len(after_bottom) < 5:
         return None
 
     right_rim_idx = after_bottom.idxmax()
     right_rim_px = float(after_bottom.loc[right_rim_idx])
-    if not (0.85 * left_rim_px <= right_rim_px <= 1.08 * left_rim_px):
+
+    low_rim_mult, high_rim_mult = (0.85, 1.08) if strict_mode else (0.78, 1.15)
+    if not (low_rim_mult * left_rim_px <= right_rim_px <= high_rim_mult * left_rim_px):
         return None
 
-    handle_len = min(25, max(8, len(df) // 8))
-    handle_df = df.iloc[-handle_len:]
-    if len(handle_df) < 5:
+    handle_df = df.loc[right_rim_idx:]
+    if len(handle_df) < 4:
+        handle_df = df.iloc[-handle_len:]
+    if len(handle_df) < 4:
         return None
 
     handle_start_idx = handle_df.index[0]
@@ -405,12 +443,15 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series) -> dict | None:
     handle_high = float(handle_df.max())
     handle_low = float(handle_df.min())
     handle_drop = (handle_high - handle_low) / handle_high if handle_high > 0 else 0.0
-    if not (0.02 <= handle_drop <= 0.16):
+
+    min_h_drop, max_h_drop = (0.02, 0.16) if strict_mode else (0.005, 0.25)
+    if not (min_h_drop <= handle_drop <= max_h_drop):
         return None
 
-    if curr_px < handle_low * 0.95:
+    if curr_px < handle_low * 0.94:
         return None
 
+    # Cup 하단 부드러운 포물선 곡선 생성
     cup_sub = df.loc[left_rim_idx:right_rim_idx]
     if len(cup_sub) >= 5:
         t_cup = np.linspace(-1.0, 1.0, len(cup_sub))
@@ -428,6 +469,7 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series) -> dict | None:
         ]
         cup_curve_prices = [left_rim_px, cup_bottom_px, right_rim_px]
 
+    # Handle 상·하단 하락 채널 라인 생성
     h_vals = handle_df.to_numpy(dtype=float)
     x_num = np.arange(len(h_vals), dtype=float)
     slope_raw = float(np.polyfit(x_num, h_vals, 1)[0]) if len(h_vals) >= 2 else 0.0
@@ -442,6 +484,7 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series) -> dict | None:
     h_end_str = pd.Timestamp(handle_end_idx).strftime("%Y-%m-%d")
 
     return {
+        "is_cwh_match": True,
         "left_rim_date": pd.Timestamp(left_rim_idx).strftime("%Y-%m-%d"),
         "left_rim_price": left_rim_px,
         "cup_bottom_date": pd.Timestamp(cup_bottom_idx).strftime("%Y-%m-%d"),
@@ -468,20 +511,24 @@ def detect_cup_with_handle_geometry(s_daily_full: pd.Series) -> dict | None:
     }
 
 
-def _analyze_cwh_stock(
-    code: str, name: str, market: str, ohlcv_df: pd.DataFrame, kospi_daily: pd.Series, kosdaq_daily: pd.Series
+def _analyze_stock_item(
+    code: str,
+    name: str,
+    market: str,
+    ohlcv_df: pd.DataFrame,
+    kospi_daily: pd.Series,
+    kosdaq_daily: pd.Series,
+    strict_mode: bool = False,
 ) -> dict | None:
-    if ohlcv_df is None or len(ohlcv_df) < 200:
+    if ohlcv_df is None or len(ohlcv_df) < 60:
         return None
 
     s_full = pd.to_numeric(ohlcv_df["Close"], errors="coerce").dropna()
     v_full = pd.to_numeric(ohlcv_df["Volume"], errors="coerce").reindex(s_full.index).fillna(0.0)
-    if len(s_full) < 200:
+    if len(s_full) < 60:
         return None
 
-    cwh_info = detect_cup_with_handle_geometry(s_full)
-    if cwh_info is None:
-        return None
+    cwh_info = detect_cup_with_handle_geometry(s_full, strict_mode=strict_mode)
 
     use_kosdaq = _is_kosdaq_market(market)
     bench_daily = kosdaq_daily if use_kosdaq else kospi_daily
@@ -495,7 +542,7 @@ def _analyze_cwh_stock(
 
     cutoff = s_full.index.max() - pd.DateOffset(years=2)
     mask_2y = s_full.index >= cutoff
-    if mask_2y.sum() < 60:
+    if mask_2y.sum() < 40:
         mask_2y = pd.Series(True, index=s_full.index)
 
     s_view = s_full.loc[mask_2y]
@@ -520,6 +567,7 @@ def _analyze_cwh_stock(
         "name": name,
         "market": market,
         "benchmark": bench_label,
+        "is_cwh_match": bool(cwh_info is not None),
         "stage": curr_stage,
         "stage_order": STAGE_SORT_ORDER.get(curr_stage, 99),
         "stage_color": STAGE_VISUAL_STYLE.get(curr_stage, STAGE_VISUAL_STYLE[STAGE_NA])["line"],
@@ -531,7 +579,7 @@ def _analyze_cwh_stock(
         "latest_breakout_date_str": brk["latest_breakout_date"],
         "latest_breakout_price": brk["latest_breakout_price"],
         "vol_ratio": float(brk["vol_ratio"]),
-        "cwh_info": cwh_info,
+        "cwh_info": cwh_info or {},
         "dates": [d.strftime("%Y-%m-%d") for d in s_view.index],
         "closes": s_view.tolist(),
         "vols": v_view.tolist(),
@@ -771,11 +819,14 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
     )
 
     ma_str = f"{item['curr_ma']:,.0f}" if pd.notna(item.get("curr_ma", np.nan)) else "-"
+    cwh_tag = (
+        f"Cup {cwh.get('cup_depth_pct', 0):.1f}% / Handle {cwh.get('handle_drop_pct', 0):.1f}%"
+        if item.get("is_cwh_match")
+        else "CWH 미충족(참고용)"
+    )
     footer_summary = (
         f"시장: {item['market']} (vs {bench_label}) | 현재가: {item['curr_price']:,.0f}원 | "
-        f"200일선: {ma_str}원 ({item['dist_pct']:+.2f}%) | "
-        f"Cup 깊이: {cwh.get('cup_depth_pct', 0):.1f}% | Handle 조정: {cwh.get('handle_drop_pct', 0):.1f}% | "
-        f"Mansfield RS: {item['curr_rs']:+.2f}%"
+        f"200일선: {ma_str}원 ({item['dist_pct']:+.2f}%) | {cwh_tag} | Mansfield RS: {item['curr_rs']:+.2f}%"
     )
     fig.add_annotation(
         x=0.0,
@@ -789,9 +840,10 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
         font=dict(size=11, color="#94a3b8"),
     )
 
+    badge = "Cup with Handle" if item.get("is_cwh_match") else "일반 차트(참고)"
     fig.update_layout(
         title=dict(
-            text=f"<b>{item['name']}</b> ({item['code']}) · Cup with Handle · 일봉 (200일선)",
+            text=f"<b>{item['name']}</b> ({item['code']}) · {badge} · 일봉 (200일선)",
             font=dict(size=15, color="#f8fafc"),
             x=0.02,
             y=0.97,
@@ -800,13 +852,48 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
         plot_bgcolor="#0f172a",
         height=540,
         margin=dict(l=55, r=20, t=68, b=86),
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=10, color="#e2e8f0")),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.01,
+            xanchor="right",
+            x=1.0,
+            font=dict(size=10, color="#e2e8f0"),
+        ),
         xaxis=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
         xaxis2=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
-        xaxis3=dict(tickformat="%Y-%m-%d", tickangle=-30, showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
-        yaxis=dict(title=dict(text="가격 (원)", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", tickfont=dict(color="#cbd5e1", size=10)),
-        yaxis2=dict(title=dict(text="거래량", font=dict(size=10, color="#94a3b8")), showgrid=True, gridcolor="#1e293b", tickformat=",", rangemode="tozero", tickfont=dict(color="#cbd5e1", size=9.5)),
-        yaxis3=dict(title=dict(text="Mansfield RS (%)", font=dict(size=10, color="#facc15")), showgrid=True, gridcolor="#1e293b", ticksuffix="%", tickformat=".1f", autorange=False, range=[mrs_y_min, mrs_y_max], tickfont=dict(color="#facc15", size=9.5)),
+        xaxis3=dict(
+            tickformat="%Y-%m-%d",
+            tickangle=-30,
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickfont=dict(color="#cbd5e1", size=10),
+        ),
+        yaxis=dict(
+            title=dict(text="가격 (원)", font=dict(size=10, color="#94a3b8")),
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickformat=",",
+            tickfont=dict(color="#cbd5e1", size=10),
+        ),
+        yaxis2=dict(
+            title=dict(text="거래량", font=dict(size=10, color="#94a3b8")),
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickformat=",",
+            rangemode="tozero",
+            tickfont=dict(color="#cbd5e1", size=9.5),
+        ),
+        yaxis3=dict(
+            title=dict(text="Mansfield RS (%)", font=dict(size=10, color="#facc15")),
+            showgrid=True,
+            gridcolor="#1e293b",
+            ticksuffix="%",
+            tickformat=".1f",
+            autorange=False,
+            range=[mrs_y_min, mrs_y_max],
+            tickfont=dict(color="#facc15", size=9.5),
+        ),
     )
     return pio.to_json(fig)
 
@@ -833,8 +920,16 @@ def _find_korean_font_path() -> str | None:
 
     if sys.platform.startswith("linux"):
         try:
-            subprocess.run(["apt-get", "update", "-qq"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-            subprocess.run(["apt-get", "install", "-y", "-qq", "fonts-nanum"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
+            subprocess.run(
+                ["apt-get", "update", "-qq"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20
+            )
+            subprocess.run(
+                ["apt-get", "install", "-y", "-qq", "fonts-nanum"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=40,
+            )
             for p in fm.findSystemFonts(fontpaths=["/usr/share/fonts"], fontext="ttf"):
                 if "nanum" in Path(p).name.lower():
                     return p
@@ -892,7 +987,11 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
                 vol_ma = np.array(it["vol_ma"], dtype=float)
                 ma_vals = np.array(it["ma"], dtype=float)
                 stages = it["stages"]
-                mrs_vals = pd.Series(it["rs"], dtype=float).interpolate(method="linear", limit_direction="both").to_numpy(dtype=float)
+                mrs_vals = (
+                    pd.Series(it["rs"], dtype=float)
+                    .interpolate(method="linear", limit_direction="both")
+                    .to_numpy(dtype=float)
+                )
                 cwh = it.get("cwh_info") or {}
                 bench_label = it.get("benchmark", "KOSPI")
 
@@ -982,10 +1081,12 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
                 ax_bot.tick_params(axis="y", labelsize=6.5)
                 ax_bot.grid(True, linestyle="--", alpha=0.25)
 
-                foot_txt = (
-                    f"{it['market']}(일봉 · vs {bench_label}) | "
+                cwh_txt = (
                     f"Cup {cwh.get('cup_depth_pct', 0):.1f}% | Handle {cwh.get('handle_drop_pct', 0):.1f}%"
+                    if it.get("is_cwh_match")
+                    else "CWH 미충족(참고)"
                 )
+                foot_txt = f"{it['market']}(일봉 · vs {bench_label}) | {cwh_txt}"
                 f_obj = ax_bot.text(0.0, -0.46, foot_txt, transform=ax_bot.transAxes, fontsize=6.8, color="#475569")
                 if kr_prop and f_obj:
                     f_obj.set_fontproperties(kr_prop)
@@ -1028,68 +1129,111 @@ def render():
     st.markdown("---")
     st.subheader("2. 컵 위드 핸들 패턴 분석 및 PDF 생성")
 
+    col_opt1, col_opt2 = st.columns([1.2, 1.8])
+    with col_opt1:
+        filter_mode = st.radio(
+            "패턴 필터 기준",
+            options=["CWH 후보 + 전체 차트 포함", "CWH 패턴 부합 종목만"],
+            index=0,
+            horizontal=False,
+            key="cwh_filter_mode",
+        )
+    with col_opt2:
+        strict_mode = st.checkbox("엄격한 윌리엄 오닐 기준 적용 (200일선 위 · 컵 깊이 10~45%)", value=False, key="cwh_strict_mode")
+
     run_clicked = st.button("🚀 CWH 패턴 분석 및 PDF 보고서 생성 시작", type="primary", key="cwh_run_btn")
 
     if run_clicked:
         kospi_daily, kosdaq_daily = _fetch_benchmarks_daily()
-        analyzed_results: list[dict] = []
+        all_analyzed: list[dict] = []
+        failed_codes: list[str] = []
         total_items = len(df_data)
-        progress_bar = st.progress(0.0, text="종목별 컵 위드 핸들 패턴 분석 중입니다...")
+        progress_bar = st.progress(0.0, text="종목별 주가 데이터 조회 및 컵 위드 핸들 분석 중입니다...")
         completed = 0
 
         rows_list = list(df_data.itertuples(index=False))
-        max_workers = min(10, max(2, total_items))
+        max_workers = min(8, max(2, total_items))
 
         def _work(r):
             mkt = getattr(r, "market", "KOSPI")
             ohlcv = _fetch_stock_daily_ohlcv(r.code, mkt)
-            return _analyze_cwh_stock(r.code, r.name, mkt, ohlcv, kospi_daily, kosdaq_daily)
+            res = _analyze_stock_item(r.code, r.name, mkt, ohlcv, kospi_daily, kosdaq_daily, strict_mode=strict_mode)
+            return r.code, r.name, res
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = [pool.submit(_work, r) for r in rows_list]
             for fut in as_completed(futures):
                 completed += 1
                 try:
-                    res = fut.result()
+                    c_code, c_name, res = fut.result()
                     if res is not None:
-                        analyzed_results.append(res)
+                        all_analyzed.append(res)
+                    else:
+                        failed_codes.append(f"{c_name}({c_code})")
                 except Exception:
                     pass
-                progress_bar.progress(completed / max(1, total_items), text=f"분석 진행 중... ({completed:,}/{total_items:,})")
+                progress_bar.progress(
+                    completed / max(1, total_items),
+                    text=f"분석 진행 중... ({completed:,}/{total_items:,})",
+                )
 
         progress_bar.empty()
 
-        if not analyzed_results:
-            st.warning("조건에 부합하는 컵 위드 핸들 패턴 종목이 없습니다.")
+        if not all_analyzed:
+            st.error("시세 데이터를 불러온 종목이 없습니다. 인터넷 연결 또는 종목코드를 확인해 주세요.")
             st.session_state.pop("cwh_report_cache", None)
             return
 
-        analyzed_results.sort(key=lambda x: (x["stage_order"], -x["curr_rs"]))
-        pdf_bytes = _generate_pdf_bytes_13rs_cwh(analyzed_results, run_date_str)
-        chart_jsons = [_build_plotly_chart_json_13rs_cwh(it) for it in analyzed_results]
+        cwh_matched = [x for x in all_analyzed if x["is_cwh_match"]]
+        if filter_mode == "CWH 패턴 부합 종목만":
+            target_items = cwh_matched if cwh_matched else all_analyzed
+            fallback_used = len(cwh_matched) == 0
+        else:
+            target_items = all_analyzed
+            fallback_used = False
+
+        # CWH 부합 종목 우선 -> 2단계 우선 -> RS 내림차순 정렬
+        target_items.sort(key=lambda x: (0 if x["is_cwh_match"] else 1, x["stage_order"], -x["curr_rs"]))
+
+        with st.spinner("13_RS 3단 차트 및 PDF 파일을 생성하는 중입니다..."):
+            pdf_bytes = _generate_pdf_bytes_13rs_cwh(target_items, run_date_str)
+            chart_jsons = [_build_plotly_chart_json_13rs_cwh(it) for it in target_items]
 
         st.session_state["cwh_report_cache"] = {
             "sig": file_sig,
-            "items": analyzed_results,
+            "items": target_items,
+            "cwh_count": len(cwh_matched),
+            "total_loaded": len(all_analyzed),
+            "fallback_used": fallback_used,
+            "failed_codes": failed_codes,
             "pdf_bytes": bytes(pdf_bytes),
             "chart_jsons": chart_jsons,
             "pdf_file_name": pdf_file_name,
         }
 
-    # 버튼 클릭 후 rerun 되어도 다운로드 버튼과 차트가 유지되도록 session_state에서 렌더링
     cached = st.session_state.get("cwh_report_cache")
     if isinstance(cached, dict) and cached.get("sig") == file_sig and cached.get("items"):
         items = cached["items"]
-        pdf_bytes = cached["pdf_bytes"]
-        chart_jsons = cached["chart_jsons"]
+        cwh_count = cached.get("cwh_count", 0)
+        total_loaded = cached.get("total_loaded", len(items))
+        fallback_used = cached.get("fallback_used", False)
         dl_name = cached.get("pdf_file_name", pdf_file_name)
 
-        st.success(f"조건 부합 **총 {len(items):,}개 종목** 발견! PDF 리포트가 준비되었습니다.")
+        if fallback_used:
+            st.warning(
+                f"엄격 기준에 정확히 일치하는 CWH 종목이 0개여서 전체 **{total_loaded:,}개 종목**의 13_RS 차트와 PDF를 생성했습니다."
+            )
+        else:
+            st.success(
+                f"분석 완료! 전체 **{total_loaded:,}개** 중 CWH 부합 **{cwh_count:,}개** (출력 **{len(items):,}개**) · PDF 준비 완료"
+            )
+
         st.download_button(
             label=f"📥 PDF 다운로드 ({dl_name})",
-            data=pdf_bytes,
+            data=cached["pdf_bytes"],
             file_name=dl_name,
             mime="application/pdf",
+            type="primary",
             key="cwh_pdf_download_btn",
         )
 
@@ -1101,7 +1245,7 @@ def render():
                 if idx >= len(items):
                     break
                 with cols[c_idx]:
-                    fig_obj = pio.from_json(chart_jsons[idx])
+                    fig_obj = pio.from_json(cached["chart_jsons"][idx])
                     st.plotly_chart(fig_obj, use_container_width=True, key=f"cwh_chart_{items[idx]['code']}_{idx}")
 
 
