@@ -6,6 +6,7 @@ from io import BytesIO
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 import matplotlib.dates as mdates
@@ -88,6 +89,36 @@ def _build_fnguide_url(code: str) -> str:
     if clean_code.isdigit():
         clean_code = clean_code.zfill(6)
     return f"https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={clean_code}"
+
+
+def _build_google_news_url(name: str) -> str:
+    """기업명 기준 Google 뉴스 검색 URL 생성"""
+    query_text = quote_plus(str(name or "").strip())
+    return (
+        f"https://www.google.com/search?q={query_text}"
+        "&newwindow=1&sca_esv=010e10ccd03b4a9b&tbm=nws"
+        "&sxsrf=AKL5yDjSgbmT4x_tcLyEqFAOUGo-hnIKGg:1796624200236"
+        "&source=lnt&tbs=qdr:w&sa=X"
+        "&ved=2ahUKEwjouv_Z0sCYAxVrbvUHHTeSHZ0QpwV6BAgHEAw"
+        "&biw=1600&bih=766&dpr=1.2"
+    )
+
+
+def _format_recent_breakout_label(
+    date_str: str | None,
+    vol_ratio_4w: float | None,
+    rs_val: float | None,
+    rs_fmt: str = "+.1f",
+) -> str:
+    """최근돌파: 돌파일자 / 최근4주 평균 거래량 대비 몇배 / RS 수치 포맷"""
+    d_part = str(date_str or "").strip() or "-"
+    v_val = float(vol_ratio_4w) if (vol_ratio_4w is not None and np.isfinite(vol_ratio_4w)) else 0.0
+    v_part = f"{v_val:.1f}배"
+    if rs_val is not None and np.isfinite(rs_val):
+        rs_part = f"RS {float(rs_val):{rs_fmt}}%"
+    else:
+        rs_part = "RS -"
+    return f"최근돌파: {d_part} / {v_part} / {rs_part}"
 
 
 def _sanitize_filename_part(text: str) -> str:
@@ -439,18 +470,36 @@ def _find_most_recent_breakout_13rs(
     s_series: pd.Series,
     ma_line: pd.Series,
     vol_series: pd.Series,
+    mrs_series: pd.Series | None = None,
     vol_lookback: int = 20,
     vol_mult: float = 2.0,
+    ref_4w_vol_series: pd.Series | None = None,
 ) -> dict:
     """
     주봉(30주선) 및 일봉(200일선) 공용 최근 돌파 시점 탐지:
     직전 봉 종가 <= 이평선 & 현재 봉 종가 >= 이평선 상향 돌파 + 직전 N봉 평균 거래량 대비 vol_mult배 이상
+    돌파 시점의 날짜, 최근 4주 평균 거래량 대비 배수, RS 수치를 함께 반환
     """
     n = len(s_series)
-    curr_vol_last = float(vol_series.iloc[-1]) if n > 0 and not vol_series.empty else 0.0
-    prior_vol_last = vol_series.iloc[-(vol_lookback + 1) : -1] if n >= (vol_lookback + 1) else vol_series.iloc[:-1]
-    avg_prior_last = float(prior_vol_last.mean()) if not prior_vol_last.empty else 0.0
-    last_ratio = (curr_vol_last / avg_prior_last) if avg_prior_last > 0 else 0.0
+    ref_4w = ref_4w_vol_series if ref_4w_vol_series is not None else vol_series
+
+    def _calc_4w_ratio(pos_idx: int) -> float:
+        if ref_4w is None or ref_4w.empty or pos_idx < 0 or pos_idx >= len(ref_4w):
+            return 0.0
+        curr_v = float(ref_4w.iloc[pos_idx])
+        start_4w = max(0, pos_idx - 4)
+        prior_4w = ref_4w.iloc[start_4w:pos_idx]
+        avg_4w = float(prior_4w.mean()) if not prior_4w.empty else 0.0
+        return (curr_v / avg_4w) if avg_4w > 0 else 0.0
+
+    def _calc_rs_at(pos_idx: int) -> float | None:
+        if mrs_series is None or mrs_series.empty or pos_idx < 0 or pos_idx >= len(mrs_series):
+            return None
+        val = float(mrs_series.iloc[pos_idx])
+        return val if np.isfinite(val) else None
+
+    last_ratio_4w = _calc_4w_ratio(n - 1) if n > 0 else 0.0
+    last_rs = _calc_rs_at(n - 1) if n > 0 else None
 
     if n < 2 or vol_series.empty:
         return {
@@ -458,7 +507,8 @@ def _find_most_recent_breakout_13rs(
             "latest_breakout_date": None,
             "latest_breakout_date_str": None,
             "latest_breakout_price": None,
-            "latest_breakout_vol_ratio": float(last_ratio),
+            "latest_breakout_vol_ratio": float(last_ratio_4w),
+            "latest_breakout_rs": last_rs,
         }
 
     for pos in range(n - 1, 0, -1):
@@ -479,12 +529,15 @@ def _find_most_recent_breakout_13rs(
 
         if vol_ratio >= vol_mult:
             dt_obj = pd.Timestamp(s_series.index[pos])
+            brk_4w_ratio = _calc_4w_ratio(pos)
+            brk_rs = _calc_rs_at(pos)
             return {
                 "has_recent_breakout": True,
                 "latest_breakout_date": dt_obj,
                 "latest_breakout_date_str": dt_obj.strftime("%Y-%m-%d"),
                 "latest_breakout_price": curr_close,
-                "latest_breakout_vol_ratio": float(vol_ratio),
+                "latest_breakout_vol_ratio": float(brk_4w_ratio),
+                "latest_breakout_rs": brk_rs,
             }
 
     return {
@@ -492,7 +545,8 @@ def _find_most_recent_breakout_13rs(
         "latest_breakout_date": None,
         "latest_breakout_date_str": None,
         "latest_breakout_price": None,
-        "latest_breakout_vol_ratio": float(last_ratio),
+        "latest_breakout_vol_ratio": float(last_ratio_4w),
+        "latest_breakout_rs": last_rs,
     }
 
 
@@ -504,6 +558,10 @@ def _prepare_daily_200ma_payload_13rs(
 
     v_aligned_full = pd.to_numeric(v_daily_full, errors="coerce").reindex(s_daily_full.index).fillna(0.0)
     d_vol_ma20_full = v_aligned_full.shift(1).rolling(window=20, min_periods=1).mean().fillna(0.0)
+
+    # 최근 4주(20거래일) 평균 거래량 대비 배수 계산용 시리즈
+    d_vol_ma4w_full = v_aligned_full.shift(1).rolling(window=20, min_periods=1).mean().replace(0.0, np.nan)
+    d_ratio_4w_full = (v_aligned_full / d_vol_ma4w_full).replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
     min_ma200_periods = min(200, max(20, len(s_daily_full) // 2))
     ma200_full = s_daily_full.rolling(window=200, min_periods=min_ma200_periods).mean()
@@ -522,6 +580,7 @@ def _prepare_daily_200ma_payload_13rs(
     s_daily = s_daily_full.loc[mask_2y]
     d_vol = v_aligned_full.loc[mask_2y]
     d_vol_ma20 = d_vol_ma20_full.loc[mask_2y]
+    d_ratio_4w = d_ratio_4w_full.loc[mask_2y]
     ma200 = ma200_full.loc[mask_2y]
     mrs = mrs_full.loc[mask_2y]
     rs_1d = rs_1d_full.loc[mask_2y]
@@ -536,15 +595,25 @@ def _prepare_daily_200ma_payload_13rs(
     curr_rs_1d = float(rs_1d.iloc[-1]) if not rs_1d.empty else np.nan
     dist_pct = ((curr_price - curr_ma200) / curr_ma200 * 100.0) if (np.isfinite(curr_ma200) and curr_ma200 > 0) else 0.0
 
-    recent_brk = _find_most_recent_breakout_13rs(s_daily, ma200, d_vol, vol_lookback=20, vol_mult=2.0)
+    recent_brk = _find_most_recent_breakout_13rs(
+        s_daily,
+        ma200,
+        d_vol,
+        mrs_series=mrs,
+        vol_lookback=20,
+        vol_mult=2.0,
+        ref_4w_vol_series=d_vol,
+    )
     has_recent_brk = bool(recent_brk["has_recent_breakout"])
+    brk_vol_ratio = float(recent_brk["latest_breakout_vol_ratio"]) if has_recent_brk else float(d_ratio_4w.iloc[-1])
+    brk_rs = recent_brk.get("latest_breakout_rs") if has_recent_brk else (curr_mrs if np.isfinite(curr_mrs) else None)
 
     return {
         "timeframe": "daily",
         "ma_label": "200일 이동평균선",
         "ma_short_label": "200일선",
         "vol_ma_label": "20일 평균 거래량",
-        "vol_ratio_label": "거래량(20일평균비)",
+        "vol_ratio_label": "거래량(최근4주평균비)",
         "rs_1p_label": "1일 등락률 비율",
         "min_block_span": 15,
         "stage": curr_stage,
@@ -559,7 +628,8 @@ def _prepare_daily_200ma_payload_13rs(
         "latest_breakout_date": recent_brk["latest_breakout_date"],
         "latest_breakout_date_str": recent_brk.get("latest_breakout_date_str"),
         "latest_breakout_price": recent_brk["latest_breakout_price"],
-        "vol_ratio": float(recent_brk["latest_breakout_vol_ratio"]),
+        "vol_ratio": brk_vol_ratio,
+        "breakout_rs": brk_rs,
         "close": s_daily,
         "vol": d_vol,
         "vol_ma": d_vol_ma20,
@@ -583,6 +653,7 @@ def _enrich_item_with_13rs_payload(item: dict, ohlcv_df: pd.DataFrame, kospi_dai
         item.setdefault("latest_breakout_date_str", None)
         item.setdefault("latest_breakout_price", None)
         item.setdefault("vol_ratio_4w", 0.0)
+        item.setdefault("breakout_rs", item.get("curr_mrs"))
         item.setdefault("daily_200ma", None)
         return item
 
@@ -600,23 +671,40 @@ def _enrich_item_with_13rs_payload(item: dict, ohlcv_df: pd.DataFrame, kospi_dai
     w_vol_ma4 = w_vol_ma4_full.reindex(item["weekly_close"].index).fillna(0.0)
     rs_1w = rs_1w_full.reindex(item["weekly_close"].index).fillna(1.0)
 
-    recent_w_brk = _find_most_recent_breakout_13rs(item["weekly_close"], item["ma30"], w_vol, vol_lookback=4, vol_mult=2.0)
+    recent_w_brk = _find_most_recent_breakout_13rs(
+        item["weekly_close"],
+        item["ma30"],
+        w_vol,
+        mrs_series=item["mrs"],
+        vol_lookback=4,
+        vol_mult=2.0,
+        ref_4w_vol_series=w_vol,
+    )
     daily_200ma = _prepare_daily_200ma_payload_13rs(s_daily_full, v_daily_full, bench_daily, bench_label)
+
+    has_w_brk = bool(recent_w_brk["has_recent_breakout"])
+    w_4w_ratio = (
+        float(recent_w_brk["latest_breakout_vol_ratio"])
+        if has_w_brk
+        else (float(w_vol.iloc[-1] / w_vol_ma4.iloc[-1]) if len(w_vol) > 0 and float(w_vol_ma4.iloc[-1]) > 0 else 0.0)
+    )
+    w_brk_rs = recent_w_brk.get("latest_breakout_rs") if has_w_brk else item.get("curr_mrs")
 
     item["weekly_vol"] = w_vol
     item["weekly_vol_ma4"] = w_vol_ma4
     item["rs_1w"] = rs_1w
-    item["is_breakout"] = bool(recent_w_brk["has_recent_breakout"])
+    item["is_breakout"] = has_w_brk
     item["latest_breakout_date"] = recent_w_brk["latest_breakout_date"]
     item["latest_breakout_date_str"] = recent_w_brk.get("latest_breakout_date_str")
     item["latest_breakout_price"] = recent_w_brk["latest_breakout_price"]
-    item["vol_ratio_4w"] = float(recent_w_brk["latest_breakout_vol_ratio"])
+    item["vol_ratio_4w"] = w_4w_ratio
+    item["breakout_rs"] = w_brk_rs
     item["daily_200ma"] = daily_200ma
     return item
 
 
 def _render_company_header_13rs(item: dict, override_payload: dict | None = None) -> None:
-    """13_RS.py 상단 헤더 배너 렌더링 (주봉/일봉 모두 최근 돌파 일자 표기)"""
+    """13_RS.py 상단 헤더 배너 렌더링 (주봉/일봉 모두 최근 돌파 일자·4주 거래량비·RS 표기)"""
     safe_name = item["name"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_mkt = item["market"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_bench = item["benchmark"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -625,8 +713,12 @@ def _render_company_header_13rs(item: dict, override_payload: dict | None = None
         safe_stage = str(override_payload["stage"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         stage_color = override_payload["stage_color"]
         show_breakout = bool(override_payload.get("is_breakout", False))
-        brk_date_str = str(override_payload.get("latest_breakout_date_str") or "").strip()
-        brk_text = f"최근돌파: {brk_date_str}" if brk_date_str else "최근돌파"
+        brk_text = _format_recent_breakout_label(
+            override_payload.get("latest_breakout_date_str"),
+            override_payload.get("vol_ratio"),
+            override_payload.get("breakout_rs"),
+            rs_fmt="+.1f",
+        )
         tf_badge = (
             '<span style="background-color:#0284c7;color:#ffffff;padding:2px 7px;'
             'border-radius:10px;font-size:11px;font-weight:700;flex-shrink:0;margin-left:6px;">일봉 · 200일선</span>'
@@ -635,8 +727,12 @@ def _render_company_header_13rs(item: dict, override_payload: dict | None = None
         safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         stage_color = STAGE_VISUAL_STYLE.get(item["stage"], STAGE_VISUAL_STYLE[STAGE_NA])["line"]
         show_breakout = bool(item.get("is_breakout", False))
-        brk_date_str = str(item.get("latest_breakout_date_str") or "").strip()
-        brk_text = f"최근돌파: {brk_date_str}" if brk_date_str else "최근돌파"
+        brk_text = _format_recent_breakout_label(
+            item.get("latest_breakout_date_str"),
+            item.get("vol_ratio_4w"),
+            item.get("breakout_rs"),
+            rs_fmt="+.1f",
+        )
         tf_badge = (
             '<span style="background-color:#475569;color:#ffffff;padding:2px 7px;'
             'border-radius:10px;font-size:11px;font-weight:700;flex-shrink:0;margin-left:6px;">주봉 · 30주선</span>'
@@ -698,8 +794,7 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
     ma_name = "200일 이동평균선" if is_daily else "30주 이동평균선"
     ma_short = "200일선" if is_daily else "30주선"
     vol_ma_name = "20일 평균 거래량" if is_daily else "4주 평균 거래량"
-    vol_ratio_lbl = "거래량(20일평균비)" if is_daily else "거래량(4주평균비)"
-    vol_prior_desc = "직전 20일평균비" if is_daily else "직전 4주평균비"
+    vol_ratio_lbl = "거래량(최근4주평균비)"
     rs_1p_lbl = "1일 등락률 비율" if is_daily else "1주 등락률 비율"
     min_span = 15 if is_daily else 4
     price_unit_lbl = "일봉 종가" if is_daily else "주봉 종가"
@@ -711,6 +806,10 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
     curr_mrs = float(item_chart_dict["curr_rs"]) if pd.notna(item_chart_dict.get("curr_rs", np.nan)) else np.nan
     dist_pct = float(item_chart_dict["dist_pct"])
     vol_ratio = float(item_chart_dict.get("vol_ratio", 0.0))
+    brk_rs_raw = item_chart_dict.get("breakout_rs")
+    brk_rs = float(brk_rs_raw) if (brk_rs_raw is not None and np.isfinite(float(brk_rs_raw))) else (curr_mrs if np.isfinite(curr_mrs) else None)
+
+    brk_label_full = _format_recent_breakout_label(brk_date_str, vol_ratio, brk_rs, rs_fmt="+.1f")
 
     fig = make_subplots(
         rows=3,
@@ -783,8 +882,9 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
 
     if is_breakout and brk_dt_marker is not None and brk_px_marker is not None:
         brk_x_val = pd.Timestamp(brk_dt_marker).to_pydatetime()
-        marker_name = f"최근 돌파 ({brk_date_str})" if brk_date_str else "최근 돌파 (Breakout)"
-        box_label = f"<b>최근돌파 · {brk_date_str}</b>" if brk_date_str else "<b>최근돌파</b>"
+        marker_name = brk_label_full if brk_date_str else "최근 돌파 (Breakout)"
+        box_label = f"<b>{brk_label_full}</b>" if brk_date_str else "<b>최근돌파</b>"
+        rs_hover_str = f"{brk_rs:+.2f}%" if brk_rs is not None else "-"
         fig.add_trace(
             go.Scatter(
                 x=[brk_x_val],
@@ -795,7 +895,8 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
                 hovertemplate=(
                     "최근 돌파 시기: %{x|%Y-%m-%d}<br>"
                     "돌파 시점 종가: %{y:,.0f}원<br>"
-                    f"돌파 거래량({vol_prior_desc}): {vol_ratio:.2f}배 ({ma_short} 상향돌파)<extra></extra>"
+                    f"최근4주 평균 거래량 대비: {vol_ratio:.2f}배<br>"
+                    f"돌파 시점 RS: {rs_hover_str}<extra></extra>"
                 ),
             ),
             row=1,
@@ -827,7 +928,7 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
             bordercolor="#fef08a",
             borderwidth=1.2,
             borderpad=4,
-            font=dict(size=12, color="#0f172a"),
+            font=dict(size=11, color="#0f172a"),
         )
 
     vol_arr = vol_s.to_numpy(dtype=float)
@@ -893,7 +994,7 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
     ma_str = f"{curr_ma:,.0f}" if pd.notna(curr_ma) else "-"
     mrs_str = f"{curr_mrs:+.2f}%" if pd.notna(curr_mrs) else "-"
     if is_breakout and brk_date_str:
-        brk_summary_part = f" | 최근 돌파일: {brk_date_str} (거래량 {vol_ratio:.2f}배)"
+        brk_summary_part = f" | {brk_label_full}"
     else:
         brk_summary_part = f" | 최근 {ma_short} 돌파 이력: 없음"
 
@@ -911,7 +1012,7 @@ def _build_plotly_chart_json_13rs(item_chart_dict: dict) -> str:
         showarrow=False,
         xanchor="left",
         yanchor="top",
-        font=dict(size=11, color="#94a3b8"),
+        font=dict(size=10.5, color="#94a3b8"),
     )
 
     fig.update_layout(
@@ -971,6 +1072,43 @@ def _find_korean_font_path_13rs() -> str | None:
         except Exception:
             pass
     return None
+
+
+def _fit_text_fontsize_to_axis_width(
+    fig: plt.Figure,
+    ax: plt.Axes,
+    text_str: str,
+    kr_prop: fm.FontProperties | None,
+    max_fontsize: float = 6.8,
+    min_fontsize: float = 4.2,
+    width_ratio: float = 0.99,
+) -> float:
+    """차트(축) 가로 폭에 맞춰 텍스트 폰트 크기를 자동 축소하여 반환"""
+    if not text_str:
+        return max_fontsize
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    ax_bbox = ax.get_window_extent(renderer=renderer)
+    target_px = max(10.0, float(ax_bbox.width) * width_ratio)
+
+    chosen = max_fontsize
+    steps = 16
+    for step_i in range(steps):
+        cand = max_fontsize - (max_fontsize - min_fontsize) * (step_i / max(1, steps - 1))
+        probe = fig.text(
+            -10.0,
+            -10.0,
+            text_str,
+            fontsize=cand,
+            fontproperties=kr_prop,
+        )
+        fig.canvas.draw()
+        t_bbox = probe.get_window_extent(renderer=renderer)
+        probe.remove()
+        chosen = cand
+        if float(t_bbox.width) <= target_px:
+            break
+    return chosen
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -1040,6 +1178,12 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
 
                 ax_top.plot(dates, ma_vals, color="#ea580c", linewidth=1.4, linestyle="--", label=ma_short)
 
+                brk_rs_raw = item.get("breakout_rs")
+                brk_rs_val = float(brk_rs_raw) if (brk_rs_raw is not None and np.isfinite(float(brk_rs_raw))) else (
+                    float(item["curr_rs"]) if pd.notna(item.get("curr_rs", np.nan)) else None
+                )
+                brk_ratio_val = float(item.get("vol_ratio", 0.0))
+
                 if item.get("is_breakout") and len(dates) > 0:
                     brk_d_str = str(item.get("latest_breakout_date_str") or "").strip()
                     brk_px = item.get("latest_breakout_price")
@@ -1052,15 +1196,16 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
                         brk_px = float(closes[-1])
                         brk_d_str = pd.Timestamp(brk_dt).strftime("%Y-%m-%d")
 
+                    brk_badge_txt = _format_recent_breakout_label(brk_d_str, brk_ratio_val, brk_rs_val, rs_fmt="+.1f")
                     ax_top.scatter([brk_dt], [float(brk_px)], marker="^", color="#f59e0b", edgecolor="#111827", s=44, zorder=5)
                     for ax_sub in (ax_top, ax_vol, ax_bot):
                         ax_sub.axvline(brk_dt, color="#d97706", linewidth=0.9, linestyle=":", alpha=0.75)
                     brk_box = ax_top.text(
                         0.03,
                         0.84,
-                        f"최근돌파: {brk_d_str}",
+                        brk_badge_txt,
                         transform=ax_top.transAxes,
-                        fontsize=7.5,
+                        fontsize=6.8,
                         fontweight="bold",
                         color="#111827",
                         bbox=dict(boxstyle="round,pad=0.22", facecolor="#fbbf24", edgecolor="#b45309", lw=0.8),
@@ -1115,12 +1260,39 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
                 ax_bot.tick_params(axis="y", labelsize=6.5)
                 ax_bot.grid(True, linestyle="--", alpha=0.25)
 
-                brk_foot = f" | 최근돌파 {item['latest_breakout_date_str']}" if item.get("is_breakout") and item.get("latest_breakout_date_str") else ""
+                sec_lbl = str(item.get("sector") or "").strip()
+                sec_prefix = f"{sec_lbl} | " if sec_lbl else ""
+                if item.get("is_breakout") and item.get("latest_breakout_date_str"):
+                    brk_foot = " | " + _format_recent_breakout_label(
+                        item.get("latest_breakout_date_str"),
+                        brk_ratio_val,
+                        brk_rs_val,
+                        rs_fmt="+.1f",
+                    )
+                else:
+                    brk_foot = ""
+
                 foot_txt = (
-                    f"{item['market']}({tf_kr} · vs {bench_label}) | {ma_short} {ma_str}원 | "
-                    f"거래량 {item.get('vol_ratio', 0.0):.1f}배{brk_foot}"
+                    f"{sec_prefix}{item['market']}({tf_kr} · vs {bench_label}) | {ma_short} {ma_str}원 | "
+                    f"거래량 {brk_ratio_val:.1f}배{brk_foot}"
                 )
-                foot_obj = ax_bot.text(0.0, -0.46, foot_txt, transform=ax_bot.transAxes, fontsize=6.8, color="#475569")
+                fitted_fs = _fit_text_fontsize_to_axis_width(
+                    fig=fig,
+                    ax=ax_bot,
+                    text_str=foot_txt,
+                    kr_prop=kr_prop,
+                    max_fontsize=6.8,
+                    min_fontsize=4.0,
+                    width_ratio=0.99,
+                )
+                foot_obj = ax_bot.text(
+                    0.0,
+                    -0.46,
+                    foot_txt,
+                    transform=ax_bot.transAxes,
+                    fontsize=fitted_fs,
+                    color="#475569",
+                )
                 if kr_prop and foot_obj:
                     foot_obj.set_fontproperties(kr_prop)
 
@@ -1157,6 +1329,7 @@ def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉")
                 "ma_short_label": "200일선",
                 "code": it["code"],
                 "name": it["name"],
+                "sector": it.get("sector", ""),
                 "market": it["market"],
                 "benchmark": d_payload.get("benchmark", it["benchmark"]),
                 "stage": d_payload.get("stage", it["stage"]),
@@ -1171,6 +1344,7 @@ def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉")
                 "latest_breakout_date_str": d_payload.get("latest_breakout_date_str"),
                 "latest_breakout_price": d_payload.get("latest_breakout_price"),
                 "vol_ratio": float(d_payload.get("vol_ratio", 0.0)),
+                "breakout_rs": d_payload.get("breakout_rs", d_payload.get("curr_rs", it["curr_mrs"])),
                 "dates": [d.strftime("%Y-%m-%d") for d in s_c.index],
                 "closes": s_c.tolist(),
                 "vols": v_s.tolist(),
@@ -1202,6 +1376,7 @@ def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉")
                 "ma_short_label": "30주선",
                 "code": it["code"],
                 "name": it["name"],
+                "sector": it.get("sector", ""),
                 "market": it["market"],
                 "benchmark": it["benchmark"],
                 "stage": it["stage"],
@@ -1216,6 +1391,7 @@ def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉")
                 "latest_breakout_date_str": it.get("latest_breakout_date_str"),
                 "latest_breakout_price": it.get("latest_breakout_price"),
                 "vol_ratio": float(it.get("vol_ratio_4w", 0.0)),
+                "breakout_rs": it.get("breakout_rs", it["curr_mrs"]),
                 "dates": [d.strftime("%Y-%m-%d") for d in s_w.index],
                 "closes": s_w.tolist(),
                 "vols": w_v.tolist(),
@@ -1356,17 +1532,23 @@ def _build_cached_chart_bundle(
 
 
 def _render_chart_top_legend_with_fnguide(code: str, name: str) -> None:
-    """차트 상단에서 '2단계 (상승 국면)' 왼쪽에 FnGuide 링크 표시"""
-    url = _build_fnguide_url(code)
+    """차트 상단에서 '2단계 (상승 국면)' 왼쪽에 FnGuide 링크 및 기업명 구글검색 링크 표시"""
+    fnguide_url = _build_fnguide_url(code)
+    google_url = _build_google_news_url(name)
+    safe_name = str(name or "").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
     s2_color = STAGE_VISUAL_STYLE[STAGE_2]["line"]
     html = (
         '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;'
         'background-color:#111827;border:1px solid #1e293b;border-radius:6px;'
         'padding:4px 10px;margin-bottom:4px;font-size:11.5px;">'
-        f'<a href="{url}" target="_blank" rel="noopener noreferrer" '
-        f'title="{name} ({code}) FnGuide 기업정보 열기" '
+        f'<a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" '
+        f'title="{safe_name} ({code}) FnGuide 기업정보 열기" '
         'style="color:#38bdf8;font-weight:700;text-decoration:none;">'
         f'🔗 FnGuide ({code})</a>'
+        f'<a href="{google_url}" target="_blank" rel="noopener noreferrer" '
+        f'title="{safe_name} Google 뉴스 검색 열기" '
+        'style="color:#facc15;font-weight:700;text-decoration:none;">'
+        f'🔍 구글검색 ({safe_name})</a>'
         '<span style="color:#475569;">|</span>'
         '<span style="display:inline-flex;align-items:center;gap:5px;color:#e2e8f0;font-weight:600;">'
         f'<span style="display:inline-block;width:14px;height:3px;background-color:{s2_color};border-radius:2px;"></span>'
@@ -1725,6 +1907,7 @@ def _build_excel_report_bytes(analyzed_items: list[dict], run_date_str: str) -> 
             "종목코드": it["code"],
             "종목명": it["name"],
             "FnGuide_URL": _build_fnguide_url(it["code"]),
+            "Google검색_URL": _build_google_news_url(it["name"]),
             "시장구분": it["market"],
             "섹터": it["sector"],
             "현재단계": it["stage"],
@@ -2037,6 +2220,7 @@ def render():
                     "코드": it["code"],
                     "종목명": it["name"],
                     "URL": _build_fnguide_url(it["code"]),
+                    "뉴스": _build_google_news_url(it["name"]),
                     "섹터": it["sector"],
                     "단계": it["stage"][:4],
                     "셋업": it["setup_tag"],
@@ -2050,6 +2234,7 @@ def render():
                 "코드": st.column_config.TextColumn("코드", width="small"),
                 "종목명": st.column_config.TextColumn("종목명", width="medium", help="마우스를 올리면 전체 종목명이 표시됩니다."),
                 "URL": st.column_config.LinkColumn("FnGuide", display_text="보기", width="small", help="FnGuide 기업정보 페이지 열기"),
+                "뉴스": st.column_config.LinkColumn("구글검색", display_text="검색", width="small", help="기업명 Google 뉴스 검색 열기"),
                 "섹터": st.column_config.TextColumn("섹터", width="small", help="마우스를 올리면 전체 섹터명이 표시됩니다."),
                 "단계": st.column_config.TextColumn("단계", width="small", help="1단계(바닥) / 2단계(상승) / 3단계(천장) / 4단계(하락)"),
                 "셋업": st.column_config.TextColumn("셋업", width="medium", help="마우스를 올리면 전체 진입셋업 구분이 표시됩니다."),
@@ -2059,7 +2244,7 @@ def render():
             }
             _render_stable_checkbox_table_fragment(
                 df=cand_df,
-                disabled_cols=["코드", "종목명", "URL", "섹터", "단계", "셋업", "현재가", "30주선(%)", "RS(%)"],
+                disabled_cols=["코드", "종목명", "URL", "뉴스", "섹터", "단계", "셋업", "현재가", "30주선(%)", "RS(%)"],
                 state_key="routine_tab3_cand_checks",
                 editor_key="routine_tab3_table_editor",
                 bulk_version_key="routine_tab3_cand_bulk_ver",
@@ -2133,6 +2318,7 @@ def render():
                         "종목명": it["name"],
                         "섹터": it["sector"],
                         "URL": _build_fnguide_url(it["code"]),
+                        "뉴스": _build_google_news_url(it["name"]),
                         "전단계": it["prev_stage"][:4],
                         "현재가": f"{it['curr_price']:,.0f}",
                         "RS(%)": f"{it['curr_mrs']:+.1f}%",
@@ -2144,13 +2330,14 @@ def render():
                     "종목명": st.column_config.TextColumn("종목명", width="medium", help="마우스를 올리면 전체 종목명이 표시됩니다."),
                     "섹터": st.column_config.TextColumn("섹터", width="small", help="마우스를 올리면 전체 섹터명이 표시됩니다."),
                     "URL": st.column_config.LinkColumn("FnGuide", display_text="보기", width="small", help="FnGuide 기업정보 페이지 열기"),
+                    "뉴스": st.column_config.LinkColumn("구글검색", display_text="검색", width="small", help="기업명 Google 뉴스 검색 열기"),
                     "전단계": st.column_config.TextColumn("전단계", width="small", help="직전 주봉 단계"),
                     "현재가": st.column_config.TextColumn("현재가", width="small"),
                     "RS(%)": st.column_config.TextColumn("RS(%)", width="small"),
                 }
                 _render_stable_checkbox_table_fragment(
                     df=ent_df,
-                    disabled_cols=["코드", "종목명", "섹터", "URL", "전단계", "현재가", "RS(%)"],
+                    disabled_cols=["코드", "종목명", "섹터", "URL", "뉴스", "전단계", "현재가", "RS(%)"],
                     state_key="routine_tab4_ent_checks",
                     editor_key="routine_tab4_entered_editor",
                     bulk_version_key="routine_tab4_ent_bulk_ver",
@@ -2170,6 +2357,7 @@ def render():
                         "종목명": it["name"],
                         "섹터": it["sector"],
                         "URL": _build_fnguide_url(it["code"]),
+                        "뉴스": _build_google_news_url(it["name"]),
                         "단계": it["stage"][:4],
                         "현재가": f"{it['curr_price']:,.0f}",
                         "30주선(%)": f"{it['dist_ma30_pct']:+.1f}%",
@@ -2181,13 +2369,14 @@ def render():
                     "종목명": st.column_config.TextColumn("종목명", width="medium", help="마우스를 올리면 전체 종목명이 표시됩니다."),
                     "섹터": st.column_config.TextColumn("섹터", width="small", help="마우스를 올리면 전체 섹터명이 표시됩니다."),
                     "URL": st.column_config.LinkColumn("FnGuide", display_text="보기", width="small", help="FnGuide 기업정보 페이지 열기"),
+                    "뉴스": st.column_config.LinkColumn("구글검색", display_text="검색", width="small", help="기업명 Google 뉴스 검색 열기"),
                     "단계": st.column_config.TextColumn("단계", width="small", help="현재 주봉 단계"),
                     "현재가": st.column_config.TextColumn("현재가", width="small"),
                     "30주선(%)": st.column_config.TextColumn("30주선(%)", width="small"),
                 }
                 _render_stable_checkbox_table_fragment(
                     df=ext_df,
-                    disabled_cols=["코드", "종목명", "섹터", "URL", "단계", "현재가", "30주선(%)"],
+                    disabled_cols=["코드", "종목명", "섹터", "URL", "뉴스", "단계", "현재가", "30주선(%)"],
                     state_key="routine_tab4_ext_checks",
                     editor_key="routine_tab4_exited_editor",
                     bulk_version_key="routine_tab4_ext_bulk_ver",
