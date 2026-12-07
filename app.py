@@ -152,7 +152,7 @@ def _save_layout(layout: dict[str, list[str]]) -> tuple[bool, str]:
         )
         return True, f"{LAYOUT_CONFIG_PATH.name} 저장됨"
     except Exception as exc:
-        return False, f"파일 쓰기 권한 없음(세션 반영됨): {exc}"
+        return False, f"파일 쓰기 제한(세션 반영됨): {exc}"
 
 
 def _sync_layout_with_modules(layout: dict[str, list[str]], available_menus: list[str]) -> dict[str, list[str]]:
@@ -180,8 +180,8 @@ def _sync_layout_with_modules(layout: dict[str, list[str]], available_menus: lis
     return synced
 
 
-def _render_drag_preview_board(grouped_menus: dict[str, list[str]], selected_menu: str | None) -> None:
-    """시각적 드래그 미리보기 보드"""
+def _render_drag_board_with_bridge(grouped_menus: dict[str, list[str]], selected_menu: str | None) -> None:
+    """드래그 변경 시 부모 DOM 입력창에 최신 순서를 동기화하는 보드"""
     payload_json = json.dumps(grouped_menus, ensure_ascii=False)
     sel_json = json.dumps(selected_menu or "", ensure_ascii=False)
 
@@ -198,6 +198,24 @@ def _render_drag_preview_board(grouped_menus: dict[str, list[str]], selected_men
       const groupOrder = ["매일", "매주", "수시로"];
       let state = JSON.parse(JSON.stringify(initialGroups));
       let dragged = null;
+
+      function syncToParentInput() {{
+        try {{
+          const parentDoc = window.parent.document;
+          const inputs = parentDoc.querySelectorAll('textarea[aria-label="dnd_sync_box"], input[aria-label="dnd_sync_box"]');
+          inputs.forEach((el) => {{
+            const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set
+              || Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+            if (nativeSetter) {{
+              nativeSetter.call(el, JSON.stringify(state));
+            }} else {{
+              el.value = JSON.stringify(state);
+            }}
+            el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+          }});
+        }} catch (e) {{}}
+      }}
 
       function renderBoard() {{
         const container = document.getElementById("dnd-groups");
@@ -232,6 +250,7 @@ def _render_drag_preview_board(grouped_menus: dict[str, list[str]], selected_men
             const moved = state[dragged.grp].splice(dragged.idx, 1)[0];
             state[grp].push(moved);
             dragged = null;
+            syncToParentInput();
             renderBoard();
           }});
 
@@ -264,6 +283,7 @@ def _render_drag_preview_board(grouped_menus: dict[str, list[str]], selected_men
               const moved = state[dragged.grp].splice(dragged.idx, 1)[0];
               state[grp].splice(idx, 0, moved);
               dragged = null;
+              syncToParentInput();
               renderBoard();
             }});
 
@@ -273,6 +293,8 @@ def _render_drag_preview_board(grouped_menus: dict[str, list[str]], selected_men
           container.appendChild(box);
         }});
       }}
+
+      syncToParentInput();
       renderBoard();
     </script>
     """
@@ -290,7 +312,6 @@ if "menu_layout" not in st.session_state:
 else:
     st.session_state["menu_layout"] = _sync_layout_with_modules(st.session_state["menu_layout"], available_menu_names)
 
-# 저장 완료 알림 메시지 표시 (항상 실행되는 네이티브 버튼 경로에서 설정됨)
 alert_banner = st.session_state.pop("save_alert_msg", None)
 if alert_banner:
     st.toast(alert_banner, icon="✅")
@@ -308,17 +329,36 @@ with st.sidebar:
 
     if available_menu_names:
         if st.session_state["menu_drag_mode"]:
-            _render_drag_preview_board(
+            _render_drag_board_with_bridge(
                 st.session_state["menu_layout"],
                 st.session_state.get("selected_menu_name"),
+            )
+
+            synced_json_val = st.text_area(
+                "dnd_sync_box",
+                value=json.dumps(st.session_state["menu_layout"], ensure_ascii=False),
+                key="dnd_sync_box_widget",
+                label_visibility="collapsed",
+                height=68,
             )
 
             c_save, c_cancel, c_rst = st.columns([1.2, 0.9, 1.0])
             with c_save:
                 if st.button("✅ 저장 및 반영", key="native_save_layout_btn", type="primary", use_container_width=True):
-                    synced = _sync_layout_with_modules(st.session_state["menu_layout"], available_menu_names)
-                    st.session_state["menu_layout"] = synced
-                    _, f_msg = _save_layout(synced)
+                    parsed_new = None
+                    try:
+                        cand = json.loads(synced_json_val)
+                        if isinstance(cand, dict):
+                            parsed_new = cand
+                    except Exception:
+                        parsed_new = None
+
+                    target_layout = _sync_layout_with_modules(
+                        parsed_new if parsed_new is not None else st.session_state["menu_layout"],
+                        available_menu_names,
+                    )
+                    st.session_state["menu_layout"] = target_layout
+                    _, f_msg = _save_layout(target_layout)
                     st.session_state["menu_drag_mode"] = False
                     st.session_state["save_alert_msg"] = f"메뉴 순서가 저장되고 적용되었습니다. ({f_msg})"
                     st.rerun()
