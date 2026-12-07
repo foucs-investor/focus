@@ -1549,7 +1549,7 @@ def render():
         "자료 가져오는 곳: "
         "[https://data.krx.co.kr/contents/MDC/MAIN/main/index.cmd]"
         "(https://data.krx.co.kr/contents/MDC/MAIN/main/index.cmd)\n"
-        "[12010] 투자자별 순매수상위종목\n"
+        "[12010] 투자자별 순매수상위종목, \n"
         "[12001] 전종목 시세"
     )
 
