@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import traceback
+from urllib.parse import unquote
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -158,14 +159,16 @@ def _load_saved_layout() -> dict[str, list[str]]:
     return {grp: list(items) for grp, items in DEFAULT_GROUP_MENUS.items()}
 
 
-def _save_layout(layout: dict[str, list[str]]) -> None:
+def _save_layout(layout: dict[str, list[str]]) -> bool:
     try:
         LAYOUT_CONFIG_PATH.write_text(
             json.dumps(layout, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-    except Exception:
-        pass
+        return True
+    except Exception as exc:
+        print(f"[save_layout] 저장 실패: {exc}")
+        return False
 
 
 def _sync_layout_with_modules(layout: dict[str, list[str]], available_menus: list[str]) -> dict[str, list[str]]:
@@ -194,26 +197,64 @@ def _sync_layout_with_modules(layout: dict[str, list[str]], available_menus: lis
     return synced
 
 
-def _render_html5_drag_mode(grouped_menus: dict[str, list[str]], selected_menu: str | None) -> None:
-    """드래그 모드 전용 HTML5 드래그 앤 드롭 보드"""
-    payload_json = json.dumps(grouped_menus, ensure_ascii=False)
-    sel_json = json.dumps(selected_menu or "", ensure_ascii=False)
+def _decode_compact_payload(raw_payload: str, index_to_menu: list[str]) -> dict[str, list[str]] | None:
+    """인덱스 기반 압축 포맷 또는 일반 JSON 포맷을 복원"""
+    if not raw_payload:
+        return None
+    text = unquote(raw_payload).strip()
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return None
+
+    if not isinstance(parsed, dict):
+        return None
+
+    result: dict[str, list[str]] = {grp: [] for grp in GROUP_NAMES}
+    for grp in GROUP_NAMES:
+        items = parsed.get(grp, [])
+        if not isinstance(items, list):
+            continue
+        for entry in items:
+            if isinstance(entry, int) and 0 <= entry < len(index_to_menu):
+                result[grp].append(index_to_menu[entry])
+            elif isinstance(entry, str):
+                result[grp].append(entry)
+    return result
+
+
+def _render_html5_drag_mode(
+    grouped_menus: dict[str, list[str]],
+    selected_menu: str | None,
+    all_menus: list[str],
+) -> None:
+    """드래그 결과를 인덱스 배열로 압축해 Python 서버로 정확히 전달하는 드래그 보드"""
+    menu_to_idx = {name: i for i, name in enumerate(all_menus)}
+    compact_groups = {
+        grp: [menu_to_idx[m] for m in grouped_menus.get(grp, []) if m in menu_to_idx]
+        for grp in GROUP_NAMES
+    }
+
+    menus_json = json.dumps(all_menus, ensure_ascii=False)
+    compact_json = json.dumps(compact_groups, ensure_ascii=False)
+    sel_idx = menu_to_idx.get(selected_menu or "", -1)
 
     html_code = f"""
     <div id="dnd-root" style="font-family: sans-serif; color: #f8fafc;">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
         <span style="font-size:11.5px; color:#94a3b8;">드래그 후 [저장 및 반영] 클릭</span>
-        <button id="save-dnd-btn" style="background:#0284c7; color:#fff; border:none; border-radius:5px; padding:5px 10px; font-size:12px; font-weight:700; cursor:pointer;">
+        <button id="save-dnd-btn" type="button" style="background:#0284c7; color:#fff; border:none; border-radius:5px; padding:5px 10px; font-size:12px; font-weight:700; cursor:pointer;">
           저장 및 반영
         </button>
       </div>
       <div id="dnd-groups"></div>
     </div>
     <script>
-      const initialGroups = {payload_json};
-      const selectedMenu = {sel_json};
+      const menuNames = {menus_json};
+      const initialCompact = {compact_json};
+      const selectedIdx = {sel_idx};
       const groupOrder = ["매일", "매주", "수시로"];
-      let state = JSON.parse(JSON.stringify(initialGroups));
+      let state = JSON.parse(JSON.stringify(initialCompact));
       let dragged = null;
 
       function renderBoard() {{
@@ -247,22 +288,23 @@ def _render_html5_drag_mode(grouped_menus: dict[str, list[str]], selected_menu: 
             e.preventDefault();
             box.style.borderColor = "#334155";
             if (!dragged) return;
-            const item = state[dragged.grp].splice(dragged.idx, 1)[0];
-            state[grp].push(item);
+            const movedId = state[dragged.grp].splice(dragged.idx, 1)[0];
+            state[grp].push(movedId);
             dragged = null;
             renderBoard();
           }});
 
-          (state[grp] || []).forEach((item, idx) => {{
+          (state[grp] || []).forEach((menuId, idx) => {{
+            const label = menuNames[menuId] || "";
             const row = document.createElement("div");
             row.draggable = true;
-            row.textContent = (item === selectedMenu ? "● " : "⋮⋮ ") + item;
+            row.textContent = (menuId === selectedIdx ? "● " : "⋮⋮ ") + label;
             row.style.padding = "5px 8px";
             row.style.margin = "3px 0";
             row.style.borderRadius = "4px";
             row.style.fontSize = "12.5px";
             row.style.cursor = "grab";
-            row.style.background = item === selectedMenu ? "#1d4ed8" : "#1e293b";
+            row.style.background = menuId === selectedIdx ? "#1d4ed8" : "#1e293b";
             row.style.color = "#f8fafc";
             row.style.border = "1px solid #475569";
 
@@ -281,8 +323,8 @@ def _render_html5_drag_mode(grouped_menus: dict[str, list[str]], selected_menu: 
               e.preventDefault();
               e.stopPropagation();
               if (!dragged) return;
-              const moving = state[dragged.grp].splice(dragged.idx, 1)[0];
-              state[grp].splice(idx, 0, moving);
+              const movedId = state[dragged.grp].splice(dragged.idx, 1)[0];
+              state[grp].splice(idx, 0, movedId);
               dragged = null;
               renderBoard();
             }});
@@ -295,19 +337,16 @@ def _render_html5_drag_mode(grouped_menus: dict[str, list[str]], selected_menu: 
       }}
 
       document.getElementById("save-dnd-btn").addEventListener("click", () => {{
-        const jsonStr = JSON.stringify(state);
-        try {{
-          window.parent.sessionStorage.setItem("pending_menu_layout_json", jsonStr);
-        }} catch (err) {{}}
+        const compactStr = JSON.stringify(state);
         const parentUrl = new URL(window.parent.location.href);
-        parentUrl.searchParams.set("dnd_applied", "1");
+        parentUrl.searchParams.set("dnd_payload", compactStr);
         window.parent.location.href = parentUrl.toString();
       }});
 
       renderBoard();
     </script>
     """
-    components.html(html_code, height=550, scrolling=True)
+    components.html(html_code, height=560, scrolling=True)
 
 
 modules_dict, module_load_errors = load_modules()
@@ -321,13 +360,19 @@ if "menu_layout" not in st.session_state:
 else:
     st.session_state["menu_layout"] = _sync_layout_with_modules(st.session_state["menu_layout"], available_menu_names)
 
-# 드래그 저장 후 반영 처리
-if "dnd_applied" in st.query_params:
+# 브라우저에서 전달된 드래그 순서(dnd_payload) 수신 -> JSON 파일 저장 및 세션 반영
+if "dnd_payload" in st.query_params:
+    raw_q = st.query_params.get("dnd_payload", "")
+    decoded_layout = _decode_compact_payload(str(raw_q), available_menu_names)
     try:
-        del st.query_params["dnd_applied"]
+        del st.query_params["dnd_payload"]
     except Exception:
         pass
-    st.session_state["menu_layout"] = _sync_layout_with_modules(_load_saved_layout(), available_menu_names)
+
+    if decoded_layout is not None:
+        synced_new = _sync_layout_with_modules(decoded_layout, available_menu_names)
+        st.session_state["menu_layout"] = synced_new
+        _save_layout(synced_new)
     st.session_state["menu_drag_mode"] = False
     st.rerun()
 
@@ -359,6 +404,7 @@ with st.sidebar:
             _render_html5_drag_mode(
                 st.session_state["menu_layout"],
                 st.session_state.get("selected_menu_name"),
+                available_menu_names,
             )
         else:
             if st.button("🔀 드래그 모드로 순서 수정", key="enter_drag_mode_btn", use_container_width=True):
