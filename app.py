@@ -515,6 +515,3 @@ if module_load_errors:
 selected_menu_name = st.session_state.get("selected_menu_name")
 if selected_menu_name and selected_menu_name in modules_dict:
     modules_dict[selected_menu_name].render()
-```[cite: 1]
-
-실제 브라우저에서 보셨을 때 버튼 높이(조금 더 줄이거나 넉넉히 둘지)나 글자 정렬 상태가 어떨지 확인해 보시고, 미세 조정이 필요하면 말씀해 주세요.
