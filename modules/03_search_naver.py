@@ -580,7 +580,7 @@ def create_excel_with_hyperlinks(df, sheet_name="블로그글"):
 
 
 # ==============================================================================
-# 6. 차트 생성 (상단: 13_RS.py 형태 주가·단계·돌파·거래량 / 하단: 블로그 검색량)
+# 6. 차트 생성 (1단: 주가·이동평균선·주가 단계 / 2단: 거래량 / 3단: 블로그 검색량)
 # ==============================================================================
 def build_price_and_blog_chart(
     result_df: pd.DataFrame,
@@ -595,7 +595,7 @@ def build_price_and_blog_chart(
     all_dates_idx = pd.date_range(start=price_start_dt.normalize(), end=price_end_dt.normalize(), freq="D")
     base_df = pd.DataFrame({"Date": all_dates_idx.strftime("%Y-%m-%d")})
 
-    # 블로그 일별 검색량 집계 (기존 로직 유지)
+    # 3단 블로그 일별 검색량 집계
     blog_counts = (
         result_df.groupby("날짜")
         .size()
@@ -616,17 +616,22 @@ def build_price_and_blog_chart(
         "ref_ma_label": "150일선",
     }
 
+    top_title = (
+        f"주가 차트 ({ticker} · 주가 / 이동평균선 / 주가 단계)"
+        if (has_stock and ticker)
+        else "주가 차트 (주가 / 이동평균선 / 주가 단계)"
+    )
+
     fig = make_subplots(
-        rows=2,
+        rows=3,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.14,
-        row_heights=[0.68, 0.32],
+        vertical_spacing=0.11,
+        row_heights=[0.50, 0.22, 0.28],
         subplot_titles=(
-            f"주가·4단계·돌파·거래량 (최근 1년 · {ticker})"
-            if (has_stock and ticker)
-            else "주가·4단계·돌파·거래량 (최근 1년)",
-            "블로그 검색량 (일별 글 건수)",
+            top_title,
+            "거래량",
+            "블로그 검색량",
         ),
     )
 
@@ -650,19 +655,16 @@ def build_price_and_blog_chart(
 
             if "MA150" in stock_win.columns and stock_win["MA150"].notna().any():
                 s_stage_ma = pd.Series(stock_win["MA150"].to_numpy(dtype=float), index=s_dt_idx)
-                stage_ma_lbl = "150일선"
             elif "MA50" in stock_win.columns and stock_win["MA50"].notna().any():
                 s_stage_ma = pd.Series(stock_win["MA50"].to_numpy(dtype=float), index=s_dt_idx)
-                stage_ma_lbl = "50일선"
             else:
                 s_stage_ma = s_close.rolling(window=20, min_periods=5).mean()
-                stage_ma_lbl = "20일선"
 
             stages = _classify_stage_sequence(s_close, s_stage_ma, slope_lookback=20)
             stage_series = pd.Series(stages, index=s_dt_idx, dtype=str)
             stage_blocks = _build_stage_blocks(s_dt_idx, stages)
 
-            # 13_RS.py 스타일: 단계별 구간 음영 및 짧은 라벨
+            # 1단: 주가 단계 구간 음영 및 단계 라벨
             for blk in stage_blocks:
                 st_lbl = blk["stage"]
                 style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE["데이터 부족"])
@@ -690,7 +692,7 @@ def build_price_and_blog_chart(
                         font=dict(size=9.5, color=style["line"]),
                     )
 
-            # 13_RS.py 스타일: 단계별 종가 라인
+            # 1단: 주가 라인 (단계별 색상)
             seen_stages: set[str] = set()
             for blk in stage_blocks:
                 s_i = blk["start_idx"]
@@ -715,7 +717,7 @@ def build_price_and_blog_chart(
                         customdata=seg_stages,
                         hovertemplate=(
                             "날짜: %{x|%Y-%m-%d}<br>"
-                            "종가: %{y:,.0f}원<br>"
+                            "주가: %{y:,.0f}원<br>"
                             "단계: %{customdata}<extra></extra>"
                         ),
                     ),
@@ -723,7 +725,7 @@ def build_price_and_blog_chart(
                     col=1,
                 )
 
-            # 이동평균선 표시
+            # 1단: 이동평균선 표시
             for col_name, line_lbl, line_col, dash_pat in [
                 ("MA150", "150일선", "#f97316", "dash"),
                 ("MA50", "50일선", "#38bdf8", "dot"),
@@ -744,7 +746,7 @@ def build_price_and_blog_chart(
                         col=1,
                     )
 
-            # 13_RS.py 스타일: 최근 돌파 시점 탐지 및 표시
+            # 1단: 최근 돌파 시점 탐지 및 표시
             for ma_col, ma_lbl in [("MA150", "150일선"), ("MA50", "50일선"), ("MA200", "200일선")]:
                 if ma_col in stock_win.columns and stock_win[ma_col].notna().any():
                     s_cand_ma = pd.Series(stock_win[ma_col].to_numpy(dtype=float), index=s_dt_idx)
@@ -768,13 +770,13 @@ def build_price_and_blog_chart(
                         name=f"최근돌파 ({brk_d_str})",
                         marker=dict(
                             symbol="triangle-up",
-                            size=14,
+                            size=13,
                             color="#facc15",
                             line=dict(color="#0f172a", width=1.3),
                         ),
                         hovertemplate=(
                             f"최근 돌파: {brk_d_str}<br>"
-                            "돌파 종가: %{y:,.0f}원<br>"
+                            "돌파 주가: %{y:,.0f}원<br>"
                             f"거래량(4봉평균비): {brk_info['vol_ratio_4p']:.2f}배 "
                             f"({brk_info['ref_ma_label']} 돌파)<extra></extra>"
                         ),
@@ -782,7 +784,7 @@ def build_price_and_blog_chart(
                     row=1,
                     col=1,
                 )
-                for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain")]:
+                for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain"), ("x3", "y3 domain")]:
                     fig.add_shape(
                         type="line",
                         x0=brk_dt_val,
@@ -792,7 +794,7 @@ def build_price_and_blog_chart(
                         xref=xref_name,
                         yref=yref_name,
                         line=dict(color="#facc15", width=1.2, dash="dot"),
-                        opacity=0.85,
+                        opacity=0.8,
                         layer="above",
                     )
                 fig.add_annotation(
@@ -811,7 +813,7 @@ def build_price_and_blog_chart(
                     font=dict(size=10.5, color="#0f172a"),
                 )
 
-            # 13_RS.py 스타일: 등락 색상 거래량 막대 + 4봉 평균선
+            # 2단: 분리된 거래량 차트
             close_arr = s_close.to_numpy(dtype=float)
             prev_close_arr = np.roll(close_arr, 1)
             prev_close_arr[0] = close_arr[0] if len(close_arr) > 0 else 0.0
@@ -821,11 +823,11 @@ def build_price_and_blog_chart(
                 go.Bar(
                     x=s_vol.index,
                     y=s_vol.to_numpy(dtype=float),
-                    name="일별 거래량",
-                    marker=dict(color=vol_colors, opacity=0.72),
+                    name="거래량",
+                    marker=dict(color=vol_colors, opacity=0.75),
                     hovertemplate="날짜: %{x|%Y-%m-%d}<br>거래량: %{y:,.0f}주<extra></extra>",
                 ),
-                row=1,
+                row=2,
                 col=1,
             )
             fig.add_trace(
@@ -837,11 +839,11 @@ def build_price_and_blog_chart(
                     line=dict(color="#38bdf8", width=1.4, dash="dot"),
                     hovertemplate="날짜: %{x|%Y-%m-%d}<br>4일 평균 거래량: %{y:,.0f}주<extra></extra>",
                 ),
-                row=1,
+                row=2,
                 col=1,
             )
 
-    # 하단 차트: 블로그 검색량 (기존 유지)
+    # 3단: 블로그 검색량 차트
     fig.add_trace(
         go.Bar(
             x=blog_merged["dt"],
@@ -850,32 +852,32 @@ def build_price_and_blog_chart(
             marker=dict(color="#22c55e"),
             hovertemplate="날짜: %{x|%Y-%m-%d}<br>블로그 검색량: %{y}건<extra></extra>",
         ),
-        row=2,
+        row=3,
         col=1,
     )
 
     for ann in fig.layout.annotations:
-        if ann.text and ann.text.startswith(("주가·", "블로그 검색량")):
+        if ann.text and ann.text.startswith(("주가 차트", "거래량", "블로그 검색량")):
             ann.font.size = 11.5
             ann.font.color = "#e2e8f0"
 
     fig.update_layout(
         title=dict(
-            text=f"<b>📈 {keyword} — 주가(4단계·돌파) & 블로그 검색량</b>",
+            text=f"<b>📈 {keyword} — 주가 차트 · 거래량 · 블로그 검색량</b>",
             font=dict(size=15, color="#f8fafc"),
             x=0.01,
-            y=0.98,
+            y=0.985,
         ),
         template="plotly_dark",
         paper_bgcolor="#0b1120",
         plot_bgcolor="#0f172a",
-        height=720,
-        margin=dict(l=55, r=20, t=115, b=55),
+        height=780,
+        margin=dict(l=58, r=20, t=120, b=55),
         hovermode="x unified",
         legend=dict(
             orientation="h",
             yanchor="bottom",
-            y=1.06,
+            y=1.055,
             xanchor="left",
             x=0.0,
             font=dict(size=10),
@@ -895,18 +897,27 @@ def build_price_and_blog_chart(
     fig.update_xaxes(
         type="date",
         range=[price_start_dt, price_end_dt],
-        title=dict(text="날짜 (YYYY-MM-DD)", font=dict(size=11)),
-        tickformat="%Y-%m-%d",
-        tickangle=-25,
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.12)",
         tickfont=dict(size=10),
         row=2,
         col=1,
     )
+    fig.update_xaxes(
+        type="date",
+        range=[price_start_dt, price_end_dt],
+        title=dict(text="날짜 (YYYY-MM-DD)", font=dict(size=11)),
+        tickformat="%Y-%m-%d",
+        tickangle=-25,
+        showgrid=True,
+        gridcolor="rgba(148, 163, 184, 0.12)",
+        tickfont=dict(size=10),
+        row=3,
+        col=1,
+    )
 
     fig.update_yaxes(
-        title=dict(text="가격 / 거래량", font=dict(size=11)),
+        title=dict(text="주가 (원)", font=dict(size=11)),
         tickformat=",",
         tickfont=dict(size=10),
         showgrid=True,
@@ -914,16 +925,25 @@ def build_price_and_blog_chart(
         row=1,
         col=1,
     )
+    fig.update_yaxes(
+        title=dict(text="거래량 (주)", font=dict(size=11)),
+        tickformat=",",
+        tickfont=dict(size=9.5),
+        showgrid=True,
+        gridcolor="rgba(148, 163, 184, 0.14)",
+        row=2,
+        col=1,
+    )
 
     max_cnt = max(int(blog_merged["블로그건수"].max()), 1)
     fig.update_yaxes(
-        title=dict(text="블로그 건수", font=dict(size=11)),
+        title=dict(text="검색량 (건)", font=dict(size=11)),
         tickfont=dict(size=10),
         range=[0, max_cnt * 1.25],
         dtick=max(1, max_cnt // 4),
         showgrid=True,
         gridcolor="rgba(148, 163, 184, 0.14)",
-        row=2,
+        row=3,
         col=1,
     )
 
@@ -937,7 +957,7 @@ def render():
     st.title("🔍 네이버 블로그 제목 키워드 검색기")
     st.markdown(
         "네이버 블로그에서 검색 키워드가 **제목에 포함된 글**만 필터링해 최근 작성일 순으로 확인하고, "
-        "**최근 1년 주가·4단계·최근 돌파 시점·거래량과 하단 블로그 검색량**을 함께 비교합니다."
+        "**최근 1년 주가 차트(주가·이평선·주가 단계)·분리된 거래량·하단 블로그 검색량**을 함께 비교합니다."
     )
 
     with st.expander("🔑 네이버 API 키 설정", expanded=False):
@@ -1255,7 +1275,7 @@ def render():
             )
 
         with right_col:
-            st.subheader("📊 주가 및 블로그 검색량 추이")
+            st.subheader("📊 주가 차트 · 거래량 · 블로그 검색량")
             fig, brk_info = build_price_and_blog_chart(
                 result_df=result_df,
                 df_stock=df_stock,
