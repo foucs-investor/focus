@@ -1,4 +1,4 @@
-# 06_cup_with_handle.py
+# 06_cup_with_handle_3.py
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
@@ -71,6 +71,14 @@ STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
         "short": "N/A",
     },
 }
+
+
+def _build_fnguide_url(code: str) -> str:
+    """종목코드 기반 FnGuide 기업 상세 URL 생성"""
+    clean_code = "".join(ch for ch in str(code or "").strip().split(".")[0] if ch.isalnum())
+    if clean_code.isdigit():
+        clean_code = clean_code.zfill(6)
+    return f"https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={clean_code}"
 
 
 def _normalize_market_label(raw_market: str) -> str:
@@ -625,6 +633,7 @@ def _analyze_stock_item(
         "name": name,
         "market": market,
         "sector": sector or "기타",
+        "fnguide_url": _build_fnguide_url(code),
         "benchmark": bench_label,
         "is_cwh_match": bool(cwh_info is not None),
         "stage": curr_stage,
@@ -653,7 +662,7 @@ def _analyze_stock_item(
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
-    """13_RS 스타일 3단 차트 (200일선, Cup, Handle 범례 삭제 버전) Plotly JSON 생성"""
+    """13_RS 스타일 3단 차트 + 단계 왼쪽 FnGuide 링크 + 최근 돌파 표기 Plotly JSON 생성"""
     dates = pd.to_datetime(item["dates"])
     s_close = pd.Series(item["closes"], index=dates, dtype=float)
     vol_s = pd.Series(item["vols"], index=dates, dtype=float)
@@ -681,6 +690,8 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
     brk_date_str = str(item.get("latest_breakout_date_str") or "")
     brk_px = item.get("latest_breakout_price")
     vol_ratio = float(item.get("vol_ratio", 0.0))
+    fnguide_url = str(item.get("fnguide_url") or _build_fnguide_url(item.get("code", "")))
+    curr_stage_short = STAGE_VISUAL_STYLE.get(str(item.get("stage") or STAGE_NA), STAGE_VISUAL_STYLE[STAGE_NA])["short"]
 
     fig = make_subplots(
         rows=3,
@@ -706,6 +717,20 @@ def _build_plotly_chart_json_13rs_cwh(item: dict) -> str:
                 yshift=8,
                 font=dict(size=9.5, color=style["line"]),
             )
+
+    # 차트의 단계 왼쪽에 FnGuide 기업 링크 배치
+    fig.add_annotation(
+        x=0.72,
+        y=1.0,
+        xref="paper",
+        yref="y domain",
+        text=f"<a href='{fnguide_url}' target='_blank' style='color:#38bdf8;text-decoration:none;font-weight:bold;'>🔗 FnGuide</a> · {curr_stage_short}",
+        showarrow=False,
+        xanchor="right",
+        yanchor="bottom",
+        yshift=4,
+        font=dict(size=10, color="#38bdf8"),
+    )
 
     seen_stages: set[str] = set()
     for blk in ordered_blocks:
@@ -1044,7 +1069,7 @@ def _find_korean_font_path() -> str | None:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
-    """업종(섹터)별 내림차순 정렬된 13_RS 3단 차트 PDF 생성 (200일선, Cup, Handle 범례 삭제 버전)"""
+    """업종(섹터)별 내림차순 정렬 및 클릭 가능한 FnGuide 링크가 포함된 13_RS 3단 차트 PDF 생성"""
     font_path = _find_korean_font_path()
     kr_prop = fm.FontProperties(fname=font_path) if font_path else None
     if font_path:
@@ -1115,6 +1140,8 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
                 bench_label = it.get("benchmark", "KOSPI")
                 sec_name = str(it.get("sector") or "기타")
                 sec_cnt = sec_counts[sec_name]
+                fnguide_url = str(it.get("fnguide_url") or _build_fnguide_url(it.get("code", "")))
+                curr_stage_short = STAGE_VISUAL_STYLE.get(str(it.get("stage") or STAGE_NA), STAGE_VISUAL_STYLE[STAGE_NA])["short"]
 
                 for i in range(len(dates) - 1):
                     style = STAGE_VISUAL_STYLE.get(stages[i], STAGE_VISUAL_STYLE[STAGE_NA])
@@ -1191,14 +1218,43 @@ def _generate_pdf_bytes_13rs_cwh(items: list[dict], run_date_str: str) -> bytes:
                     if kr_prop and brk_box:
                         brk_box.set_fontproperties(kr_prop)
 
+                # 단계 왼쪽에 클릭 가능한 FnGuide 링크 배치
+                link_ann = ax_top.annotate(
+                    "FnGuide",
+                    xy=(0.76, 1.02),
+                    xycoords="axes fraction",
+                    fontsize=7.2,
+                    fontweight="bold",
+                    color="#1d4ed8",
+                    ha="right",
+                    va="bottom",
+                    url=fnguide_url,
+                )
+                if kr_prop and link_ann:
+                    link_ann.set_fontproperties(kr_prop)
+
+                stage_ann = ax_top.text(
+                    0.99,
+                    1.02,
+                    curr_stage_short,
+                    transform=ax_top.transAxes,
+                    fontsize=7.2,
+                    fontweight="bold",
+                    color="#0f766e",
+                    ha="right",
+                    va="bottom",
+                )
+                if kr_prop and stage_ann:
+                    stage_ann.set_fontproperties(kr_prop)
+
                 sub_title = (
                     f"[{sec_name}({sec_cnt}개)] {str(it['name'])[:12]}({it['code']}) "
                     f"{it['curr_price']:,.0f}원 | RS {it['curr_rs']:+.2f}%"
                 )
                 if kr_prop:
-                    ax_top.set_title(sub_title, fontsize=7.5, fontweight="bold", pad=5, loc="left", fontproperties=kr_prop)
+                    ax_top.set_title(sub_title, fontsize=7.5, fontweight="bold", pad=12, loc="left", fontproperties=kr_prop)
                 else:
-                    ax_top.set_title(sub_title, fontsize=7.5, fontweight="bold", pad=5, loc="left")
+                    ax_top.set_title(sub_title, fontsize=7.5, fontweight="bold", pad=12, loc="left")
 
                 ax_top.tick_params(axis="x", labelbottom=False)
                 ax_top.tick_params(axis="y", labelsize=7)
@@ -1465,8 +1521,14 @@ def render():
                 if idx >= len(items):
                     break
                 with cols[c_idx]:
+                    it_curr = items[idx]
+                    fnguide_href = it_curr.get("fnguide_url") or _build_fnguide_url(it_curr.get("code", ""))
+                    st.markdown(
+                        f"**{it_curr['name']} ({it_curr['code']})** · <a href='{fnguide_href}' target='_blank'>🔗 FnGuide 바로가기</a>",
+                        unsafe_allow_html=True,
+                    )
                     fig_obj = pio.from_json(cached["chart_jsons"][idx])
-                    st.plotly_chart(fig_obj, use_container_width=True, key=f"cwh_chart_{items[idx]['code']}_{idx}")
+                    st.plotly_chart(fig_obj, use_container_width=True, key=f"cwh_chart_{it_curr['code']}_{idx}")
 
 
 if __name__ == "__main__":
