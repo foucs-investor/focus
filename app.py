@@ -20,62 +20,71 @@ st.markdown(
 <style>
     /* 사이드바 내부 여백을 줄여 한 화면에 메뉴가 최대한 보이도록 구성 */
     div[data-testid="stSidebar"] > div:first-child {
-        padding-top: 0.6rem !important;
-        padding-bottom: 0.6rem !important;
+        padding-top: 0.5rem !important;
+        padding-bottom: 0.5rem !important;
     }
     .sidebar-header {
-        font-size: 1.05rem;
+        font-size: 1.02rem;
         font-weight: bold;
         color: #f8fafc;
         margin-top: 0px;
-        margin-bottom: 6px;
+        margin-bottom: 5px;
     }
     .menu-group-title {
-        font-size: 0.84rem;
+        font-size: 0.82rem;
         font-weight: 700;
         color: #38bdf8;
         margin-top: 0px;
-        margin-bottom: 3px;
+        margin-bottom: 2px;
         padding-left: 2px;
-        line-height: 1.15;
+        line-height: 1.1;
     }
     .future-menu-box {
         border: 1.5px dashed #4B6B94;
         background-color: #132238;
         border-radius: 8px;
-        padding: 8px 10px;
+        padding: 7px 9px;
         text-align: center;
         color: #dbeafe;
         font-weight: bold;
-        margin-top: 8px;
-        font-size: 0.8rem;
-        line-height: 1.25;
+        margin-top: 6px;
+        font-size: 0.78rem;
+        line-height: 1.2;
     }
     /* 사이드바 내 그룹 카드(st.container(border=True)) 컴팩트 스타일 */
     div[data-testid="stSidebar"] div[data-testid="stVerticalBlockBorderWrapper"] {
         background-color: #070c16 !important;
         border: 1px solid #131f33 !important;
-        border-radius: 9px !important;
-        padding: 5px 7px 4px 7px !important;
-        margin-bottom: 6px !important;
+        border-radius: 8px !important;
+        padding: 4px 6px 3px 6px !important;
+        margin-bottom: 5px !important;
     }
     div[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
-        gap: 0.16rem !important;
+        gap: 0.12rem !important;
     }
-    /* 메뉴 버튼을 조밀한 좌측 정렬 다크 행 스타일로 지정 */
+    /* 메뉴 버튼을 기존 대비 약 70% 높이 및 좌측 정렬로 지정 */
     div[data-testid="stSidebar"] .stButton > button {
+        display: flex !important;
         justify-content: flex-start !important;
+        align-items: center !important;
         text-align: left !important;
-        padding: 0.24rem 0.55rem !important;
-        min-height: 1.65rem !important;
+        width: 100% !important;
+        padding: 0.16rem 0.5rem !important;
+        min-height: 1.15rem !important;
         height: auto !important;
-        line-height: 1.15 !important;
-        font-size: 0.8rem !important;
+        line-height: 1.1 !important;
+        font-size: 0.78rem !important;
         border-radius: 6px !important;
         background-color: #0a101d !important;
         color: #f8fafc !important;
         border: 1px solid #172236 !important;
         margin-bottom: 0px !important;
+    }
+    div[data-testid="stSidebar"] .stButton > button > div,
+    div[data-testid="stSidebar"] .stButton > button p {
+        text-align: left !important;
+        width: 100% !important;
+        margin: 0 !important;
     }
     div[data-testid="stSidebar"] .stButton > button:hover {
         border-color: #2563eb !important;
