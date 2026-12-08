@@ -446,33 +446,75 @@ def _build_google_search_url(code: str, name: str = "") -> str:
     return GOOGLE_SEARCH_URL_TEMPLATE.format(query=quote_plus(query_text))
 
 
+def _format_sector_stats_summary(df: pd.DataFrame) -> str:
+    """표시된 종목들의 업종(섹터)별 종목 수 통계를 '업종명 N' 형태로 요약"""
+    if df is None or df.empty:
+        return "업종 정보 없음"
+    sector_s = df[("종목 기본정보", "업종")].astype(str).str.strip().replace("", "미분류")
+    counts = sector_s.value_counts()
+    parts = [f"{sec} {int(cnt)}" for sec, cnt in counts.items()]
+    return " · ".join(parts)
+
+
 def _write_single_rank_sheet(
     ws,
     df: pd.DataFrame,
     mode: str,
     sheet_label: str,
 ) -> None:
-    """단일 워크시트에 2단 병합 헤더 및 순위 데이터를 기록"""
-    ws.freeze_panes = "G3"
+    """
+    단일 워크시트에 업종별 갯수 통계, 2단 병합 헤더 및 순위 데이터를 기록:
+    1행: 업종별 갯수 통계 요약 배너
+    2행: 그룹 헤더 (종목 기본정보 / 시가총액 대비 순위 / 매수대금 순위)
+    3행: 세부 컬럼 헤더
+    4행~: 종목 데이터
+    """
+    ws.freeze_panes = "G4"
 
     mcap_rank_group = "시가총액 대비 매수 순위" if mode == "매수상위" else "시가총액 대비 순매수 순위"
     amt_rank_group = "매수대금 순위" if mode == "매수상위" else "순매수대금 순위"
 
+    thin_side = Side(border_style="thin", color="CBD5E1")
+    med_divider = Side(border_style="medium", color="475569")
+
+    # 1행: 시트별 업종별 갯수 통계
+    sector_summary = _format_sector_stats_summary(df)
+    stats_text = f"[{sheet_label}] 업종별 갯수 통계 (총 {len(df):,}개 종목): {sector_summary}"
+    ws.row_dimensions[1].height = 24
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=18)
+    stats_fill = PatternFill(start_color="EFF6FF", end_color="EFF6FF", fill_type="solid")
+    stats_font = Font(name="맑은 고딕", size=9.5, bold=True, color="1E3A8A")
+    for c_idx in range(1, 19):
+        scell = ws.cell(row=1, column=c_idx)
+        if c_idx == 1:
+            scell.value = stats_text
+        scell.fill = stats_fill
+        scell.font = stats_font
+        scell.alignment = Alignment(
+            horizontal="left",
+            vertical="center",
+            wrap_text=True,
+        )
+        scell.border = Border(
+            left=thin_side,
+            right=thin_side,
+            top=thin_side,
+            bottom=med_divider,
+        )
+
+    # 2행: 그룹 병합 헤더
     group_specs = [
         (1, 6, f"종목 기본정보 ({sheet_label})", "164E63"),
         (7, 12, mcap_rank_group, "0F766E"),
         (13, 18, amt_rank_group, "15803D"),
     ]
-    thin_side = Side(border_style="thin", color="CBD5E1")
-    med_divider = Side(border_style="medium", color="475569")
-
-    ws.row_dimensions[1].height = 24
+    ws.row_dimensions[2].height = 24
     for start_col, end_col, title_text, hex_bg in group_specs:
-        ws.merge_cells(start_row=1, start_column=start_col, end_row=1, end_column=end_col)
+        ws.merge_cells(start_row=2, start_column=start_col, end_row=2, end_column=end_col)
         fill = PatternFill(start_color=hex_bg, end_color=hex_bg, fill_type="solid")
         font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
         for c_idx in range(start_col, end_col + 1):
-            cell = ws.cell(row=1, column=c_idx)
+            cell = ws.cell(row=2, column=c_idx)
             if c_idx == start_col:
                 cell.value = title_text
             cell.fill = fill
@@ -495,9 +537,10 @@ def _write_single_rank_sheet(
         *orig_sub_headers[3:],
     ]
 
-    ws.row_dimensions[2].height = 22
+    # 3행: 세부 헤더
+    ws.row_dimensions[3].height = 22
     for c_idx, h_text in enumerate(sub_headers, start=1):
-        cell = ws.cell(row=2, column=c_idx, value=h_text)
+        cell = ws.cell(row=3, column=c_idx, value=h_text)
         bg_hex = "1E293B" if c_idx <= 12 else "1D4ED8"
         cell.fill = PatternFill(start_color=bg_hex, end_color=bg_hex, fill_type="solid")
         cell.font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
@@ -516,7 +559,7 @@ def _write_single_rank_sheet(
     top_rank_font = Font(name="맑은 고딕", size=10, bold=True, color="B91C1C")
     zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
 
-    for r_offset, row_vals in enumerate(df.itertuples(index=False), start=3):
+    for r_offset, row_vals in enumerate(df.itertuples(index=False), start=4):
         ws.row_dimensions[r_offset].height = 20
         code_val = str(row_vals[0] or "").strip()
         name_val = str(row_vals[1] or "").strip()
@@ -617,16 +660,6 @@ def _export_multi_sheet_xlsx(
     wb.save(buf)
     buf.seek(0)
     return buf.getvalue()
-
-
-def _format_sector_stats_summary(df: pd.DataFrame) -> str:
-    """표시된 종목들의 섹터(업종)별 종목 수 통계를 '섹터명 N' 형태로 요약"""
-    if df is None or df.empty:
-        return "섹터 정보 없음"
-    sector_s = df[("종목 기본정보", "업종")].astype(str).str.strip().replace("", "미분류")
-    counts = sector_s.value_counts()
-    parts = [f"{sec} {int(cnt)}" for sec, cnt in counts.items()]
-    return " · ".join(parts)
 
 
 # ==============================================================================
