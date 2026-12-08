@@ -1715,7 +1715,7 @@ def render():
 
                     link_chunks = []
                     for tg in rec_tags:
-                        q_url = _build_google_search_url(f"{rec['name']} {tg} 뉴스", period_code=period_code)
+                        q_url = _build_google_search_url(tg, period_code=period_code)
                         link_chunks.append(
                             f'<a href="{q_url}" target="_blank" rel="noopener noreferrer" '
                             f'style="color:#38bdf8;font-size:11.5px;text-decoration:none;">📰 #{tg} 뉴스 ↗</a>'
