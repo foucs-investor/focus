@@ -4,6 +4,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -175,6 +176,16 @@ def _parse_multiline_items(raw_text: str) -> list[str]:
             seen.add(ln)
             out.append(ln)
     return out
+
+
+def _build_google_search_url(query_text: str, period_code: str = "qdr:w") -> str:
+    """태그 검색어 기반 Google 검색 URL 생성 (참고 URL 파라미터 구조 반영)"""
+    q_clean = re.sub(r"\s+", " ", (query_text or "").strip())
+    encoded_q = quote_plus(q_clean)
+    base = f"https://www.google.com/search?q={encoded_q}&newwindow=1&source=lnt"
+    if period_code:
+        return f"{base}&tbs={period_code}"
+    return base
 
 
 # ==============================================================================
@@ -998,7 +1009,7 @@ def _build_plotly_chart(item: dict) -> go.Figure:
 
 
 # ==============================================================================
-# 엑셀 내보내기 (기업별_태그_오늘날짜.xlsx)
+# 엑셀 내보내기 & 업로드 파싱 (기업별_태그_오늘날짜.xlsx)
 # ==============================================================================
 def _export_records_to_xlsx(records: list[dict]) -> bytes:
     wb = openpyxl.Workbook()
@@ -1105,6 +1116,139 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
     return buf.getvalue()
 
 
+def _parse_uploaded_xlsx_records(
+    file_bytes: bytes,
+    listing_df: pd.DataFrame,
+    now_str: str,
+) -> tuple[list[dict], list[str]]:
+    """업로드된 기업별_태그_*.xlsx 파일을 파싱하여 레코드 리스트로 변환"""
+    errors: list[str] = []
+    try:
+        df = pd.read_excel(BytesIO(file_bytes), dtype=str).fillna("")
+    except Exception as e:
+        return [], [f"엑셀 파일을 읽는 중 오류가 발생했습니다: {e}"]
+
+    if df.empty:
+        return [], ["엑셀 파일에 데이터가 없습니다."]
+
+    # 컬럼명 정규화 매핑
+    col_map: dict[str, str] = {}
+    for col in df.columns:
+        c_norm = re.sub(r"\s+", "", str(col)).lower()
+        if c_norm in {"종목코드", "코드", "code", "ticker"}:
+            col_map["code"] = col
+        elif c_norm in {"기업", "기업명", "종목", "종목명", "company", "name"}:
+            col_map["name"] = col
+        elif c_norm in {"시장구분", "시장", "market"}:
+            col_map["market"] = col
+        elif c_norm in {"산업", "업종", "industry", "sector"}:
+            col_map["industry"] = col
+        elif c_norm in {"태그", "tags", "tag"}:
+            col_map["tags"] = col
+        elif c_norm in {"태그설명", "설명", "tag_descriptions", "descriptions"}:
+            col_map["tag_descriptions"] = col
+        elif c_norm in {"투자아이디어", "아이디어", "메모", "idea"}:
+            col_map["idea"] = col
+        elif c_norm in {"최종수정일시", "수정일시", "updated_at"}:
+            col_map["updated_at"] = col
+
+    if "name" not in col_map and "code" not in col_map:
+        return [], ["필수 컬럼('기업' 또는 '종목코드')을 찾을 수 없습니다."]
+    if "tags" not in col_map:
+        return [], ["필수 컬럼('태그')을 찾을 수 없습니다."]
+
+    parsed_list: list[dict] = []
+    for row_idx, row in df.iterrows():
+        raw_code = str(row[col_map["code"]]).strip() if "code" in col_map else ""
+        raw_name = str(row[col_map["name"]]).strip() if "name" in col_map else ""
+        raw_tags = str(row[col_map["tags"]]).strip() if "tags" in col_map else ""
+
+        if not (raw_code or raw_name):
+            continue
+
+        tags = _parse_multi_items(raw_tags)
+        if not tags:
+            errors.append(f"{row_idx + 2}행 ({raw_name or raw_code}): 태그가 없어 건너뛰었습니다.")
+            continue
+
+        lookup_q = raw_code if raw_code else raw_name
+        resolved_code, resolved_name, resolved_mkt = _resolve_company(lookup_q, listing_df)
+
+        final_code = raw_code.zfill(6) if (raw_code and raw_code.isdigit() and len(raw_code) <= 6) else (raw_code or resolved_code)
+        final_name = raw_name or resolved_name
+        raw_mkt = str(row[col_map["market"]]).strip() if "market" in col_map else ""
+        final_mkt = _normalize_market_label(raw_mkt) if raw_mkt else resolved_mkt
+
+        raw_ind = str(row[col_map["industry"]]).strip() if "industry" in col_map else ""
+        raw_descs = str(row[col_map["tag_descriptions"]]).strip() if "tag_descriptions" in col_map else ""
+        raw_idea = str(row[col_map["idea"]]).strip() if "idea" in col_map else ""
+        raw_upd = str(row[col_map["updated_at"]]).strip() if "updated_at" in col_map else ""
+
+        rec_id = final_code if final_code else final_name
+        parsed_list.append({
+            "id": rec_id,
+            "code": final_code,
+            "name": final_name,
+            "market": final_mkt,
+            "industry": raw_ind,
+            "tags": tags,
+            "tag_descriptions": _parse_multiline_items(raw_descs),
+            "idea": raw_idea,
+            "updated_at": raw_upd or now_str,
+        })
+
+    return parsed_list, errors
+
+
+def _merge_or_replace_records(
+    existing: list[dict],
+    incoming: list[dict],
+    mode: str = "merge",
+) -> list[dict]:
+    if mode == "replace":
+        deduped: list[dict] = []
+        seen_keys: set[str] = set()
+        for item in incoming:
+            key = (item.get("code") or item.get("name") or "").strip().lower()
+            if key and key not in seen_keys:
+                seen_keys.add(key)
+                deduped.append(item)
+        return deduped
+
+    # merge: 기존 레코드 유지하면서 동일 종목(코드 또는 기업명)은 최신 내용 및 태그/설명 병합
+    merged = [dict(r) for r in existing]
+    for inc in incoming:
+        inc_code = (inc.get("code") or "").strip()
+        inc_name = (inc.get("name") or "").strip()
+        match_idx = next(
+            (
+                i
+                for i, r in enumerate(merged)
+                if (inc_code and r.get("code") == inc_code)
+                or (inc_name and r.get("name") == inc_name)
+            ),
+            None,
+        )
+        if match_idx is not None:
+            cur = merged[match_idx]
+            comb_tags = list(dict.fromkeys((cur.get("tags") or []) + (inc.get("tags") or [])))
+            comb_descs = list(
+                dict.fromkeys((cur.get("tag_descriptions") or []) + (inc.get("tag_descriptions") or []))
+            )
+            cur["code"] = inc.get("code") or cur.get("code") or ""
+            cur["name"] = inc.get("name") or cur.get("name") or ""
+            cur["market"] = inc.get("market") or cur.get("market") or "KRX"
+            cur["industry"] = inc.get("industry") or cur.get("industry") or ""
+            cur["tags"] = comb_tags
+            cur["tag_descriptions"] = comb_descs
+            if inc.get("idea"):
+                cur["idea"] = inc["idea"]
+            cur["updated_at"] = inc.get("updated_at") or cur.get("updated_at") or ""
+        else:
+            merged.insert(0, inc)
+    return merged
+
+
 # ==============================================================================
 # 메인 렌더링
 # ==============================================================================
@@ -1121,9 +1265,11 @@ def render():
     if "nav_selected_record_id" not in st.session_state:
         st.session_state["nav_selected_record_id"] = None
     if "nav_expand_filter" not in st.session_state:
-        st.session_state["nav_expand_filter"] = None  # {"type": ..., "value": ...}
+        st.session_state["nav_expand_filter"] = None
     if "nav_edit_target_id" not in st.session_state:
         st.session_state["nav_edit_target_id"] = None
+    if "nav_news_period" not in st.session_state:
+        st.session_state["nav_news_period"] = "qdr:w"
 
     records: list[dict] = st.session_state["nav_records"]
 
@@ -1146,15 +1292,66 @@ def render():
         )
 
     # --------------------------------------------------------------------------
-    # 1. 입력 및 수정 영역 (접이식)
+    # 1. 입력 / 수정 및 엑셀 업로드 복원 영역 (접이식)
     # --------------------------------------------------------------------------
     edit_id = st.session_state.get("nav_edit_target_id")
     editing_rec = next((r for r in records if r["id"] == edit_id), None)
 
     with st.expander(
-        f"✏️ 기업별 태그 등록 / 수정 {'(수정 모드: ' + editing_rec['name'] + ')' if editing_rec else ''}",
+        f"✏️ 기업별 태그 등록 / 수정 & 엑셀 업로드 {'(수정 모드: ' + editing_rec['name'] + ')' if editing_rec else ''}",
         expanded=(len(records) == 0 or editing_rec is not None),
     ):
+        # 엑셀 파일 업로드 섹션
+        st.markdown("#### 📂 다운로드 받은 엑셀 파일 업로드 (입력 반영)")
+        up_col1, up_col2, up_col3 = st.columns([5.2, 2.6, 2.2])
+        with up_col1:
+            uploaded_xlsx = st.file_uploader(
+                "엑셀 파일 선택 (.xlsx)",
+                type=["xlsx"],
+                key="nav_upload_xlsx_file",
+                label_visibility="collapsed",
+            )
+        with up_col2:
+            upload_mode_label = st.radio(
+                "반영 방식",
+                options=["기존 자료에 병합", "기존 자료 덮어쓰기"],
+                index=0,
+                horizontal=True,
+                key="nav_upload_mode_radio",
+            )
+        with up_col3:
+            apply_upload_clicked = st.button(
+                "📤 엑셀 내용 반영",
+                use_container_width=True,
+                disabled=(uploaded_xlsx is None),
+                key="nav_apply_upload_btn",
+            )
+
+        if apply_upload_clicked and uploaded_xlsx is not None:
+            listing_df = _load_krx_listing()
+            incoming_recs, parse_errs = _parse_uploaded_xlsx_records(
+                uploaded_xlsx.getvalue(),
+                listing_df=listing_df,
+                now_str=now_str,
+            )
+            if parse_errs:
+                for err_msg in parse_errs:
+                    st.warning(err_msg)
+            if incoming_recs:
+                mode_key = "replace" if upload_mode_label == "기존 자료 덮어쓰기" else "merge"
+                updated_recs = _merge_or_replace_records(records, incoming_recs, mode=mode_key)
+                _save_records(updated_recs)
+                st.session_state["nav_records"] = updated_recs
+                st.session_state["nav_selected_record_id"] = incoming_recs[0]["id"]
+                st.success(
+                    f"엑셀에서 **{len(incoming_recs)}개** 기업 항목을 불러와 저장소에 반영했습니다 "
+                    f"(총 {len(updated_recs)}개 기업)."
+                )
+                st.rerun()
+
+        st.markdown("---")
+        st.markdown("#### ✍️ 기업별 태그 직접 입력 / 수정")
+
         if records:
             edit_options = ["➕ 신규 등록"] + [
                 f"{r['name']} ({r['code'] or '코드미상'}) — [{', '.join(r['tags'][:3])}]"
@@ -1258,7 +1455,6 @@ def render():
 
         if submitted:
             raw_comp = (in_company or "").strip()
-            # "삼성전자 (005930)" 형태 입력 시 괄호 앞/안 추출
             m_paren = re.match(r"^(.+?)\s*\(([0-9A-Za-z]{6})\)$", raw_comp)
             lookup_query = m_paren.group(2) if m_paren else raw_comp
             parsed_tags = _parse_multi_items(in_tags)
@@ -1315,11 +1511,11 @@ def render():
                 st.rerun()
 
     if not records:
-        st.info("상단의 **'✏️ 기업별 태그 등록 / 수정'**에서 첫 번째 기업과 태그를 등록해 보세요.")
+        st.info("상단의 **'✏️ 기업별 태그 등록 / 수정 & 엑셀 업로드'**에서 기업을 등록하거나 엑셀 파일을 올려보세요.")
         return
 
     # --------------------------------------------------------------------------
-    # 2. 상단: 지금까지 입력된 모든 태그 클릭 버튼 영역 + 검색어 입력
+    # 2. 상단: 지금까지 입력된 모든 태그 클릭 버튼 영역 + 태그 구글뉴스 검색
     # --------------------------------------------------------------------------
     st.markdown("---")
     st.markdown("### 🏷️ 등록된 태그 선택 및 검색")
@@ -1331,7 +1527,7 @@ def render():
 
     sorted_tags = sorted(tag_counts.items(), key=lambda x: (-x[1], x[0]))
 
-    c_search, c_reset = st.columns([7.5, 2.5])
+    c_search, c_period, c_reset = st.columns([5.5, 2.2, 2.3])
     with c_search:
         keyword_search = st.text_input(
             "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 투자아이디어 통합 검색)",
@@ -1339,6 +1535,20 @@ def render():
             placeholder="검색어를 입력하거나 아래 태그 버튼을 클릭하세요...",
             key="nav_keyword_search_box",
         )
+    with c_period:
+        period_options = {
+            "최근 1주일 (qdr:w)": "qdr:w",
+            "최근 1개월 (qdr:m)": "qdr:m",
+            "최근 24시간 (qdr:d)": "qdr:d",
+            "전체 기간": "",
+        }
+        chosen_period_lbl = st.selectbox(
+            "구글 검색 기간",
+            options=list(period_options.keys()),
+            index=0,
+            key="nav_google_period_select",
+        )
+        period_code = period_options[chosen_period_lbl]
     with c_reset:
         st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
         if st.button("🔄 전체 보기 / 확장 초기화", use_container_width=True, key="nav_reset_filter_btn"):
@@ -1372,6 +1582,32 @@ def render():
                     st.session_state["nav_expand_filter"] = None
                     st.rerun()
 
+    # 선택된 태그 또는 검색어 기준 Google 뉴스/웹 검색 바로가기 바
+    google_target_query = (
+        current_selected_tag
+        if current_selected_tag != "전체"
+        else (keyword_search.strip() if keyword_search else "")
+    )
+    if google_target_query:
+        g_news_url = _build_google_search_url(f"{google_target_query} 뉴스", period_code=period_code)
+        g_web_url = _build_google_search_url(google_target_query, period_code=period_code)
+        st.markdown(
+            f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;'
+            f'background-color:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);'
+            f'padding:8px 12px;border-radius:8px;margin-top:8px;">'
+            f'<span style="font-size:13px;color:#e2e8f0;font-weight:600;">'
+            f'🌐 태그 <b>#{google_target_query}</b> 구글 검색 ({chosen_period_lbl}):</span>'
+            f'<a href="{g_news_url}" target="_blank" rel="noopener noreferrer" style="'
+            f"color:#38bdf8;background-color:#0f172a;border:1px solid #38bdf8;"
+            f'padding:3px 10px;border-radius:6px;font-size:12px;font-weight:700;text-decoration:none;">'
+            f"📰 구글 뉴스검색 열기 ↗</a>"
+            f'<a href="{g_web_url}" target="_blank" rel="noopener noreferrer" style="'
+            f"color:#facc15;background-color:#0f172a;border:1px solid #eab308;"
+            f'padding:3px 10px;border-radius:6px;font-size:12px;font-weight:700;text-decoration:none;">'
+            f"🔎 구글 통합검색 열기 ↗</a></div>',
+            unsafe_allow_html=True,
+        )
+
     # 필터링 적용
     filtered_records = records
     if current_selected_tag != "전체":
@@ -1401,7 +1637,6 @@ def render():
         st.warning("선택한 조건과 일치하는 기업이 없습니다.")
         return
 
-    # 선택된 기업 기본값 보정
     valid_ids = {r["id"] for r in filtered_records}
     if st.session_state.get("nav_selected_record_id") not in valid_ids:
         st.session_state["nav_selected_record_id"] = filtered_records[0]["id"]
@@ -1431,7 +1666,6 @@ def render():
                     unsafe_allow_html=True,
                 )
 
-                # (1) 기업 버튼 + 산업 버튼 + 수정 버튼
                 r_c1, r_c2, r_c3 = st.columns([4.5, 3.8, 1.7])
                 with r_c1:
                     comp_label = f"🏢 {rec['name']} ({rec['code']})" if rec.get("code") else f"🏢 {rec['name']}"
@@ -1469,7 +1703,7 @@ def render():
                         st.session_state["nav_edit_target_id"] = rec_id
                         st.rerun()
 
-                # (2) 태그 버튼들 (클릭 시 해당 태그로 검색/확장)
+                # (2) 태그 버튼들 + 각 태그별 구글 뉴스검색 링크
                 rec_tags = rec.get("tags", [])
                 if rec_tags:
                     t_cols = st.columns(min(4, len(rec_tags)))
@@ -1488,7 +1722,19 @@ def render():
                                 }
                                 st.rerun()
 
-                # (3) 태그 설명 버튼들 (클릭 시 연관 내용 확장)
+                    tag_news_links = " &nbsp;·&nbsp; ".join(
+                        f'<a href="{_build_google_search_url(f"{rec[\"name\"]} {tg} 뉴스", period_code=period_code)}" '
+                        f'target="_blank" rel="noopener noreferrer" '
+                        f'style="color:#38bdf8;font-size:11.5px;text-decoration:none;">'
+                        f"📰 #{tg} 뉴스 ↗</a>"
+                        for tg in rec_tags
+                    )
+                    st.markdown(
+                        f'<div style="margin:3px 0 5px 2px;">{tag_news_links}</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                # (3) 태그 설명 버튼들
                 rec_descs = rec.get("tag_descriptions", [])
                 for d_idx, desc_txt in enumerate(rec_descs):
                     short_desc = desc_txt if len(desc_txt) <= 48 else desc_txt[:48] + "..."
@@ -1505,7 +1751,7 @@ def render():
                         }
                         st.rerun()
 
-                # (4) 투자아이디어 버튼 (클릭 시 전체 메모 및 연관 내용 확장)
+                # (4) 투자아이디어 버튼
                 idea_txt = rec.get("idea", "")
                 if idea_txt:
                     short_idea = idea_txt.replace("\n", " ")
@@ -1545,7 +1791,11 @@ def render():
                     )
             elif exp_type == "tag":
                 related = [r for r in records if exp_val in r.get("tags", [])]
-                st.info(f"**태그 `#{exp_val}` 공유 기업 ({len(related)}개):**")
+                tag_news_url = _build_google_search_url(f"{exp_val} 뉴스", period_code=period_code)
+                st.info(
+                    f"**태그 `#{exp_val}` 공유 기업 ({len(related)}개)** — "
+                    f"[🌐 구글 뉴스검색 바로가기 ↗]({tag_news_url})"
+                )
                 for rel in related:
                     st.markdown(
                         f"- **{rel['name']}** ({rel.get('industry') or '산업미입력'}) — "
@@ -1623,7 +1873,6 @@ def render():
                 key="nav_right_chart_timeframe",
             )
 
-        # 선택된 기업 요약 메모 카드
         st.markdown(
             f"**산업:** {selected_rec.get('industry') or '-'} &nbsp;|&nbsp; "
             f"**태그:** {' '.join(f'`#{t}`' for t in selected_rec.get('tags', []))}"
