@@ -179,13 +179,13 @@ def _parse_multiline_items(raw_text: str) -> list[str]:
 
 
 def _build_google_search_url(query_text: str, period_code: str = "qdr:w") -> str:
-    """태그 검색어 기반 Google 검색 URL 생성 (참고 URL 파라미터 구조 반영)"""
+    """태그 검색어 기반 Google 뉴스 검색 URL 생성 (tbm=nws&source=lnms&tbs=qdr:w 구조 반영)"""
     q_clean = re.sub(r"\s+", " ", (query_text or "").strip())
     encoded_q = quote_plus(q_clean)
-    base = f"https://www.google.com/search?q={encoded_q}&newwindow=1&source=lnt"
+    url = f"https://www.google.com/search?newwindow=1&q={encoded_q}&tbm=nws&source=lnms"
     if period_code:
-        return f"{base}&tbs={period_code}"
-    return base
+        url += f"&tbs={period_code}"
+    return url
 
 
 # ==============================================================================
