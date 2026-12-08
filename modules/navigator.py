@@ -1,0 +1,1670 @@
+# modules/navigator.py
+from datetime import datetime
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import requests
+import streamlit as st
+import yfinance as yf
+
+# 사이드바 라디오 버튼에 표시될 메뉴명
+MENU_NAME = "navigator"
+KST = ZoneInfo("Asia/Seoul")
+FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
+
+# 영구 저장 경로 (프로그램 종료 후에도 유지)
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+STORAGE_FILE = DATA_DIR / "navigator_tags.json"
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://m.stock.naver.com/",
+}
+
+STAGE_SORT_ORDER: dict[str, int] = {
+    "1단계 (바닥/기초)": 1,
+    "2단계 (상승 국면)": 2,
+    "3단계 (천장/횡보)": 3,
+    "4단계 (하락 국면)": 4,
+    "데이터 부족": 99,
+}
+
+STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
+    "1단계 (바닥/기초)": {
+        "line": "#10b981",
+        "fill": "rgba(16, 185, 129, 0.10)",
+        "short": "1단계 (S1)",
+    },
+    "2단계 (상승 국면)": {
+        "line": "#22c55e",
+        "fill": "rgba(34, 197, 94, 0.14)",
+        "short": "2단계 (S2)",
+    },
+    "3단계 (천장/횡보)": {
+        "line": "#f59e0b",
+        "fill": "rgba(245, 158, 11, 0.12)",
+        "short": "3단계 (S3)",
+    },
+    "4단계 (하락 국면)": {
+        "line": "#ef4444",
+        "fill": "rgba(239, 68, 68, 0.12)",
+        "short": "4단계 (S4)",
+    },
+    "데이터 부족": {
+        "line": "#94a3b8",
+        "fill": "rgba(148, 163, 184, 0.08)",
+        "short": "N/A",
+    },
+}
+
+FALLBACK_KR_STOCKS: list[dict[str, str]] = [
+    {"Code": "005930", "Name": "삼성전자", "Market": "KOSPI"},
+    {"Code": "000660", "Name": "SK하이닉스", "Market": "KOSPI"},
+    {"Code": "373220", "Name": "LG에너지솔루션", "Market": "KOSPI"},
+    {"Code": "207940", "Name": "삼성바이오로직스", "Market": "KOSPI"},
+    {"Code": "005380", "Name": "현대차", "Market": "KOSPI"},
+    {"Code": "000270", "Name": "기아", "Market": "KOSPI"},
+    {"Code": "068270", "Name": "셀트리온", "Market": "KOSPI"},
+    {"Code": "035420", "Name": "NAVER", "Market": "KOSPI"},
+    {"Code": "035720", "Name": "카카오", "Market": "KOSPI"},
+    {"Code": "012450", "Name": "한화에어로스페이스", "Market": "KOSPI"},
+    {"Code": "042660", "Name": "한화오션", "Market": "KOSPI"},
+    {"Code": "009540", "Name": "HD한국조선해양", "Market": "KOSPI"},
+    {"Code": "267260", "Name": "HD현대일렉트릭", "Market": "KOSPI"},
+    {"Code": "042700", "Name": "한미반도체", "Market": "KOSPI"},
+    {"Code": "007660", "Name": "이수페타시스", "Market": "KOSPI"},
+    {"Code": "222800", "Name": "심텍", "Market": "KOSDAQ"},
+    {"Code": "353200", "Name": "대덕전자", "Market": "KOSPI"},
+    {"Code": "196170", "Name": "알테오젠", "Market": "KOSDAQ"},
+    {"Code": "277810", "Name": "레인보우로보틱스", "Market": "KOSDAQ"},
+    {"Code": "058470", "Name": "리노공업", "Market": "KOSDAQ"},
+    {"Code": "039030", "Name": "이오테크닉스", "Market": "KOSDAQ"},
+]
+
+
+# ==============================================================================
+# 영구 저장소 (JSON) 로드 / 세이브 & 파싱 유틸
+# ==============================================================================
+def _ensure_storage_dir() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _load_records() -> list[dict]:
+    _ensure_storage_dir()
+    if not STORAGE_FILE.exists():
+        return []
+    try:
+        raw = json.loads(STORAGE_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            cleaned: list[dict] = []
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                code = str(item.get("code", "")).strip()
+                name = str(item.get("name", "")).strip()
+                if not (code or name):
+                    continue
+                tags = item.get("tags", [])
+                if isinstance(tags, str):
+                    tags = _parse_multi_items(tags)
+                tag_descs = item.get("tag_descriptions", [])
+                if isinstance(tag_descs, str):
+                    tag_descs = _parse_multiline_items(tag_descs)
+                cleaned.append({
+                    "id": str(item.get("id") or f"{code}_{name}"),
+                    "code": code,
+                    "name": name,
+                    "market": str(item.get("market") or "KRX").strip(),
+                    "industry": str(item.get("industry") or "").strip(),
+                    "tags": [str(t).strip() for t in tags if str(t).strip()],
+                    "tag_descriptions": [str(d).strip() for d in tag_descs if str(d).strip()],
+                    "idea": str(item.get("idea") or "").strip(),
+                    "updated_at": str(item.get("updated_at") or ""),
+                })
+            return cleaned
+    except Exception:
+        pass
+    return []
+
+
+def _save_records(records: list[dict]) -> None:
+    _ensure_storage_dir()
+    STORAGE_FILE.write_text(
+        json.dumps(records, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _parse_multi_items(raw_text: str) -> list[str]:
+    """쉼표 또는 줄바꿈으로 구분된 다중 태그 파싱 (중복 제거, 순서 유지)"""
+    if not raw_text:
+        return []
+    tokens = re.split(r"[,\n]+", str(raw_text))
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in tokens:
+        clean = tok.strip().lstrip("#").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def _parse_multiline_items(raw_text: str) -> list[str]:
+    """줄바꿈 기준으로 다수 태그 설명 파싱"""
+    if not raw_text:
+        return []
+    lines = [ln.strip() for ln in str(raw_text).splitlines() if ln.strip()]
+    seen: set[str] = set()
+    out: list[str] = []
+    for ln in lines:
+        if ln not in seen:
+            seen.add(ln)
+            out.append(ln)
+    return out
+
+
+# ==============================================================================
+# 종목 검색 / 차트 / Mansfield RS 로직 (13_RS.py 기준)
+# ==============================================================================
+def _build_fnguide_url(code: str) -> str:
+    clean_code = (code or "").strip().upper()
+    return FNGUIDE_URL_TEMPLATE.format(code=clean_code)
+
+
+def _normalize_market_label(raw_market: str) -> str:
+    m = (raw_market or "").strip().upper()
+    if "KOSDAQ" in m or "코스닥" in m or m in {"KQ", "KOSDAQ GLOBAL"}:
+        return "KOSDAQ GLOBAL" if ("GLOBAL" in m or "글로벌" in m) else "KOSDAQ"
+    if "KOSPI" in m or "코스피" in m or m in {"KS", "STK", "유가증권"}:
+        return "KOSPI"
+    return raw_market.strip() if raw_market else "KRX"
+
+
+def _is_kosdaq_market(market: str) -> bool:
+    m = (market or "").strip().upper()
+    return "KOSDAQ" in m or "코스닥" in m or m == "KQ"
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _load_krx_listing() -> pd.DataFrame:
+    try:
+        import FinanceDataReader as fdr
+
+        df = fdr.StockListing("KRX")
+        if isinstance(df, pd.DataFrame) and not df.empty:
+            cols = {c.lower(): c for c in df.columns}
+            code_col = cols.get("code") or cols.get("symbol")
+            name_col = cols.get("name")
+            market_col = cols.get("market")
+            if code_col and name_col:
+                out = pd.DataFrame({
+                    "Code": df[code_col].astype(str).str.strip().str.zfill(6),
+                    "Name": df[name_col].astype(str).str.strip(),
+                    "Market": df[market_col].astype(str).str.strip() if market_col else "KRX",
+                })
+                out = out[out["Code"].str.len() == 6].drop_duplicates(subset=["Code"])
+                return out.reset_index(drop=True)
+    except Exception:
+        pass
+    return pd.DataFrame(FALLBACK_KR_STOCKS)
+
+
+def _search_naver_stock_code(query: str) -> tuple[str, str, str] | None:
+    q = (query or "").strip()
+    if not q:
+        return None
+    try:
+        resp = requests.get(
+            "https://ac.stock.naver.com/ac",
+            params={"q": q, "target": "stock"},
+            headers=HEADERS,
+            timeout=4,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        items = data.get("items") if isinstance(data, dict) else None
+        if isinstance(items, list) and items:
+            for it in items:
+                code = str(it.get("code", "")).strip().upper()
+                name = str(it.get("name", "")).strip()
+                mkt = str(it.get("typeCode", "") or it.get("market", "")).strip()
+                if len(code) == 6 and code.isalnum() and name:
+                    return code, name, _normalize_market_label(mkt)
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_company(query: str, listing_df: pd.DataFrame) -> tuple[str, str, str]:
+    """입력된 기업명 또는 종목코드를 (종목코드, 기업명, 시장구분)으로 해석"""
+    q = (query or "").strip()
+    if not listing_df.empty:
+        exact_name = listing_df[listing_df["Name"] == q]
+        if not exact_name.empty:
+            row = exact_name.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+        exact_code = listing_df[listing_df["Code"] == q.zfill(6)]
+        if not exact_code.empty:
+            row = exact_code.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+        q_compact = re.sub(r"\s+", "", q).lower()
+        compact_match = listing_df[
+            listing_df["Name"].astype(str).apply(lambda x: re.sub(r"\s+", "", x).lower()) == q_compact
+        ]
+        if not compact_match.empty:
+            row = compact_match.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+        partial = listing_df[
+            listing_df["Name"].str.contains(q, case=False, na=False, regex=False)
+        ]
+        if not partial.empty:
+            row = partial.iloc[0]
+            return str(row["Code"]), str(row["Name"]), _normalize_market_label(str(row["Market"]))
+
+    naver_found = _search_naver_stock_code(q)
+    if naver_found:
+        return naver_found
+
+    cleaned = q.split(".")[0].strip().upper()
+    if len(cleaned) == 6 and cleaned.isalnum():
+        return cleaned, q, "KRX"
+
+    return "", q, "KRX"
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_index_history(fdr_symbol: str, yf_symbol: str) -> pd.Series:
+    try:
+        import FinanceDataReader as fdr
+
+        idx_df = fdr.DataReader(fdr_symbol)
+        if isinstance(idx_df, pd.DataFrame) and not idx_df.empty and "Close" in idx_df.columns:
+            idx_df.index = pd.to_datetime(idx_df.index)
+            idx_df = idx_df.loc[~idx_df.index.duplicated(keep="last")].sort_index()
+            cutoff = idx_df.index.max() - pd.DateOffset(years=3, months=2)
+            s = pd.to_numeric(idx_df.loc[idx_df.index >= cutoff, "Close"], errors="coerce").dropna()
+            if len(s) >= 30:
+                return s
+    except Exception:
+        pass
+
+    try:
+        yf_df = yf.download(yf_symbol, period="3y", auto_adjust=True, progress=False)
+        if isinstance(yf_df, pd.DataFrame) and not yf_df.empty:
+            if isinstance(yf_df.columns, pd.MultiIndex):
+                yf_df.columns = yf_df.columns.get_level_values(0)
+            yf_df.index = pd.to_datetime(yf_df.index)
+            yf_df = yf_df.loc[~yf_df.index.duplicated(keep="last")].sort_index()
+            if "Close" in yf_df.columns:
+                s = pd.to_numeric(yf_df["Close"], errors="coerce").dropna()
+                if not s.empty:
+                    return s
+    except Exception:
+        pass
+
+    return pd.Series(dtype=float)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_stock_ohlcv_history(code: str, market: str) -> pd.DataFrame:
+    if not code:
+        return pd.DataFrame(columns=["Close", "Volume"])
+
+    df = pd.DataFrame()
+    is_direct_ticker = "." in code or not code.isalnum()
+
+    if not is_direct_ticker:
+        try:
+            import FinanceDataReader as fdr
+
+            fdr_df = fdr.DataReader(code)
+            if isinstance(fdr_df, pd.DataFrame) and not fdr_df.empty and "Close" in fdr_df.columns:
+                df = fdr_df.copy()
+        except Exception:
+            pass
+
+    if df.empty:
+        if is_direct_ticker:
+            yf_candidates = [code]
+        else:
+            suffixes = [".KS", ".KQ"]
+            if _is_kosdaq_market(market):
+                suffixes = [".KQ", ".KS"]
+            yf_candidates = [f"{code}{sfx}" for sfx in suffixes]
+
+        for sym in yf_candidates:
+            try:
+                yf_df = yf.download(sym, period="3y", auto_adjust=True, progress=False)
+                if isinstance(yf_df, pd.DataFrame) and not yf_df.empty:
+                    if isinstance(yf_df.columns, pd.MultiIndex):
+                        yf_df.columns = yf_df.columns.get_level_values(0)
+                    if "Close" in yf_df.columns:
+                        df = yf_df.copy()
+                        break
+            except Exception:
+                continue
+
+    if df.empty or "Close" not in df.columns:
+        return pd.DataFrame(columns=["Close", "Volume"])
+
+    df.index = pd.to_datetime(df.index)
+    df = df.loc[~df.index.duplicated(keep="last")].sort_index()
+    cutoff = df.index.max() - pd.DateOffset(years=3, months=2)
+    sub = df.loc[df.index >= cutoff].copy()
+
+    close_s = pd.to_numeric(sub["Close"], errors="coerce")
+    vol_s = (
+        pd.to_numeric(sub["Volume"], errors="coerce").fillna(0.0)
+        if "Volume" in sub.columns
+        else pd.Series(0.0, index=sub.index)
+    )
+    return pd.DataFrame({"Close": close_s, "Volume": vol_s}).dropna(subset=["Close"])
+
+
+def _compute_mansfield_rs(
+    s_series: pd.Series,
+    bench_daily: pd.Series,
+    timeframe: str,
+) -> tuple[pd.Series, pd.Series]:
+    s_clean = pd.to_numeric(s_series, errors="coerce").ffill().bfill()
+    if bench_daily is None or bench_daily.empty:
+        zeros = pd.Series(0.0, index=s_series.index, dtype=float)
+        ones = pd.Series(1.0, index=s_series.index, dtype=float)
+        return zeros, ones
+
+    b_clean = pd.to_numeric(bench_daily, errors="coerce").ffill().bfill()
+    if timeframe == "주봉":
+        bench_aligned = b_clean.resample("W-FRI").last().ffill().bfill().reindex(s_series.index).ffill().bfill()
+        rs_window = 52
+        min_p = 12
+    else:
+        bench_aligned = b_clean.reindex(s_series.index).ffill().bfill()
+        rs_window = 252
+        min_p = 60
+
+    rs_ratio = s_clean / bench_aligned.replace(0.0, np.nan)
+    rs_ratio = rs_ratio.replace([np.inf, -np.inf], np.nan).ffill().bfill()
+
+    rs_ma = rs_ratio.rolling(window=rs_window, min_periods=min_p).mean()
+    mrs = ((rs_ratio / rs_ma.replace(0.0, np.nan)) - 1.0) * 100.0
+    mrs = (
+        mrs.replace([np.inf, -np.inf], np.nan)
+        .interpolate(method="linear", limit_direction="both")
+        .fillna(0.0)
+    )
+
+    t_ret = s_clean.pct_change(1)
+    b_ret = bench_aligned.pct_change(1)
+    denom = np.where(b_ret.abs() >= 1e-5, b_ret, np.where(b_ret >= 0, 1e-5, -1e-5))
+    rs_1p_ratio = pd.Series(t_ret.to_numpy(dtype=float) / denom, index=s_series.index, dtype=float)
+    rs_1p_ratio = (
+        rs_1p_ratio.replace([np.inf, -np.inf], np.nan)
+        .interpolate(method="linear", limit_direction="both")
+        .fillna(1.0)
+    )
+    return mrs, rs_1p_ratio
+
+
+def _classify_stage_sequence(price_s: pd.Series, ma_s: pd.Series, slope_lookback: int) -> list[str]:
+    stages: list[str] = []
+    closes = price_s.to_numpy(dtype=float)
+    mas = ma_s.to_numpy(dtype=float)
+    prev_trend: str | None = None
+
+    for i in range(len(price_s)):
+        c_val = closes[i]
+        m_val = mas[i]
+        prev_idx = max(0, i - slope_lookback)
+        prev_m = mas[prev_idx]
+
+        if not (np.isfinite(c_val) and np.isfinite(m_val) and np.isfinite(prev_m)) or m_val <= 0:
+            stages.append("데이터 부족")
+            continue
+
+        ma_slope_pct = ((m_val - prev_m) / prev_m * 100.0) if prev_m > 0 else 0.0
+
+        if c_val >= m_val and ma_slope_pct > 0.15:
+            stage = "2단계 (상승 국면)"
+            prev_trend = "2단계"
+        elif c_val < m_val and ma_slope_pct < -0.15:
+            stage = "4단계 (하락 국면)"
+            prev_trend = "4단계"
+        else:
+            if prev_trend == "2단계":
+                stage = "3단계 (천장/횡보)"
+            elif prev_trend == "4단계":
+                stage = "1단계 (바닥/기초)"
+            else:
+                stage = "3단계 (천장/횡보)" if c_val >= m_val else "1단계 (바닥/기초)"
+
+        stages.append(stage)
+
+    return stages
+
+
+def _build_stage_blocks(price_s: pd.Series, stages: list[str]) -> list[dict]:
+    blocks: list[dict] = []
+    if len(price_s) == 0 or not stages:
+        return blocks
+
+    start_idx = 0
+    cur_stage = stages[0]
+    for i in range(1, len(stages)):
+        if stages[i] != cur_stage:
+            blocks.append({
+                "stage": cur_stage,
+                "start_idx": start_idx,
+                "end_idx": i - 1,
+                "start_date": price_s.index[start_idx],
+                "end_date": price_s.index[i - 1],
+            })
+            start_idx = i
+            cur_stage = stages[i]
+
+    blocks.append({
+        "stage": cur_stage,
+        "start_idx": start_idx,
+        "end_idx": len(stages) - 1,
+        "start_date": price_s.index[start_idx],
+        "end_date": price_s.index[len(stages) - 1],
+    })
+    return blocks
+
+
+def _find_most_recent_breakout(
+    price_s: pd.Series,
+    ma_s: pd.Series,
+    vol_s: pd.Series,
+    vol_lookback: int = 4,
+    vol_mult: float = 2.0,
+) -> dict:
+    n = len(price_s)
+    curr_vol_last = float(vol_s.iloc[-1]) if n > 0 and not vol_s.empty else 0.0
+    prior_vol_last = vol_s.iloc[-(vol_lookback + 1) : -1] if n >= (vol_lookback + 1) else vol_s.iloc[:-1]
+    avg_prior_last = float(prior_vol_last.mean()) if not prior_vol_last.empty else 0.0
+    last_ratio = (curr_vol_last / avg_prior_last) if avg_prior_last > 0 else 0.0
+
+    if n < 2 or vol_s.empty:
+        return {
+            "has_recent_breakout": False,
+            "latest_breakout_date": None,
+            "latest_breakout_date_str": None,
+            "latest_breakout_price": None,
+            "vol_ratio_4w": float(last_ratio),
+        }
+
+    for pos in range(n - 1, 0, -1):
+        curr_close = float(price_s.iloc[pos])
+        prev_close = float(price_s.iloc[pos - 1])
+        curr_ma = float(ma_s.iloc[pos]) if pd.notna(ma_s.iloc[pos]) else np.nan
+        prev_ma = float(ma_s.iloc[pos - 1]) if pd.notna(ma_s.iloc[pos - 1]) else np.nan
+
+        crossed = bool(
+            np.isfinite(curr_ma)
+            and np.isfinite(prev_ma)
+            and prev_close <= prev_ma
+            and curr_close >= curr_ma
+        )
+        if not crossed:
+            continue
+
+        curr_vol = float(vol_s.iloc[pos])
+        prior_start = max(0, pos - vol_lookback)
+        prior_vol = vol_s.iloc[prior_start:pos]
+        avg_prior_vol = float(prior_vol.mean()) if not prior_vol.empty else 0.0
+        vol_ratio = (curr_vol / avg_prior_vol) if avg_prior_vol > 0 else 0.0
+
+        if vol_ratio >= vol_mult:
+            dt_obj = pd.Timestamp(price_s.index[pos])
+            return {
+                "has_recent_breakout": True,
+                "latest_breakout_date": dt_obj,
+                "latest_breakout_date_str": dt_obj.strftime("%Y-%m-%d"),
+                "latest_breakout_price": curr_close,
+                "vol_ratio_4w": float(vol_ratio),
+            }
+
+    return {
+        "has_recent_breakout": False,
+        "latest_breakout_date": None,
+        "latest_breakout_date_str": None,
+        "latest_breakout_price": None,
+        "vol_ratio_4w": float(last_ratio),
+    }
+
+
+def _prepare_company_item(
+    code: str,
+    name: str,
+    market: str,
+    ohlcv_df: pd.DataFrame,
+    kospi_daily: pd.Series,
+    kosdaq_daily: pd.Series,
+    timeframe: str,
+) -> dict | None:
+    if ohlcv_df.empty or len(ohlcv_df) < 30 or "Close" not in ohlcv_df.columns:
+        return None
+
+    s_daily = pd.to_numeric(ohlcv_df["Close"], errors="coerce").dropna()
+    if len(s_daily) < 30:
+        return None
+
+    v_daily = (
+        pd.to_numeric(ohlcv_df["Volume"], errors="coerce").reindex(s_daily.index).fillna(0.0)
+        if "Volume" in ohlcv_df.columns
+        else pd.Series(0.0, index=s_daily.index)
+    )
+
+    if timeframe == "주봉":
+        s_full = s_daily.resample("W-FRI").last().dropna()
+        v_full = v_daily.resample("W-FRI").sum().reindex(s_full.index).fillna(0.0)
+        ma_win = 30
+        ma_min = 10
+        slope_lb = 4
+        ma_label = "30주선"
+        vol_ma_label = "4주 평균 거래량"
+        vol_ratio_label = "4주평균비"
+    else:
+        s_full = s_daily
+        v_full = v_daily
+        ma_win = 150
+        ma_min = 30
+        slope_lb = 20
+        ma_label = "150일선"
+        vol_ma_label = "4일 평균 거래량"
+        vol_ratio_label = "4일평균비"
+
+    if len(s_full) < 10:
+        return None
+
+    v_ma4_full = v_full.shift(1).rolling(window=4, min_periods=1).mean()
+    ma_full = s_full.rolling(window=ma_win, min_periods=ma_min).mean()
+    mrs_full, rs_1p_full = _compute_mansfield_rs(
+        s_full, kosdaq_daily if _is_kosdaq_market(market) else kospi_daily, timeframe
+    )
+    stages_full = _classify_stage_sequence(s_full, ma_full, slope_lookback=slope_lb)
+    stage_full_s = pd.Series(stages_full, index=s_full.index, dtype=str)
+
+    chart_cutoff = s_full.index.max() - pd.DateOffset(years=2)
+    mask_2y = s_full.index >= chart_cutoff
+    if mask_2y.sum() < 8:
+        mask_2y = pd.Series(True, index=s_full.index)
+
+    s_view = s_full.loc[mask_2y]
+    v_view = v_full.loc[mask_2y]
+    v_ma4_view = v_ma4_full.loc[mask_2y]
+    ma_view = ma_full.loc[mask_2y]
+    mrs_view = mrs_full.loc[mask_2y]
+    rs_1p_view = rs_1p_full.loc[mask_2y]
+    stage_view = stage_full_s.loc[mask_2y]
+    stage_blocks = _build_stage_blocks(s_view, stage_view.tolist())
+
+    norm_market = _normalize_market_label(market)
+    use_kosdaq = _is_kosdaq_market(norm_market)
+    bench_label = "KOSDAQ" if use_kosdaq else "KOSPI"
+
+    curr_stage = str(stage_view.iloc[-1]) if not stage_view.empty else "데이터 부족"
+    stage_order = STAGE_SORT_ORDER.get(curr_stage, 99)
+    stage_color = STAGE_VISUAL_STYLE.get(curr_stage, STAGE_VISUAL_STYLE["데이터 부족"])["line"]
+
+    curr_price = float(s_view.iloc[-1])
+    curr_ma = float(ma_view.dropna().iloc[-1]) if not ma_view.dropna().empty else np.nan
+    curr_mrs = float(mrs_view.iloc[-1]) if not mrs_view.empty else np.nan
+    curr_rs_1p = float(rs_1p_view.iloc[-1]) if not rs_1p_view.empty else np.nan
+    dist_pct = ((curr_price - curr_ma) / curr_ma * 100.0) if (np.isfinite(curr_ma) and curr_ma > 0) else 0.0
+
+    recent_brk = _find_most_recent_breakout(s_view, ma_view, v_view, vol_lookback=4, vol_mult=2.0)
+
+    return {
+        "timeframe": timeframe,
+        "ma_label": ma_label,
+        "vol_ma_label": vol_ma_label,
+        "vol_ratio_label": vol_ratio_label,
+        "code": code,
+        "name": name,
+        "market": norm_market,
+        "benchmark": bench_label,
+        "fnguide_url": _build_fnguide_url(code),
+        "stage": curr_stage,
+        "stage_order": stage_order,
+        "stage_color": stage_color,
+        "curr_price": curr_price,
+        "curr_ma": curr_ma,
+        "curr_rs": curr_mrs,
+        "curr_rs_1p": curr_rs_1p,
+        "dist_pct": dist_pct,
+        "is_breakout": bool(recent_brk["has_recent_breakout"]),
+        "latest_breakout_date": recent_brk["latest_breakout_date"],
+        "latest_breakout_date_str": recent_brk.get("latest_breakout_date_str"),
+        "latest_breakout_price": recent_brk["latest_breakout_price"],
+        "vol_ratio_4p": float(recent_brk["vol_ratio_4w"]),
+        "series_close": s_view,
+        "series_vol": v_view,
+        "series_vol_ma4": v_ma4_view,
+        "series_ma": ma_view,
+        "rs": mrs_view,
+        "rs_1p": rs_1p_view,
+        "stage_series": stage_view,
+        "stage_blocks": stage_blocks,
+    }
+
+
+def _render_company_header(item: dict) -> None:
+    safe_name = item["name"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_code = item["code"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_mkt = item["market"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_bench = item["benchmark"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe_tf = item["timeframe"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    fnguide_url = item.get("fnguide_url") or _build_fnguide_url(item["code"])
+    stage_color = item["stage_color"]
+
+    breakout_badge = ""
+    if item.get("is_breakout"):
+        brk_d_str = str(item.get("latest_breakout_date_str") or "").strip()
+        brk_txt = f"최근돌파: {brk_d_str}" if brk_d_str else "돌파"
+        breakout_badge = (
+            f'<span style="background-color:#f59e0b;color:#0f172a;padding:2px 8px;'
+            f'border-radius:10px;font-size:11px;font-weight:800;flex-shrink:0;margin-left:8px;">'
+            f"{brk_txt}</span>"
+        )
+
+    html = (
+        f'<div style="display:flex;justify-content:space-between;align-items:center;'
+        f'background-color:#1e293b;border-left:5px solid {stage_color};padding:9px 14px;'
+        f'border-radius:8px;margin-bottom:6px;">'
+        f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">'
+        f'<span style="color:#f8fafc;font-weight:700;font-size:14px;">'
+        f"[{safe_mkt} · {safe_tf} · vs {safe_bench}] {safe_name} ({safe_code})</span>"
+        f'<a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" style="'
+        f"color:#38bdf8;background-color:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);"
+        f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">'
+        f"FnGuide 재무제표 ↗</a>"
+        f"{breakout_badge}</div>"
+        f'<span style="background-color:{stage_color};color:#ffffff;padding:2px 10px;'
+        f'border-radius:12px;font-size:12px;font-weight:700;flex-shrink:0;margin-left:8px;">'
+        f"{safe_stage}</span></div>"
+    )
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def _build_plotly_chart(item: dict) -> go.Figure:
+    s_close: pd.Series = item["series_close"]
+    s_vol: pd.Series = item["series_vol"]
+    s_vol_ma4: pd.Series = item["series_vol_ma4"]
+    s_ma: pd.Series = item["series_ma"]
+    mrs_trend: pd.Series = item["rs"]
+    rs_1p: pd.Series = item["rs_1p"]
+    bench_label: str = str(item["benchmark"])
+    ma_label: str = str(item["ma_label"])
+    vol_ma_label: str = str(item["vol_ma_label"])
+    vol_ratio_label: str = str(item["vol_ratio_label"])
+    timeframe: str = str(item["timeframe"])
+    stage_series: pd.Series = item["stage_series"]
+    stage_blocks: list[dict] = item["stage_blocks"]
+    is_breakout: bool = bool(item.get("is_breakout", False))
+    brk_date_str: str = str(item.get("latest_breakout_date_str") or "")
+    brk_dt_marker = item.get("latest_breakout_date")
+    brk_px_marker = item.get("latest_breakout_price")
+
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.055,
+        row_heights=[0.54, 0.20, 0.26],
+    )
+
+    for blk in stage_blocks:
+        st_label = blk["stage"]
+        style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE["데이터 부족"])
+        x0 = blk["start_date"]
+        x1 = blk["end_date"]
+        span_bars = blk["end_idx"] - blk["start_idx"] + 1
+        min_span = 4 if timeframe == "주봉" else 15
+
+        fig.add_vrect(
+            x0=x0,
+            x1=x1,
+            fillcolor=style["fill"],
+            line_width=0,
+            layer="below",
+            row=1,
+            col=1,
+        )
+        if span_bars >= min_span:
+            mid_dt = x0 + (x1 - x0) / 2
+            fig.add_annotation(
+                x=mid_dt,
+                y=1.0,
+                yref="y domain",
+                text=style["short"],
+                showarrow=False,
+                yshift=8,
+                font=dict(size=9.5, color=style["line"]),
+            )
+
+    seen_stages: set[str] = set()
+    for blk in stage_blocks:
+        s_idx = blk["start_idx"]
+        e_idx = min(len(s_close) - 1, blk["end_idx"] + 1)
+        seg_slice = s_close.iloc[s_idx : e_idx + 1]
+        if seg_slice.empty:
+            continue
+        st_label = blk["stage"]
+        style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE["데이터 부족"])
+        show_leg = st_label not in seen_stages
+        seen_stages.add(st_label)
+        seg_stages = stage_series.iloc[s_idx : e_idx + 1].tolist()
+
+        fig.add_trace(
+            go.Scatter(
+                x=seg_slice.index,
+                y=seg_slice.values,
+                mode="lines",
+                name=st_label,
+                legendgroup=st_label,
+                showlegend=show_leg,
+                line=dict(color=style["line"], width=2.2),
+                customdata=seg_stages,
+                hovertemplate=(
+                    "날짜: %{x|%Y-%m-%d}<br>"
+                    f"{timeframe} 종가: " + "%{y:,.0f}원<br>"
+                    "단계: %{customdata}<extra></extra>"
+                ),
+            ),
+            row=1,
+            col=1,
+        )
+
+    fig.add_trace(
+        go.Scatter(
+            x=s_ma.index,
+            y=s_ma.values,
+            mode="lines",
+            name=ma_label,
+            line=dict(color="#f97316", width=2.2, dash="dash"),
+            hovertemplate=f"날짜: %{{x|%Y-%m-%d}}<br>{ma_label}: %{{y:,.0f}}원<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+    if is_breakout and brk_dt_marker is not None and brk_px_marker is not None:
+        brk_ts = pd.Timestamp(brk_dt_marker)
+        brk_x_val = brk_ts.to_pydatetime()
+        marker_name = f"최근 돌파 ({brk_date_str})" if brk_date_str else "돌파 (Breakout)"
+        box_label = f"<b>최근돌파 · {brk_date_str}</b>" if brk_date_str else "<b>돌파</b>"
+        fig.add_trace(
+            go.Scatter(
+                x=[brk_x_val],
+                y=[float(brk_px_marker)],
+                mode="markers",
+                name=marker_name,
+                marker=dict(symbol="triangle-up", size=14, color="#facc15", line=dict(color="#0f172a", width=1.3)),
+                hovertemplate=(
+                    "최근 돌파 시기: %{x|%Y-%m-%d}<br>"
+                    "돌파 시점 종가: %{y:,.0f}원<br>"
+                    f"{vol_ratio_label}: {item.get('vol_ratio_4p', 0.0):.2f}배 ({ma_label} 돌파)<extra></extra>"
+                ),
+            ),
+            row=1,
+            col=1,
+        )
+        for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain"), ("x3", "y3 domain")]:
+            fig.add_shape(
+                type="line",
+                x0=brk_x_val,
+                x1=brk_x_val,
+                y0=0,
+                y1=1,
+                xref=xref_name,
+                yref=yref_name,
+                line=dict(color="#facc15", width=1.3, dash="dot"),
+                opacity=0.85,
+                layer="above",
+            )
+        fig.add_annotation(
+            x=0.015,
+            y=0.96,
+            xref="x domain",
+            yref="y domain",
+            text=box_label,
+            showarrow=False,
+            xanchor="left",
+            yanchor="top",
+            bgcolor="#f59e0b",
+            bordercolor="#fef08a",
+            borderwidth=1.2,
+            borderpad=4,
+            font=dict(size=12, color="#0f172a"),
+        )
+
+    vol_arr = s_vol.to_numpy(dtype=float)
+    close_arr = s_close.to_numpy(dtype=float)
+    prev_close_arr = np.roll(close_arr, 1)
+    prev_close_arr[0] = close_arr[0] if len(close_arr) > 0 else 0.0
+    vol_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(close_arr, prev_close_arr)]
+
+    fig.add_trace(
+        go.Bar(
+            x=s_vol.index,
+            y=vol_arr,
+            name=f"{timeframe} 거래량",
+            marker=dict(color=vol_colors, opacity=0.75),
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>거래량: %{y:,.0f}주<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=s_vol_ma4.index,
+            y=s_vol_ma4.to_numpy(dtype=float),
+            mode="lines",
+            name=vol_ma_label,
+            line=dict(color="#38bdf8", width=1.5, dash="dot"),
+            hovertemplate=f"날짜: %{{x|%Y-%m-%d}}<br>{vol_ma_label}: %{{y:,.0f}}주<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+
+    mrs_arr = mrs_trend.to_numpy(dtype=float)
+    mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
+    if mrs_finite.size > 0:
+        abs_bound = max(abs(float(np.min(mrs_finite))), abs(float(np.max(mrs_finite))), 5.0)
+        mrs_y_min = -abs_bound * 1.15
+        mrs_y_max = abs_bound * 1.15
+        fig.add_hrect(y0=0.0, y1=mrs_y_max, fillcolor="rgba(16, 185, 129, 0.08)", line_width=0, row=3, col=1)
+        fig.add_hrect(y0=mrs_y_min, y1=0.0, fillcolor="rgba(239, 68, 68, 0.08)", line_width=0, row=3, col=1)
+        fig.add_hline(y=0.0, line=dict(color="#38bdf8", width=1.2, dash="solid"), row=3, col=1)
+    else:
+        mrs_y_min, mrs_y_max = -15.0, 15.0
+
+    fig.add_trace(
+        go.Scatter(
+            x=mrs_trend.index,
+            y=mrs_trend.values,
+            mode="lines",
+            name=f"Mansfield RS (vs {bench_label})",
+            line=dict(color="#eab308", width=2.0),
+            connectgaps=True,
+            customdata=rs_1p.reindex(mrs_trend.index).to_numpy(dtype=float),
+            hovertemplate=(
+                "날짜: %{x|%Y-%m-%d}<br>"
+                f"Mansfield RS (vs {bench_label}): " + "%{y:+.2f}%<br>"
+                "1봉 등락률 비율: %{customdata:.2f}<extra></extra>"
+            ),
+        ),
+        row=3,
+        col=1,
+    )
+
+    ma_str = f"{item['curr_ma']:,.0f}" if pd.notna(item["curr_ma"]) else "-"
+    mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item["curr_rs"]) else "-"
+    vol_ratio_str = f"{item.get('vol_ratio_4p', 0.0):.2f}배"
+    brk_part = f" | 최근 돌파일: {brk_date_str} (거래량 {vol_ratio_str})" if (is_breakout and brk_date_str) else ""
+
+    footer_summary = (
+        f"시장: {item['market']} ({timeframe} · 기준: {bench_label}) | 현재가: {item['curr_price']:,.0f}원 | "
+        f"{ma_label}: {ma_str}원 ({item['dist_pct']:+.2f}%) | 거래량({vol_ratio_label}): {vol_ratio_str} | "
+        f"Mansfield RS: {mrs_str}{brk_part}"
+    )
+
+    fig.add_annotation(
+        x=0.0,
+        y=-0.28,
+        xref="paper",
+        yref="paper",
+        text=footer_summary,
+        showarrow=False,
+        xanchor="left",
+        yanchor="top",
+        font=dict(size=11, color="#94a3b8"),
+    )
+
+    fig.update_layout(
+        title=dict(
+            text=f"<b>{item['name']}</b> ({item['code']}) · {timeframe}",
+            font=dict(size=15, color="#f8fafc"),
+            x=0.02,
+            y=0.97,
+        ),
+        paper_bgcolor="#0f172a",
+        plot_bgcolor="#0f172a",
+        height=550,
+        margin=dict(l=55, r=20, t=68, b=86),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.01,
+            xanchor="right",
+            x=1.0,
+            font=dict(size=10, color="#e2e8f0"),
+        ),
+        xaxis=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
+        xaxis2=dict(showgrid=True, gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10)),
+        xaxis3=dict(
+            tickformat="%Y-%m-%d",
+            tickangle=-30,
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickfont=dict(color="#cbd5e1", size=10),
+        ),
+        yaxis=dict(
+            title=dict(text="가격 (원)", font=dict(size=10, color="#94a3b8")),
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickformat=",",
+            tickfont=dict(color="#cbd5e1", size=10),
+        ),
+        yaxis2=dict(
+            title=dict(text="거래량", font=dict(size=10, color="#94a3b8")),
+            showgrid=True,
+            gridcolor="#1e293b",
+            tickformat=",",
+            tickfont=dict(color="#cbd5e1", size=9.5),
+        ),
+        yaxis3=dict(
+            title=dict(text="Mansfield RS (%)", font=dict(size=10, color="#facc15")),
+            showgrid=True,
+            gridcolor="#1e293b",
+            ticksuffix="%",
+            tickformat=".1f",
+            autorange=False,
+            range=[mrs_y_min, mrs_y_max],
+            tickfont=dict(color="#facc15", size=9.5),
+        ),
+    )
+    return fig
+
+
+# ==============================================================================
+# 엑셀 내보내기 (기업별_태그_오늘날짜.xlsx)
+# ==============================================================================
+def _export_records_to_xlsx(records: list[dict]) -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "기업별_태그"
+    ws.freeze_panes = "A2"
+
+    headers = [
+        "종목코드",
+        "기업",
+        "시장구분",
+        "산업",
+        "태그",
+        "태그 설명",
+        "투자아이디어",
+        "FnGuide",
+        "최종수정일시",
+    ]
+
+    thin_side = Side(border_style="thin", color="CBD5E1")
+    med_bottom = Side(border_style="medium", color="334155")
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
+
+    ws.row_dimensions[1].height = 24
+    for c_idx, h_text in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=c_idx, value=h_text)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=med_bottom)
+
+    body_font = Font(name="맑은 고딕", size=10, color="111827")
+    link_font = Font(name="맑은 고딕", size=10, bold=True, color="0369A1", underline="single")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+
+    for r_idx, rec in enumerate(records, start=2):
+        code_val = str(rec.get("code") or "").strip()
+        name_val = str(rec.get("name") or "").strip()
+        mkt_val = str(rec.get("market") or "").strip()
+        ind_val = str(rec.get("industry") or "").strip()
+        tags_str = ", ".join(rec.get("tags", []))
+        descs_str = "\n".join(rec.get("tag_descriptions", []))
+        idea_val = str(rec.get("idea") or "").strip()
+        updated_val = str(rec.get("updated_at") or "").strip()
+        fg_url = _build_fnguide_url(code_val) if code_val else ""
+
+        max_lines = max(
+            1,
+            descs_str.count("\n") + 1 if descs_str else 1,
+            idea_val.count("\n") + 1 if idea_val else 1,
+        )
+        ws.row_dimensions[r_idx].height = max(22, min(140, max_lines * 16 + 6))
+
+        row_vals = [
+            code_val,
+            name_val,
+            mkt_val,
+            ind_val,
+            tags_str,
+            descs_str,
+            idea_val,
+            f"FnGuide-{name_val}" if code_val else "-",
+            updated_val,
+        ]
+
+        for c_idx, val in enumerate(row_vals, start=1):
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.font = body_font
+            if r_idx % 2 == 0:
+                cell.fill = zebra_fill
+            cell.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+            if c_idx == 1:
+                cell.alignment = Alignment(horizontal="center", vertical="top")
+                cell.number_format = "@"
+            elif c_idx in {2, 3, 4, 9}:
+                cell.alignment = Alignment(horizontal="left", vertical="top")
+            elif c_idx in {5, 6, 7}:
+                cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+            elif c_idx == 8:
+                cell.alignment = Alignment(horizontal="left", vertical="top")
+                if fg_url:
+                    cell.hyperlink = fg_url
+                    cell.font = link_font
+
+    col_widths = {
+        1: 12,
+        2: 18,
+        3: 14,
+        4: 18,
+        5: 28,
+        6: 40,
+        7: 45,
+        8: 20,
+        9: 20,
+    }
+    for c_idx, w in col_widths.items():
+        ws.column_dimensions[get_column_letter(c_idx)].width = w
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+# ==============================================================================
+# 메인 렌더링
+# ==============================================================================
+def render():
+    now = datetime.now(KST)
+    file_date_str = now.strftime("%Y%m%d")
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    xlsx_filename = f"기업별_태그_{file_date_str}.xlsx"
+
+    if "nav_records" not in st.session_state:
+        st.session_state["nav_records"] = _load_records()
+    if "nav_selected_tag" not in st.session_state:
+        st.session_state["nav_selected_tag"] = "전체"
+    if "nav_selected_record_id" not in st.session_state:
+        st.session_state["nav_selected_record_id"] = None
+    if "nav_expand_filter" not in st.session_state:
+        st.session_state["nav_expand_filter"] = None  # {"type": ..., "value": ...}
+    if "nav_edit_target_id" not in st.session_state:
+        st.session_state["nav_edit_target_id"] = None
+
+    records: list[dict] = st.session_state["nav_records"]
+
+    col_title, col_dl = st.columns([7.2, 2.8])
+    with col_title:
+        st.markdown("## 🧭 기업별 태그 & 투자아이디어 Navigator")
+        st.caption(f"영구 저장 위치: `{STORAGE_FILE}` | 등록 기업: **{len(records)}개**")
+    with col_dl:
+        st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+        xlsx_bytes = _export_records_to_xlsx(records)
+        st.download_button(
+            label=f"📥 {xlsx_filename} 다운로드",
+            data=xlsx_bytes,
+            file_name=xlsx_filename,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            type="primary",
+            disabled=len(records) == 0,
+            key="nav_download_xlsx_btn",
+        )
+
+    # --------------------------------------------------------------------------
+    # 1. 입력 및 수정 영역 (접이식)
+    # --------------------------------------------------------------------------
+    edit_id = st.session_state.get("nav_edit_target_id")
+    editing_rec = next((r for r in records if r["id"] == edit_id), None)
+
+    with st.expander(
+        f"✏️ 기업별 태그 등록 / 수정 {'(수정 모드: ' + editing_rec['name'] + ')' if editing_rec else ''}",
+        expanded=(len(records) == 0 or editing_rec is not None),
+    ):
+        if records:
+            edit_options = ["➕ 신규 등록"] + [
+                f"{r['name']} ({r['code'] or '코드미상'}) — [{', '.join(r['tags'][:3])}]"
+                for r in records
+            ]
+            default_edit_idx = 0
+            if editing_rec is not None:
+                for idx_r, r in enumerate(records, start=1):
+                    if r["id"] == editing_rec["id"]:
+                        default_edit_idx = idx_r
+                        break
+
+            chosen_edit_label = st.selectbox(
+                "등록된 기업 불러와서 수정하기",
+                options=edit_options,
+                index=default_edit_idx,
+                key="nav_edit_selector_box",
+            )
+            if chosen_edit_label == "➕ 신규 등록":
+                if st.session_state["nav_edit_target_id"] is not None:
+                    st.session_state["nav_edit_target_id"] = None
+                    st.rerun()
+            else:
+                sel_idx = edit_options.index(chosen_edit_label) - 1
+                target_rec = records[sel_idx]
+                if st.session_state["nav_edit_target_id"] != target_rec["id"]:
+                    st.session_state["nav_edit_target_id"] = target_rec["id"]
+                    st.rerun()
+
+        init_company = (
+            f"{editing_rec['name']} ({editing_rec['code']})"
+            if (editing_rec and editing_rec.get("code"))
+            else (editing_rec["name"] if editing_rec else "")
+        )
+        init_industry = editing_rec.get("industry", "") if editing_rec else ""
+        init_tags = "\n".join(editing_rec.get("tags", [])) if editing_rec else ""
+        init_descs = "\n".join(editing_rec.get("tag_descriptions", [])) if editing_rec else ""
+        init_idea = editing_rec.get("idea", "") if editing_rec else ""
+
+        with st.form(key=f"nav_entry_form_{edit_id or 'new'}", clear_on_submit=False):
+            c_in1, c_in2 = st.columns([1.2, 1.0])
+            with c_in1:
+                in_company = st.text_input(
+                    "기업 (필수) — 기업명 또는 종목코드",
+                    value=init_company,
+                    placeholder="예: 한미반도체 또는 042700",
+                )
+            with c_in2:
+                in_industry = st.text_input(
+                    "산업 (선택 · 수정가능)",
+                    value=init_industry,
+                    placeholder="예: 반도체 후공정 / HBM 본더",
+                )
+
+            c_in3, c_in4, c_in5 = st.columns([1.0, 1.2, 1.4])
+            with c_in3:
+                in_tags = st.text_area(
+                    "태그 (필수 · 다수입력가능 · 쉼표/줄바꿈 구분)",
+                    value=init_tags,
+                    height=130,
+                    placeholder="예:\nHBM\nTC본더\n실적턴어라운드",
+                )
+            with c_in4:
+                in_tag_descs = st.text_area(
+                    "태그 설명 (선택 · 다수입력가능 · 줄바꿈 구분)",
+                    value=init_descs,
+                    height=130,
+                    placeholder="예:\nHBM4용 듀얼 TC본더 납품 확대\n북미 빅테크 고객사 CAPA 증설 수혜",
+                )
+            with c_in5:
+                in_idea = st.text_area(
+                    "투자아이디어 (선택 · 메모장 형태)",
+                    value=init_idea,
+                    height=130,
+                    placeholder="핵심 투자 포인트, 밸류에이션, 리스크 요인 등을 자유롭게 메모하세요.",
+                )
+
+            b_col1, b_col2, _ = st.columns([2.2, 1.8, 6.0])
+            with b_col1:
+                submitted = st.form_submit_button(
+                    "💾 저장 / 수정 반영",
+                    type="primary",
+                    use_container_width=True,
+                )
+            with b_col2:
+                delete_clicked = (
+                    st.form_submit_button("🗑️ 현재 항목 삭제", use_container_width=True)
+                    if editing_rec is not None
+                    else False
+                )
+
+        if delete_clicked and editing_rec is not None:
+            records = [r for r in records if r["id"] != editing_rec["id"]]
+            _save_records(records)
+            st.session_state["nav_records"] = records
+            st.session_state["nav_edit_target_id"] = None
+            if st.session_state.get("nav_selected_record_id") == editing_rec["id"]:
+                st.session_state["nav_selected_record_id"] = None
+            st.success(f"'{editing_rec['name']}' 항목을 삭제했습니다.")
+            st.rerun()
+
+        if submitted:
+            raw_comp = (in_company or "").strip()
+            # "삼성전자 (005930)" 형태 입력 시 괄호 앞/안 추출
+            m_paren = re.match(r"^(.+?)\s*\(([0-9A-Za-z]{6})\)$", raw_comp)
+            lookup_query = m_paren.group(2) if m_paren else raw_comp
+            parsed_tags = _parse_multi_items(in_tags)
+
+            if not lookup_query:
+                st.error("기업명 또는 종목코드를 입력해 주세요.")
+            elif not parsed_tags:
+                st.error("최소 1개 이상의 태그를 입력해 주세요.")
+            else:
+                listing_df = _load_krx_listing()
+                code, resolved_name, market = _resolve_company(lookup_query, listing_df)
+                if m_paren and not code:
+                    resolved_name = m_paren.group(1).strip()
+
+                parsed_descs = _parse_multiline_items(in_tag_descs)
+                clean_ind = (in_industry or "").strip()
+                clean_idea = (in_idea or "").strip()
+
+                target_id = editing_rec["id"] if editing_rec else (code if code else resolved_name)
+                existing_idx = next(
+                    (
+                        i
+                        for i, r in enumerate(records)
+                        if r["id"] == target_id
+                        or (code and r.get("code") == code)
+                        or (not code and r.get("name") == resolved_name)
+                    ),
+                    None,
+                )
+
+                new_entry = {
+                    "id": target_id,
+                    "code": code,
+                    "name": resolved_name,
+                    "market": market,
+                    "industry": clean_ind,
+                    "tags": parsed_tags,
+                    "tag_descriptions": parsed_descs,
+                    "idea": clean_idea,
+                    "updated_at": now_str,
+                }
+
+                if existing_idx is not None:
+                    new_entry["id"] = records[existing_idx]["id"]
+                    records[existing_idx] = new_entry
+                else:
+                    records.insert(0, new_entry)
+
+                _save_records(records)
+                st.session_state["nav_records"] = records
+                st.session_state["nav_selected_record_id"] = new_entry["id"]
+                st.session_state["nav_edit_target_id"] = None
+                st.success(f"**{resolved_name}** ({code or '코드미상'}) 태그 정보가 저장되었습니다.")
+                st.rerun()
+
+    if not records:
+        st.info("상단의 **'✏️ 기업별 태그 등록 / 수정'**에서 첫 번째 기업과 태그를 등록해 보세요.")
+        return
+
+    # --------------------------------------------------------------------------
+    # 2. 상단: 지금까지 입력된 모든 태그 클릭 버튼 영역 + 검색어 입력
+    # --------------------------------------------------------------------------
+    st.markdown("---")
+    st.markdown("### 🏷️ 등록된 태그 선택 및 검색")
+
+    tag_counts: dict[str, int] = {}
+    for rec in records:
+        for tg in rec.get("tags", []):
+            tag_counts[tg] = tag_counts.get(tg, 0) + 1
+
+    sorted_tags = sorted(tag_counts.items(), key=lambda x: (-x[1], x[0]))
+
+    c_search, c_reset = st.columns([7.5, 2.5])
+    with c_search:
+        keyword_search = st.text_input(
+            "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 투자아이디어 통합 검색)",
+            value="",
+            placeholder="검색어를 입력하거나 아래 태그 버튼을 클릭하세요...",
+            key="nav_keyword_search_box",
+        )
+    with c_reset:
+        st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+        if st.button("🔄 전체 보기 / 확장 초기화", use_container_width=True, key="nav_reset_filter_btn"):
+            st.session_state["nav_selected_tag"] = "전체"
+            st.session_state["nav_expand_filter"] = None
+            st.rerun()
+
+    # 태그 버튼 그리드 (한 줄에 8개씩 배치)
+    all_tag_buttons: list[tuple[str, str]] = [("전체", f"전체 ({len(records)})")] + [
+        (tg, f"#{tg} ({cnt})") for tg, cnt in sorted_tags
+    ]
+    current_selected_tag = st.session_state.get("nav_selected_tag", "전체")
+    if current_selected_tag != "전체" and current_selected_tag not in tag_counts:
+        current_selected_tag = "전체"
+        st.session_state["nav_selected_tag"] = "전체"
+
+    cols_per_row = 8
+    for row_start in range(0, len(all_tag_buttons), cols_per_row):
+        row_items = all_tag_buttons[row_start : row_start + cols_per_row]
+        btn_cols = st.columns(cols_per_row)
+        for idx_c, (tg_key, tg_label) in enumerate(row_items):
+            is_active = current_selected_tag == tg_key
+            with btn_cols[idx_c]:
+                if st.button(
+                    tg_label,
+                    key=f"nav_tag_pill_{row_start}_{idx_c}_{tg_key}",
+                    type="primary" if is_active else "secondary",
+                    use_container_width=True,
+                ):
+                    st.session_state["nav_selected_tag"] = tg_key
+                    st.session_state["nav_expand_filter"] = None
+                    st.rerun()
+
+    # 필터링 적용
+    filtered_records = records
+    if current_selected_tag != "전체":
+        filtered_records = [
+            r for r in filtered_records if current_selected_tag in r.get("tags", [])
+        ]
+
+    kw = (keyword_search or "").strip().lower()
+    if kw:
+        filtered_records = [
+            r
+            for r in filtered_records
+            if kw in r.get("name", "").lower()
+            or kw in r.get("code", "").lower()
+            or kw in r.get("industry", "").lower()
+            or any(kw in t.lower() for t in r.get("tags", []))
+            or any(kw in d.lower() for d in r.get("tag_descriptions", []))
+            or kw in r.get("idea", "").lower()
+        ]
+
+    st.caption(
+        f"현재 필터: **{'전체' if current_selected_tag == '전체' else '#' + current_selected_tag}** "
+        f"| 검색 결과: **{len(filtered_records)}개 기업**"
+    )
+
+    if not filtered_records:
+        st.warning("선택한 조건과 일치하는 기업이 없습니다.")
+        return
+
+    # 선택된 기업 기본값 보정
+    valid_ids = {r["id"] for r in filtered_records}
+    if st.session_state.get("nav_selected_record_id") not in valid_ids:
+        st.session_state["nav_selected_record_id"] = filtered_records[0]["id"]
+
+    # --------------------------------------------------------------------------
+    # 3. 하단 2단 분할: 좌측(검색 결과 & 클릭 확장 탐색) / 우측(13_RS 주가 차트)
+    # --------------------------------------------------------------------------
+    st.markdown("---")
+    left_col, right_col = st.columns([4.7, 5.3], gap="large")
+
+    with left_col:
+        st.markdown(f"### 📋 연결 기업 및 태그 상세 ({len(filtered_records)}건)")
+        st.caption("기업·산업·태그·태그설명·투자아이디어를 클릭하면 차트 및 연관 자료가 확장됩니다.")
+
+        for rec in filtered_records:
+            rec_id = rec["id"]
+            is_sel = st.session_state.get("nav_selected_record_id") == rec_id
+            border_color = "#38bdf8" if is_sel else "#334155"
+            bg_color = "rgba(56, 189, 248, 0.08)" if is_sel else "rgba(15, 23, 42, 0.35)"
+
+            with st.container():
+                st.markdown(
+                    f'<div style="border-left:4px solid {border_color};background-color:{bg_color};'
+                    f'padding:6px 10px;border-radius:6px;margin-bottom:4px;">'
+                    f'<span style="font-size:12px;color:#94a3b8;">'
+                    f"{'📍 현재 차트 선택됨' if is_sel else '클릭하여 우측 차트 조회'}</span></div>",
+                    unsafe_allow_html=True,
+                )
+
+                # (1) 기업 버튼 + 산업 버튼 + 수정 버튼
+                r_c1, r_c2, r_c3 = st.columns([4.5, 3.8, 1.7])
+                with r_c1:
+                    comp_label = f"🏢 {rec['name']} ({rec['code']})" if rec.get("code") else f"🏢 {rec['name']}"
+                    if st.button(
+                        comp_label,
+                        key=f"nav_card_comp_{rec_id}",
+                        type="primary" if is_sel else "secondary",
+                        use_container_width=True,
+                    ):
+                        st.session_state["nav_selected_record_id"] = rec_id
+                        st.session_state["nav_expand_filter"] = {
+                            "type": "company",
+                            "value": rec["name"],
+                            "code": rec.get("code", ""),
+                        }
+                        st.rerun()
+
+                with r_c2:
+                    ind_txt = rec.get("industry") or "산업 미입력"
+                    if st.button(
+                        f"🏭 {ind_txt}",
+                        key=f"nav_card_ind_{rec_id}",
+                        disabled=not bool(rec.get("industry")),
+                        use_container_width=True,
+                    ):
+                        st.session_state["nav_selected_record_id"] = rec_id
+                        st.session_state["nav_expand_filter"] = {
+                            "type": "industry",
+                            "value": rec["industry"],
+                        }
+                        st.rerun()
+
+                with r_c3:
+                    if st.button("✏️ 수정", key=f"nav_card_edit_{rec_id}", use_container_width=True):
+                        st.session_state["nav_edit_target_id"] = rec_id
+                        st.rerun()
+
+                # (2) 태그 버튼들 (클릭 시 해당 태그로 검색/확장)
+                rec_tags = rec.get("tags", [])
+                if rec_tags:
+                    t_cols = st.columns(min(4, len(rec_tags)))
+                    for t_idx, tg in enumerate(rec_tags):
+                        with t_cols[t_idx % len(t_cols)]:
+                            if st.button(
+                                f"#{tg}",
+                                key=f"nav_card_tag_{rec_id}_{t_idx}_{tg}",
+                                use_container_width=True,
+                            ):
+                                st.session_state["nav_selected_tag"] = tg
+                                st.session_state["nav_selected_record_id"] = rec_id
+                                st.session_state["nav_expand_filter"] = {
+                                    "type": "tag",
+                                    "value": tg,
+                                }
+                                st.rerun()
+
+                # (3) 태그 설명 버튼들 (클릭 시 연관 내용 확장)
+                rec_descs = rec.get("tag_descriptions", [])
+                for d_idx, desc_txt in enumerate(rec_descs):
+                    short_desc = desc_txt if len(desc_txt) <= 48 else desc_txt[:48] + "..."
+                    if st.button(
+                        f"📌 설명: {short_desc}",
+                        key=f"nav_card_desc_{rec_id}_{d_idx}",
+                        use_container_width=True,
+                    ):
+                        st.session_state["nav_selected_record_id"] = rec_id
+                        st.session_state["nav_expand_filter"] = {
+                            "type": "desc",
+                            "value": desc_txt,
+                            "source_company": rec["name"],
+                        }
+                        st.rerun()
+
+                # (4) 투자아이디어 버튼 (클릭 시 전체 메모 및 연관 내용 확장)
+                idea_txt = rec.get("idea", "")
+                if idea_txt:
+                    short_idea = idea_txt.replace("\n", " ")
+                    short_idea = short_idea if len(short_idea) <= 52 else short_idea[:52] + "..."
+                    if st.button(
+                        f"💡 아이디어: {short_idea}",
+                        key=f"nav_card_idea_{rec_id}",
+                        use_container_width=True,
+                    ):
+                        st.session_state["nav_selected_record_id"] = rec_id
+                        st.session_state["nav_expand_filter"] = {
+                            "type": "idea",
+                            "value": idea_txt,
+                            "source_company": rec["name"],
+                        }
+                        st.rerun()
+
+                st.markdown("<hr style='margin:8px 0;border-color:#1e293b;'>", unsafe_allow_html=True)
+
+        # ----------------------------------------------------------------------
+        # 클릭된 항목 기반 연관 자료 확장 뷰
+        # ----------------------------------------------------------------------
+        exp_state = st.session_state.get("nav_expand_filter")
+        if isinstance(exp_state, dict) and exp_state.get("value"):
+            exp_type = exp_state.get("type")
+            exp_val = str(exp_state.get("value", "")).strip()
+
+            st.markdown("#### 🔍 선택한 항목 연관 내용 확장 보기")
+            if exp_type == "industry":
+                related = [r for r in records if r.get("industry") == exp_val]
+                st.info(f"**동일 산업(`{exp_val}`) 소속 기업 ({len(related)}개):**")
+                for rel in related:
+                    st.markdown(
+                        f"- **{rel['name']}** ({rel.get('code') or '-'}) | "
+                        f"태그: `{', '.join(rel.get('tags', []))}` | "
+                        f"아이디어: {rel.get('idea') or '-'}"
+                    )
+            elif exp_type == "tag":
+                related = [r for r in records if exp_val in r.get("tags", [])]
+                st.info(f"**태그 `#{exp_val}` 공유 기업 ({len(related)}개):**")
+                for rel in related:
+                    st.markdown(
+                        f"- **{rel['name']}** ({rel.get('industry') or '산업미입력'}) — "
+                        f"설명: {' / '.join(rel.get('tag_descriptions', [])) or '-'}"
+                    )
+            elif exp_type == "desc":
+                kw_tokens = [w for w in re.split(r"[\s,/()·]+", exp_val) if len(w) >= 2]
+                related = [
+                    r
+                    for r in records
+                    if any(
+                        tok.lower() in " ".join(r.get("tag_descriptions", []) + r.get("tags", []) + [r.get("idea", "")]).lower()
+                        for tok in kw_tokens
+                    )
+                ]
+                st.info(f"**선택한 태그 설명 원문:**\n\n> {exp_val}")
+                if related:
+                    st.markdown(f"**연관 키워드 포함 기업 ({len(related)}개):**")
+                    for rel in related:
+                        st.markdown(
+                            f"- **{rel['name']}** (`{', '.join(rel.get('tags', []))}`): "
+                            f"{' / '.join(rel.get('tag_descriptions', [])) or '-'}"
+                        )
+            elif exp_type == "idea":
+                st.info(f"**[{exp_state.get('source_company', '')}] 투자아이디어 전문:**\n\n{exp_val}")
+                kw_tokens = [w for w in re.split(r"[\s,/()·]+", exp_val) if len(w) >= 2][:6]
+                related = [
+                    r
+                    for r in records
+                    if r.get("name") != exp_state.get("source_company")
+                    and any(
+                        tok.lower() in " ".join(r.get("tags", []) + [r.get("industry", ""), r.get("idea", "")]).lower()
+                        for tok in kw_tokens
+                    )
+                ]
+                if related:
+                    st.markdown(f"**유사 키워드 연관 기업 ({len(related)}개):**")
+                    for rel in related:
+                        st.markdown(
+                            f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
+                            f"태그: `{', '.join(rel.get('tags', []))}`"
+                        )
+            elif exp_type == "company":
+                sel_obj = next((r for r in records if r["name"] == exp_val), None)
+                if sel_obj:
+                    st.info(
+                        f"**{sel_obj['name']} ({sel_obj.get('code') or '-'}) 전체 정리**\n\n"
+                        f"- **산업:** {sel_obj.get('industry') or '-'}\n"
+                        f"- **태그:** {', '.join('#' + t for t in sel_obj.get('tags', []))}\n"
+                        f"- **태그 설명:** {' / '.join(sel_obj.get('tag_descriptions', [])) or '-'}\n"
+                        f"- **투자아이디어:** {sel_obj.get('idea') or '-'}"
+                    )
+
+    # --------------------------------------------------------------------------
+    # 우측: 선택된 기업의 13_RS.py 기반 주가 차트 & FnGuide 재무제표 링크
+    # --------------------------------------------------------------------------
+    with right_col:
+        selected_rec = next(
+            (r for r in filtered_records if r["id"] == st.session_state.get("nav_selected_record_id")),
+            filtered_records[0],
+        )
+        sel_code = str(selected_rec.get("code") or "").strip()
+        sel_name = str(selected_rec.get("name") or "").strip()
+        sel_market = str(selected_rec.get("market") or "KRX").strip()
+
+        c_rhead, c_rtf = st.columns([6.5, 3.5])
+        with c_rhead:
+            st.markdown(f"### 📈 {sel_name} ({sel_code or '코드미상'})")
+        with c_rtf:
+            chart_tf = st.radio(
+                "차트 주기",
+                options=["일봉", "주봉"],
+                index=0,
+                horizontal=True,
+                key="nav_right_chart_timeframe",
+            )
+
+        # 선택된 기업 요약 메모 카드
+        st.markdown(
+            f"**산업:** {selected_rec.get('industry') or '-'} &nbsp;|&nbsp; "
+            f"**태그:** {' '.join(f'`#{t}`' for t in selected_rec.get('tags', []))}"
+        )
+        if selected_rec.get("tag_descriptions"):
+            st.caption("📌 " + " / ".join(selected_rec["tag_descriptions"]))
+        if selected_rec.get("idea"):
+            st.info(f"💡 **투자아이디어:**\n\n{selected_rec['idea']}")
+
+        if not sel_code:
+            listing_df = _load_krx_listing()
+            resolved_c, _, resolved_m = _resolve_company(sel_name, listing_df)
+            sel_code = resolved_c
+            if resolved_m:
+                sel_market = resolved_m
+
+        if not sel_code:
+            st.warning(f"'{sel_name}'의 6자리 종목코드를 찾지 못해 주가 차트를 표시할 수 없습니다. 수정에서 종목코드를 입력해 주세요.")
+        else:
+            with st.spinner(f"{sel_name} ({chart_tf}) 주가 및 Mansfield RS 분석 중..."):
+                kospi_daily = _fetch_index_history("KS11", "^KS11")
+                kosdaq_daily = _fetch_index_history("KQ11", "^KQ11")
+                ohlcv_df = _fetch_stock_ohlcv_history(sel_code, sel_market)
+                chart_item = _prepare_company_item(
+                    code=sel_code,
+                    name=sel_name,
+                    market=sel_market,
+                    ohlcv_df=ohlcv_df,
+                    kospi_daily=kospi_daily,
+                    kosdaq_daily=kosdaq_daily,
+                    timeframe=chart_tf,
+                )
+
+            if chart_item is None:
+                st.warning(f"{sel_name}({sel_code})의 시세 데이터가 부족하여 차트를 그릴 수 없습니다.")
+                st.markdown(f"👉 [FnGuide 재무제표 바로가기 ↗]({_build_fnguide_url(sel_code)})")
+            else:
+                _render_company_header(chart_item)
+                fig = _build_plotly_chart(chart_item)
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    key=f"nav_plotly_chart_{sel_code}_{chart_tf}",
+                )
