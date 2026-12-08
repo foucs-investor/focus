@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+import re
 import subprocess
 import sys
 from urllib.parse import quote_plus
@@ -27,14 +28,16 @@ KST = ZoneInfo("Asia/Seoul")
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
 GOOGLE_SEARCH_URL_TEMPLATE = "https://www.google.com/search?q={query}"
 
+# (접두번호, 투자자명) — 파일명 패턴: "{prefix}_data_숫자4개_날짜"
 INVESTOR_FILE_SPECS: list[tuple[str, str]] = [
-    ("1828", "금융투자"),
-    ("1910", "투신"),
-    ("1951", "사모"),
-    ("2011", "연기금"),
-    ("2104", "외국인"),
+    ("1", "금융투자"),
+    ("2", "투신"),
+    ("3", "사모"),
+    ("4", "연기금"),
+    ("5", "외국인"),
 ]
 INVESTOR_ORDER: list[str] = ["금융투자", "투신", "사모", "연기금", "외국인"]
+SHEET_ORDER_ALL: list[str] = [*INVESTOR_ORDER, "합계"]
 RANK_COLUMNS_WITH_TOTAL: list[str] = [*INVESTOR_ORDER, "합계"]
 MARKET_CAP_CODE = "2209"
 
@@ -217,10 +220,25 @@ def _parse_all_stocks_excel(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _match_investor_prefix(filename_no_ext: str) -> str | None:
+    """
+    '1_data_숫자4개_날짜' ~ '5_data_숫자4개_날짜' 형식의 파일명을 투자자명으로 매핑.
+    (예: 1_data_1828_20261208.xlsx -> 금융투자)
+    """
+    stem = (filename_no_ext or "").strip().lower()
+    for prefix_num, inv_name in INVESTOR_FILE_SPECS:
+        pattern = rf"^{re.escape(prefix_num)}_data_\d{{4}}_"
+        if re.match(pattern, stem):
+            return inv_name
+    return None
+
+
 def _classify_stored_files(
     stored_files: dict[str, bytes],
 ) -> tuple[dict[str, tuple[str, bytes]], tuple[str, bytes] | None, tuple[str, bytes] | None, list[str]]:
-    """세션에 누적 저장된 파일들을 투자자별(1828/1910/1951/2011/2104), 전종목시세(2209), 전종목으로 분류"""
+    """
+    세션에 누적 저장된 파일들을 투자자별(1_data_~5_data_), 전종목시세(2209), 전종목으로 분류
+    """
     investor_files: dict[str, tuple[str, bytes]] = {}
     mcap_file: tuple[str, bytes] | None = None
     all_stocks_file: tuple[str, bytes] | None = None
@@ -228,14 +246,14 @@ def _classify_stored_files(
 
     for fname, raw_bytes in stored_files.items():
         clean_name = (fname or "").strip()
+        stem = Path(clean_name).stem.lower()
         low = clean_name.lower()
         matched = False
 
-        for code_str, inv_name in INVESTOR_FILE_SPECS:
-            if code_str in low:
-                investor_files[inv_name] = (clean_name, raw_bytes)
-                matched = True
-                break
+        inv_name = _match_investor_prefix(stem)
+        if inv_name is not None:
+            investor_files[inv_name] = (clean_name, raw_bytes)
+            matched = True
 
         if not matched and MARKET_CAP_CODE in low:
             mcap_file = (clean_name, raw_bytes)
@@ -410,21 +428,20 @@ def _build_google_search_url(code: str, name: str = "") -> str:
     return GOOGLE_SEARCH_URL_TEMPLATE.format(query=quote_plus(query_text))
 
 
-def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
-    """
-    2단 병합 헤더 구조로 엑셀 파일 생성 (화면에 표시된 갯수만큼만 출력)
-    업종(3열)과 시가총액(억원)(6열) 사이에 FnGuide(4열), 구글검색(5열) 링크 열 추가
-    """
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "투자자별_순매수상위" if mode == "순매수상위" else "투자자별_매수상위"
+def _write_single_rank_sheet(
+    ws,
+    df: pd.DataFrame,
+    mode: str,
+    sheet_label: str,
+) -> None:
+    """단일 워크시트에 2단 병합 헤더 및 순위 데이터를 기록"""
     ws.freeze_panes = "G3"
 
     mcap_rank_group = "시가총액 대비 매수 순위" if mode == "매수상위" else "시가총액 대비 순매수 순위"
     amt_rank_group = "매수대금 순위" if mode == "매수상위" else "순매수대금 순위"
 
     group_specs = [
-        (1, 6, "종목 기본정보", "164E63"),
+        (1, 6, f"종목 기본정보 ({sheet_label})", "164E63"),
         (7, 12, mcap_rank_group, "0F766E"),
         (13, 18, amt_rank_group, "15803D"),
     ]
@@ -542,6 +559,41 @@ def _export_grouped_header_xlsx(df: pd.DataFrame, mode: str) -> bytes:
     for c_idx in range(1, len(sub_headers) + 1):
         col_letter = get_column_letter(c_idx)
         ws.column_dimensions[col_letter].width = col_widths.get(c_idx, 11)
+
+
+def _export_multi_sheet_xlsx(
+    investor_dfs: dict[str, pd.DataFrame],
+    mcap_df: pd.DataFrame | None,
+    all_stocks_df: pd.DataFrame | None,
+    mode: str,
+    sort_metric: str,
+    display_limit: int,
+) -> bytes:
+    """
+    단일 엑셀 워크북에 시트 순서대로 생성:
+    1) 금융투자, 2) 투신, 3) 사모, 4) 연기금, 5) 외국인, 6) 합계
+    """
+    wb = openpyxl.Workbook()
+    default_ws = wb.active
+
+    for idx, sheet_label in enumerate(SHEET_ORDER_ALL):
+        ws = default_ws if idx == 0 else wb.create_sheet(title=sheet_label)
+        ws.title = sheet_label
+
+        sheet_df, _ = _build_rank_dataframe(
+            investor_dfs=investor_dfs,
+            mcap_df=mcap_df,
+            all_stocks_df=all_stocks_df,
+            mode=mode,
+            sort_investor=sheet_label,
+            sort_metric=sort_metric,
+        )
+        if sheet_df.empty:
+            ws.cell(row=1, column=1, value=f"[{sheet_label}] 집계할 데이터가 없습니다.")
+            continue
+
+        sliced_sheet_df = sheet_df.head(display_limit).reset_index(drop=True)
+        _write_single_rank_sheet(ws, sliced_sheet_df, mode=mode, sheet_label=sheet_label)
 
     buf = BytesIO()
     wb.save(buf)
@@ -1730,7 +1782,7 @@ def render():
         )
     with col_m2:
         sort_investor = st.radio(
-            "2️⃣ 정렬 기준 투자자 (오름차순)",
+            "2️⃣ 화면 정렬 기준 투자자 (오름차순)",
             options=RANK_COLUMNS_WITH_TOTAL,
             index=0,
             horizontal=True,
@@ -1754,32 +1806,33 @@ def render():
 
     col_name_used = "G열 (거래대금_매수)" if mode == "매수상위" else "H열 (거래대금_순매수)"
     xlsx_filename = (
-        f"투자자별_매수상위_{sort_investor}_{today_str}.xlsx"
+        f"투자자별 매수상위_{today_str}.xlsx"
         if mode == "매수상위"
-        else f"투자자별_순매수상위_{sort_investor}_{today_str}.xlsx"
+        else f"투자자별 순매수상위_{today_str}.xlsx"
     )
     pdf_filename = (
-        f"투자자별_매수상위_{sort_investor}_{today_str}.pdf"
+        f"투자자별 매수상위_{sort_investor}_{today_str}.pdf"
         if mode == "매수상위"
-        else f"투자자별_순매수상위_{sort_investor}_{today_str}.pdf"
+        else f"투자자별 순매수상위_{sort_investor}_{today_str}.pdf"
     )
 
     st.caption(
         f"집계 기준: **{mode}** ({col_name_used}) | "
-        f"정렬 기준: **{sort_investor} · {sort_metric} 오름차순(1위→)** | "
-        f"화면·엑셀·PDF 출력: **상위 {display_limit:,}개**"
+        f"화면 정렬: **{sort_investor} · {sort_metric} 오름차순(1위→)** | "
+        f"엑셀 시트: **금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계** | "
+        f"출력 갯수: **상위 {display_limit:,}개**"
     )
 
     with st.expander("📁 업로드 파일 구조 안내", expanded=False):
         st.markdown(
             """
-            * **금융투자**: `data_1828_날짜.XLSX` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
-            * **투신**: `data_1910_날짜.XLSX` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
-            * **사모**: `data_1951_날짜.XLSX` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
-            * **연기금**: `data_2011_날짜.XLSX` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
-            * **외국인**: `data_2104_날짜.XLSX` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
-            * **전종목시세(시총)**: `data_2209_날짜.XLSX` (`A열`: 종목코드, `B열`: 종목명, `M열`: 시가총액)
-            * **전종목**: `전종목.XLSX` (`A열`: 종목코드, `B열`: 종목명, `C열`: 시장구분, `D열`: 섹터 → 결과 `업종` 반영)
+            * **금융투자**: `1_data_숫자4개_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
+            * **투신**: `2_data_숫자4개_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
+            * **사모**: `3_data_숫자4개_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
+            * **연기금**: `4_data_숫자4개_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
+            * **외국인**: `5_data_숫자4개_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
+            * **전종목시세(시총)**: `data_2209_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `M열`: 시가총액)
+            * **전종목**: `전종목.xlsx` (`A열`: 종목코드, `B열`: 종목명, `C열`: 시장구분, `D열`: 섹터 → 결과 `업종` 반영)
             """
         )
 
@@ -1843,7 +1896,7 @@ def render():
         st.warning(f"분류되지 않은 파일: {', '.join(unmatched)}")
 
     if not investor_files:
-        st.error("최소 1개 이상의 투자자 엑셀 파일(1828, 1910, 1951, 2011, 2104)을 업로드해 주세요.")
+        st.error("최소 1개 이상의 투자자 엑셀 파일(1_data_ ~ 5_data_)을 업로드해 주세요.")
         return
 
     try:
@@ -1879,7 +1932,14 @@ def render():
         return
 
     sliced_result_df = full_result_df.head(display_limit).reset_index(drop=True)
-    xlsx_bytes = _export_grouped_header_xlsx(sliced_result_df, mode=mode)
+    xlsx_bytes = _export_multi_sheet_xlsx(
+        investor_dfs=investor_dfs,
+        mcap_df=mcap_df,
+        all_stocks_df=all_stocks_df,
+        mode=mode,
+        sort_metric=sort_metric,
+        display_limit=display_limit,
+    )
     sector_stats_str = _format_sector_stats_summary(sliced_result_df)
 
     col_info, col_btn = st.columns([6.5, 3.5])
@@ -1891,7 +1951,7 @@ def render():
         st.caption(f"**업종별 통계:** {sector_stats_str}")
     with col_btn:
         st.download_button(
-            label=f"📥 {xlsx_filename} 다운로드 ({len(sliced_result_df):,}개)",
+            label=f"📥 {xlsx_filename} 다운로드 (6개 시트)",
             data=xlsx_bytes,
             file_name=xlsx_filename,
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
