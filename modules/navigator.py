@@ -1131,7 +1131,6 @@ def _parse_uploaded_xlsx_records(
     if df.empty:
         return [], ["엑셀 파일에 데이터가 없습니다."]
 
-    # 컬럼명 정규화 매핑
     col_map: dict[str, str] = {}
     for col in df.columns:
         c_norm = re.sub(r"\s+", "", str(col)).lower()
@@ -1174,7 +1173,11 @@ def _parse_uploaded_xlsx_records(
         lookup_q = raw_code if raw_code else raw_name
         resolved_code, resolved_name, resolved_mkt = _resolve_company(lookup_q, listing_df)
 
-        final_code = raw_code.zfill(6) if (raw_code and raw_code.isdigit() and len(raw_code) <= 6) else (raw_code or resolved_code)
+        final_code = (
+            raw_code.zfill(6)
+            if (raw_code and raw_code.isdigit() and len(raw_code) <= 6)
+            else (raw_code or resolved_code)
+        )
         final_name = raw_name or resolved_name
         raw_mkt = str(row[col_map["market"]]).strip() if "market" in col_map else ""
         final_mkt = _normalize_market_label(raw_mkt) if raw_mkt else resolved_mkt
@@ -1215,7 +1218,6 @@ def _merge_or_replace_records(
                 deduped.append(item)
         return deduped
 
-    # merge: 기존 레코드 유지하면서 동일 종목(코드 또는 기업명)은 최신 내용 및 태그/설명 병합
     merged = [dict(r) for r in existing]
     for inc in incoming:
         inc_code = (inc.get("code") or "").strip()
@@ -1301,7 +1303,6 @@ def render():
         f"✏️ 기업별 태그 등록 / 수정 & 엑셀 업로드 {'(수정 모드: ' + editing_rec['name'] + ')' if editing_rec else ''}",
         expanded=(len(records) == 0 or editing_rec is not None),
     ):
-        # 엑셀 파일 업로드 섹션
         st.markdown("#### 📂 다운로드 받은 엑셀 파일 업로드 (입력 반영)")
         up_col1, up_col2, up_col3 = st.columns([5.2, 2.6, 2.2])
         with up_col1:
@@ -1556,7 +1557,6 @@ def render():
             st.session_state["nav_expand_filter"] = None
             st.rerun()
 
-    # 태그 버튼 그리드 (한 줄에 8개씩 배치)
     all_tag_buttons: list[tuple[str, str]] = [("전체", f"전체 ({len(records)})")] + [
         (tg, f"#{tg} ({cnt})") for tg, cnt in sorted_tags
     ]
@@ -1582,7 +1582,6 @@ def render():
                     st.session_state["nav_expand_filter"] = None
                     st.rerun()
 
-    # 선택된 태그 또는 검색어 기준 Google 뉴스/웹 검색 바로가기 바
     google_target_query = (
         current_selected_tag
         if current_selected_tag != "전체"
@@ -1592,23 +1591,16 @@ def render():
         g_news_url = _build_google_search_url(f"{google_target_query} 뉴스", period_code=period_code)
         g_web_url = _build_google_search_url(google_target_query, period_code=period_code)
         st.markdown(
-            f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;'
-            f'background-color:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);'
-            f'padding:8px 12px;border-radius:8px;margin-top:8px;">'
-            f'<span style="font-size:13px;color:#e2e8f0;font-weight:600;">'
-            f'🌐 태그 <b>#{google_target_query}</b> 구글 검색 ({chosen_period_lbl}):</span>'
-            f'<a href="{g_news_url}" target="_blank" rel="noopener noreferrer" style="'
-            f"color:#38bdf8;background-color:#0f172a;border:1px solid #38bdf8;"
-            f'padding:3px 10px;border-radius:6px;font-size:12px;font-weight:700;text-decoration:none;">'
-            f"📰 구글 뉴스검색 열기 ↗</a>"
-            f'<a href="{g_web_url}" target="_blank" rel="noopener noreferrer" style="'
-            f"color:#facc15;background-color:#0f172a;border:1px solid #eab308;"
-            f'padding:3px 10px;border-radius:6px;font-size:12px;font-weight:700;text-decoration:none;">'
-            f"🔎 구글 통합검색 열기 ↗</a></div>',
+            f"""
+            <div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;background-color:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);padding:8px 12px;border-radius:8px;margin-top:8px;">
+                <span style="font-size:13px;color:#e2e8f0;font-weight:600;">🌐 태그 <b>#{google_target_query}</b> 구글 검색 ({chosen_period_lbl}):</span>
+                <a href="{g_news_url}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;background-color:#0f172a;border:1px solid #38bdf8;padding:3px 10px;border-radius:6px;font-size:12px;font-weight:700;text-decoration:none;">📰 구글 뉴스검색 열기 ↗</a>
+                <a href="{g_web_url}" target="_blank" rel="noopener noreferrer" style="color:#facc15;background-color:#0f172a;border:1px solid #eab308;padding:3px 10px;border-radius:6px;font-size:12px;font-weight:700;text-decoration:none;">🔎 구글 통합검색 열기 ↗</a>
+            </div>
+            """,
             unsafe_allow_html=True,
         )
 
-    # 필터링 적용
     filtered_records = records
     if current_selected_tag != "전체":
         filtered_records = [
@@ -1703,7 +1695,6 @@ def render():
                         st.session_state["nav_edit_target_id"] = rec_id
                         st.rerun()
 
-                # (2) 태그 버튼들 + 각 태그별 구글 뉴스검색 링크
                 rec_tags = rec.get("tags", [])
                 if rec_tags:
                     t_cols = st.columns(min(4, len(rec_tags)))
@@ -1722,19 +1713,18 @@ def render():
                                 }
                                 st.rerun()
 
-                    tag_news_links = " &nbsp;·&nbsp; ".join(
-                        f'<a href="{_build_google_search_url(f"{rec[\"name\"]} {tg} 뉴스", period_code=period_code)}" '
-                        f'target="_blank" rel="noopener noreferrer" '
-                        f'style="color:#38bdf8;font-size:11.5px;text-decoration:none;">'
-                        f"📰 #{tg} 뉴스 ↗</a>"
-                        for tg in rec_tags
-                    )
+                    link_chunks = []
+                    for tg in rec_tags:
+                        q_url = _build_google_search_url(f"{rec['name']} {tg} 뉴스", period_code=period_code)
+                        link_chunks.append(
+                            f'<a href="{q_url}" target="_blank" rel="noopener noreferrer" '
+                            f'style="color:#38bdf8;font-size:11.5px;text-decoration:none;">📰 #{tg} 뉴스 ↗</a>'
+                        )
                     st.markdown(
-                        f'<div style="margin:3px 0 5px 2px;">{tag_news_links}</div>',
+                        f'<div style="margin:3px 0 5px 2px;">{" &nbsp;·&nbsp; ".join(link_chunks)}</div>',
                         unsafe_allow_html=True,
                     )
 
-                # (3) 태그 설명 버튼들
                 rec_descs = rec.get("tag_descriptions", [])
                 for d_idx, desc_txt in enumerate(rec_descs):
                     short_desc = desc_txt if len(desc_txt) <= 48 else desc_txt[:48] + "..."
@@ -1751,7 +1741,6 @@ def render():
                         }
                         st.rerun()
 
-                # (4) 투자아이디어 버튼
                 idea_txt = rec.get("idea", "")
                 if idea_txt:
                     short_idea = idea_txt.replace("\n", " ")
@@ -1771,9 +1760,6 @@ def render():
 
                 st.markdown("<hr style='margin:8px 0;border-color:#1e293b;'>", unsafe_allow_html=True)
 
-        # ----------------------------------------------------------------------
-        # 클릭된 항목 기반 연관 자료 확장 뷰
-        # ----------------------------------------------------------------------
         exp_state = st.session_state.get("nav_expand_filter")
         if isinstance(exp_state, dict) and exp_state.get("value"):
             exp_type = exp_state.get("type")
