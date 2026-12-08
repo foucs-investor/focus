@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import matplotlib.dates as mdates
@@ -24,6 +25,9 @@ MENU_NAME = "주가 상대 비교"
 
 KST = ZoneInfo("Asia/Seoul")
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
+GOOGLE_NEWS_URL_TEMPLATE = (
+    "https://www.google.com/search?q={query}&newwindow=1&tbm=nws&source=lnt&tbs=qdr:w"
+)
 
 HEADERS = {
     "User-Agent": (
@@ -102,6 +106,11 @@ FALLBACK_KR_STOCKS: list[dict[str, str]] = [
 def _build_fnguide_url(code: str) -> str:
     clean_code = (code or "").strip().upper()
     return FNGUIDE_URL_TEMPLATE.format(code=clean_code)
+
+
+def _build_google_news_url(name: str, code: str = "") -> str:
+    keyword = (name or "").strip() or (code or "").strip()
+    return GOOGLE_NEWS_URL_TEMPLATE.format(query=quote(keyword, safe=""))
 
 
 def _normalize_market_label(raw_market: str) -> str:
@@ -558,24 +567,17 @@ def _prepare_comparison_item(
     stage_view = stage_full_s.loc[mask_2y]
     stage_blocks = _build_stage_blocks(s_view, stage_view.tolist())
 
-    # 선택 구간(2년) 시작점 기준 정규화(100) 및 상대성과(%) 계산
     base_stock = float(s_view.iloc[0]) if len(s_view) > 0 and float(s_view.iloc[0]) != 0 else np.nan
-    norm_stock = (s_view / base_stock * 100.0) if np.isfinite(base_stock) else pd.Series(100.0, index=s_view.index)
-
     valid_b = b_view.dropna()
     if not valid_b.empty and float(valid_b.iloc[0]) != 0:
         base_bench = float(valid_b.iloc[0])
-        norm_bench = b_view / base_bench * 100.0
         stock_ret_pct = ((s_view / base_stock) - 1.0) * 100.0 if np.isfinite(base_stock) else pd.Series(0.0, index=s_view.index)
         bench_ret_pct = ((b_view / base_bench) - 1.0) * 100.0
-        excess_ret_series = stock_ret_pct - bench_ret_pct
         curr_stock_ret = float(stock_ret_pct.iloc[-1])
         curr_bench_ret = float(bench_ret_pct.iloc[-1])
-        curr_excess_ret = float(excess_ret_series.iloc[-1])
+        curr_excess_ret = curr_stock_ret - curr_bench_ret
         curr_bench_px = float(valid_b.iloc[-1])
     else:
-        norm_bench = pd.Series(100.0, index=s_view.index)
-        excess_ret_series = pd.Series(0.0, index=s_view.index)
         curr_stock_ret = ((float(s_view.iloc[-1]) / base_stock) - 1.0) * 100.0 if np.isfinite(base_stock) else 0.0
         curr_bench_ret = np.nan
         curr_excess_ret = np.nan
@@ -603,6 +605,7 @@ def _prepare_comparison_item(
         "market": norm_market,
         "benchmark": bench_label,
         "fnguide_url": _build_fnguide_url(code),
+        "google_news_url": _build_google_news_url(name, code),
         "stage": curr_stage,
         "stage_order": stage_order,
         "stage_color": stage_color,
@@ -622,9 +625,6 @@ def _prepare_comparison_item(
         "vol_ratio_4p": float(recent_brk["vol_ratio_4w"]),
         "series_close": s_view,
         "series_bench": b_view,
-        "norm_stock": norm_stock,
-        "norm_bench": norm_bench,
-        "excess_ret_series": excess_ret_series,
         "series_vol": v_view,
         "series_vol_ma4": v_ma4_view,
         "series_ma": ma_view,
@@ -643,24 +643,8 @@ def _render_company_header(item: dict) -> None:
     safe_stage = item["stage"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_tf = item["timeframe"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     fnguide_url = item.get("fnguide_url") or _build_fnguide_url(item["code"])
+    google_news_url = item.get("google_news_url") or _build_google_news_url(item["name"], item["code"])
     stage_color = item["stage_color"]
-
-    excess_str = (
-        f"초과수익: {item['curr_excess_ret']:+.1f}%p"
-        if pd.notna(item.get("curr_excess_ret", np.nan))
-        else ""
-    )
-    excess_badge = ""
-    if excess_str:
-        is_pos = float(item["curr_excess_ret"]) >= 0
-        bg_c = "rgba(16, 185, 129, 0.18)" if is_pos else "rgba(239, 68, 68, 0.18)"
-        fg_c = "#34d399" if is_pos else "#f87171"
-        bd_c = "rgba(16, 185, 129, 0.45)" if is_pos else "rgba(239, 68, 68, 0.45)"
-        excess_badge = (
-            f'<span style="background-color:{bg_c};color:{fg_c};border:1px solid {bd_c};'
-            f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;line-height:1.4;">'
-            f"{excess_str}</span>"
-        )
 
     breakout_badge = ""
     if item.get("is_breakout"):
@@ -679,11 +663,14 @@ def _render_company_header(item: dict) -> None:
         f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">'
         f'<span style="color:#f8fafc;font-weight:700;font-size:14px;">'
         f"[{safe_mkt} · {safe_tf} · vs {safe_bench}] {safe_name} ({safe_code})</span>"
-        f"{excess_badge}"
         f'<a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" style="'
         f"color:#38bdf8;background-color:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);"
         f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">'
         f"FnGuide ↗</a>"
+        f'<a href="{google_news_url}" target="_blank" rel="noopener noreferrer" style="'
+        f"color:#fbbf24;background-color:rgba(251,191,36,0.14);border:1px solid rgba(251,191,36,0.45);"
+        f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">'
+        f"구글뉴스 ↗</a>"
         f"{breakout_badge}</div>"
         f'<span style="background-color:{stage_color};color:#ffffff;padding:2px 10px;'
         f'border-radius:12px;font-size:12px;font-weight:700;flex-shrink:0;margin-left:8px;">'
@@ -692,14 +679,12 @@ def _render_company_header(item: dict) -> None:
     st.markdown(html, unsafe_allow_html=True)
 
 
-def _build_comparison_plotly_chart(item: dict, view_mode: str = "지수 추이 비교 (100 기준)") -> go.Figure:
+def _build_plotly_chart(item: dict) -> go.Figure:
     s_close: pd.Series = item["series_close"]
+    s_bench: pd.Series = item["series_bench"]
     s_vol: pd.Series = item["series_vol"]
     s_vol_ma4: pd.Series = item["series_vol_ma4"]
     s_ma: pd.Series = item["series_ma"]
-    norm_stock: pd.Series = item["norm_stock"]
-    norm_bench: pd.Series = item["norm_bench"]
-    excess_s: pd.Series = item["excess_ret_series"]
     mrs_trend: pd.Series = item["rs"]
     rs_1p: pd.Series = item["rs_1p"]
     bench_label: str = str(item["benchmark"])
@@ -720,6 +705,7 @@ def _build_comparison_plotly_chart(item: dict, view_mode: str = "지수 추이 �
         shared_xaxes=True,
         vertical_spacing=0.055,
         row_heights=[0.54, 0.20, 0.26],
+        specs=[[{"secondary_y": True}], [{"secondary_y": False}], [{"secondary_y": False}]],
     )
 
     for blk in stage_blocks:
@@ -738,6 +724,7 @@ def _build_comparison_plotly_chart(item: dict, view_mode: str = "지수 추이 �
             layer="below",
             row=1,
             col=1,
+            secondary_y=False,
         )
         if span_bars >= min_span:
             mid_dt = x0 + (x1 - x0) / 2
@@ -751,103 +738,94 @@ def _build_comparison_plotly_chart(item: dict, view_mode: str = "지수 추이 �
                 font=dict(size=9.5, color=style["line"]),
             )
 
-    is_norm_mode = view_mode == "지수 추이 비교 (100 기준)"
-
-    if is_norm_mode:
-        seen_stages: set[str] = set()
-        for blk in stage_blocks:
-            s_idx = blk["start_idx"]
-            e_idx = min(len(norm_stock) - 1, blk["end_idx"] + 1)
-            seg_slice = norm_stock.iloc[s_idx : e_idx + 1]
-            if seg_slice.empty:
-                continue
-            st_label = blk["stage"]
-            style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE["데이터 부족"])
-            show_leg = st_label not in seen_stages
-            seen_stages.add(st_label)
-            seg_stages = stage_series.iloc[s_idx : e_idx + 1].tolist()
-            seg_raw_px = s_close.iloc[s_idx : e_idx + 1].tolist()
-
-            fig.add_trace(
-                go.Scatter(
-                    x=seg_slice.index,
-                    y=seg_slice.values,
-                    mode="lines",
-                    name=f"{item['name']} (100 기준)",
-                    legendgroup=st_label,
-                    showlegend=show_leg,
-                    line=dict(color=style["line"], width=2.3),
-                    customdata=list(zip(seg_stages, seg_raw_px)),
-                    hovertemplate=(
-                        "날짜: %{x|%Y-%m-%d}<br>"
-                        "상대지수(100): %{y:.1f}<br>"
-                        "종가: %{customdata[1]:,.0f}원<br>"
-                        "단계: %{customdata[0]}<extra></extra>"
-                    ),
-                ),
-                row=1,
-                col=1,
-            )
+    seen_stages: set[str] = set()
+    for blk in stage_blocks:
+        s_idx = blk["start_idx"]
+        e_idx = min(len(s_close) - 1, blk["end_idx"] + 1)
+        seg_slice = s_close.iloc[s_idx : e_idx + 1]
+        if seg_slice.empty:
+            continue
+        st_label = blk["stage"]
+        style = STAGE_VISUAL_STYLE.get(st_label, STAGE_VISUAL_STYLE["데이터 부족"])
+        show_leg = st_label not in seen_stages
+        seen_stages.add(st_label)
+        seg_stages = stage_series.iloc[s_idx : e_idx + 1].tolist()
 
         fig.add_trace(
             go.Scatter(
-                x=norm_bench.index,
-                y=norm_bench.values,
+                x=seg_slice.index,
+                y=seg_slice.values,
                 mode="lines",
-                name=f"{bench_label} 지수 (100 기준)",
-                line=dict(color="#38bdf8", width=2.0, dash="dash"),
-                customdata=item["series_bench"].reindex(norm_bench.index).to_numpy(dtype=float),
+                name=st_label,
+                legendgroup=st_label,
+                showlegend=show_leg,
+                line=dict(color=style["line"], width=2.2),
+                customdata=seg_stages,
                 hovertemplate=(
                     "날짜: %{x|%Y-%m-%d}<br>"
-                    f"{bench_label} 상대지수(100): " + "%{y:.1f}<br>"
-                    f"{bench_label} 지수: " + "%{customdata:,.2f}<extra></extra>"
+                    f"{timeframe} 종가: " + "%{y:,.0f}원<br>"
+                    "단계: %{customdata}<extra></extra>"
                 ),
             ),
             row=1,
             col=1,
+            secondary_y=False,
         )
-        y1_title = "상대지수 (시작=100)"
-        y1_tick_fmt = ".1f"
-    else:
+
+    fig.add_trace(
+        go.Scatter(
+            x=s_ma.index,
+            y=s_ma.values,
+            mode="lines",
+            name=ma_label,
+            line=dict(color="#f97316", width=2.2, dash="dash"),
+            hovertemplate=f"날짜: %{{x|%Y-%m-%d}}<br>{ma_label}: %{{y:,.0f}}원<extra></extra>",
+        ),
+        row=1,
+        col=1,
+        secondary_y=False,
+    )
+
+    if s_bench is not None and not s_bench.empty and s_bench.notna().any():
+        bench_aligned = s_bench.reindex(s_close.index).ffill().bfill()
         fig.add_trace(
             go.Scatter(
-                x=excess_s.index,
-                y=excess_s.values,
+                x=bench_aligned.index,
+                y=bench_aligned.values,
                 mode="lines",
-                name=f"초과수익률 (vs {bench_label})",
-                line=dict(color="#22c55e", width=2.3),
+                name=f"{bench_label} 지수 (보조축)",
+                line=dict(color="#38bdf8", width=1.8, dash="dot"),
                 hovertemplate=(
                     "날짜: %{x|%Y-%m-%d}<br>"
-                    f"지수 대비 초과수익률: " + "%{y:+.2f}%p<extra></extra>"
+                    f"{bench_label} 지수: " + "%{y:,.2f}pt<extra></extra>"
                 ),
             ),
             row=1,
             col=1,
+            secondary_y=True,
         )
-        fig.add_hline(y=0.0, line=dict(color="#94a3b8", width=1.1, dash="dash"), row=1, col=1)
-        y1_title = f"초과수익률 vs {bench_label} (%p)"
-        y1_tick_fmt = "+.1f"
 
-    if is_breakout and brk_dt_marker is not None and brk_px_marker is not None and is_norm_mode:
+    if is_breakout and brk_dt_marker is not None and brk_px_marker is not None:
         brk_ts = pd.Timestamp(brk_dt_marker)
         brk_x_val = brk_ts.to_pydatetime()
-        brk_y_val = float(norm_stock.get(brk_ts, norm_stock.iloc[-1]))
+        marker_name = f"최근 돌파 ({brk_date_str})" if brk_date_str else "돌파 (Breakout)"
         box_label = f"<b>최근돌파 · {brk_date_str}</b>" if brk_date_str else "<b>돌파</b>"
         fig.add_trace(
             go.Scatter(
                 x=[brk_x_val],
-                y=[brk_y_val],
+                y=[float(brk_px_marker)],
                 mode="markers",
-                name=f"최근 돌파 ({brk_date_str})" if brk_date_str else "돌파",
-                marker=dict(symbol="triangle-up", size=13, color="#facc15", line=dict(color="#0f172a", width=1.3)),
+                name=marker_name,
+                marker=dict(symbol="triangle-up", size=14, color="#facc15", line=dict(color="#0f172a", width=1.3)),
                 hovertemplate=(
                     "최근 돌파 시기: %{x|%Y-%m-%d}<br>"
-                    f"돌파 시점 종가: {float(brk_px_marker):,.0f}원<br>"
+                    "돌파 시점 종가: %{y:,.0f}원<br>"
                     f"{vol_ratio_label}: {item.get('vol_ratio_4p', 0.0):.2f}배 ({ma_label} 돌파)<extra></extra>"
                 ),
             ),
             row=1,
             col=1,
+            secondary_y=False,
         )
         for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain"), ("x3", "y3 domain")]:
             fig.add_shape(
@@ -858,7 +836,7 @@ def _build_comparison_plotly_chart(item: dict, view_mode: str = "지수 추이 �
                 y1=1,
                 xref=xref_name,
                 yref=yref_name,
-                line=dict(color="#facc15", width=1.2, dash="dot"),
+                line=dict(color="#facc15", width=1.3, dash="dot"),
                 opacity=0.85,
                 layer="above",
             )
@@ -941,14 +919,14 @@ def _build_comparison_plotly_chart(item: dict, view_mode: str = "지수 추이 �
 
     ma_str = f"{item['curr_ma']:,.0f}" if pd.notna(item["curr_ma"]) else "-"
     mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item["curr_rs"]) else "-"
-    bench_ret_str = f"{item['curr_bench_ret']:+.1f}%" if pd.notna(item.get("curr_bench_ret", np.nan)) else "-"
-    excess_foot_str = f"{item['curr_excess_ret']:+.1f}%p" if pd.notna(item.get("curr_excess_ret", np.nan)) else "-"
+    bench_px_str = f"{item['curr_bench_px']:,.2f}pt" if pd.notna(item.get("curr_bench_px", np.nan)) else "-"
     vol_ratio_str = f"{item.get('vol_ratio_4p', 0.0):.2f}배"
+    brk_part = f" | 최근 돌파일: {brk_date_str} (거래량 {vol_ratio_str})" if (is_breakout and brk_date_str) else ""
 
     footer_summary = (
-        f"시장: {item['market']} (기준: {bench_label} {bench_ret_str}) | 종목수익: {item['curr_stock_ret']:+.1f}% | "
-        f"초과수익: {excess_foot_str} | 현재가: {item['curr_price']:,.0f}원 ({ma_label} {ma_str}원, {item['dist_pct']:+.1f}%) | "
-        f"Mansfield RS: {mrs_str} | 거래량: {vol_ratio_str}"
+        f"시장: {item['market']} ({timeframe} · 보조축 {bench_label}: {bench_px_str}) | 현재가: {item['curr_price']:,.0f}원 | "
+        f"{ma_label}: {ma_str}원 ({item['dist_pct']:+.2f}%) | 거래량({vol_ratio_label}): {vol_ratio_str} | "
+        f"Mansfield RS: {mrs_str}{brk_part}"
     )
 
     fig.add_annotation(
@@ -965,7 +943,7 @@ def _build_comparison_plotly_chart(item: dict, view_mode: str = "지수 추이 �
 
     fig.update_layout(
         title=dict(
-            text=f"<b>{item['name']}</b> ({item['code']}) vs <b>{bench_label}</b> · {timeframe}",
+            text=f"<b>{item['name']}</b> ({item['code']}) · {timeframe} (vs {bench_label})",
             font=dict(size=15, color="#f8fafc"),
             x=0.02,
             y=0.97,
@@ -973,7 +951,7 @@ def _build_comparison_plotly_chart(item: dict, view_mode: str = "지수 추이 �
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
         height=550,
-        margin=dict(l=55, r=20, t=68, b=86),
+        margin=dict(l=55, r=60, t=68, b=86),
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -992,20 +970,28 @@ def _build_comparison_plotly_chart(item: dict, view_mode: str = "지수 추이 �
             tickfont=dict(color="#cbd5e1", size=10),
         ),
         yaxis=dict(
-            title=dict(text=y1_title, font=dict(size=10, color="#94a3b8")),
+            title=dict(text="주가 (원)", font=dict(size=10, color="#94a3b8")),
             showgrid=True,
             gridcolor="#1e293b",
-            tickformat=y1_tick_fmt,
+            tickformat=",",
             tickfont=dict(color="#cbd5e1", size=10),
         ),
         yaxis2=dict(
+            title=dict(text=f"{bench_label} (pt)", font=dict(size=10, color="#38bdf8")),
+            showgrid=False,
+            tickformat=",.0f",
+            tickfont=dict(color="#38bdf8", size=9.5),
+            overlaying="y",
+            side="right",
+        ),
+        yaxis3=dict(
             title=dict(text="거래량", font=dict(size=10, color="#94a3b8")),
             showgrid=True,
             gridcolor="#1e293b",
             tickformat=",",
             tickfont=dict(color="#cbd5e1", size=9.5),
         ),
-        yaxis3=dict(
+        yaxis4=dict(
             title=dict(text="Mansfield RS (%)", font=dict(size=10, color="#facc15")),
             showgrid=True,
             gridcolor="#1e293b",
@@ -1080,7 +1066,7 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str, timef
             batch = items_serializable[page_idx * per_page : (page_idx + 1) * per_page]
             fig = plt.figure(figsize=(11.69, 6.8))
             fig.patch.set_facecolor("#ffffff")
-            outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.87, bottom=0.10)
+            outer_gs = fig.add_gridspec(1, 2, wspace=0.28, left=0.06, right=0.97, top=0.87, bottom=0.10)
 
             title_text = f"주가 상대 비교 리포트 ({timeframe})  |  기준일: {run_date_str}  ({page_idx + 1}/{total_pages})"
             if kr_prop:
@@ -1102,30 +1088,44 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str, timef
 
                 item = batch[idx]
                 bench_label = str(item.get("benchmark", "KOSPI"))
+                ma_label = str(item.get("ma_label", "30주선" if timeframe == "주봉" else "150일선"))
                 dates = pd.to_datetime(item["dates"])
                 closes = np.array(item["closes"], dtype=float)
-                norm_s = np.array(item.get("norm_stock", [100.0] * len(dates)), dtype=float)
-                norm_b = np.array(item.get("norm_bench", [100.0] * len(dates)), dtype=float)
+                bench_vals = np.array(item.get("bench", [np.nan] * len(dates)), dtype=float)
                 vols = np.array(item.get("vols", [0.0] * len(dates)), dtype=float)
                 vol_ma4 = np.array(item.get("vol_ma4", [0.0] * len(dates)), dtype=float)
+                ma_vals = np.array(item["ma"], dtype=float)
+                stages = item.get("stages", ["데이터 부족"] * len(dates))
                 mrs_vals = (
                     pd.Series(item.get("rs", [0.0] * len(dates)), dtype=float)
                     .interpolate(method="linear", limit_direction="both")
                     .to_numpy(dtype=float)
                 )
 
-                ax_top.plot(dates, norm_s, color="#16a34a", linewidth=1.6, label=f"{item['name']}(100)")
-                ax_top.plot(dates, norm_b, color="#0284c7", linewidth=1.3, linestyle="--", label=f"{bench_label}(100)")
+                for i in range(len(dates) - 1):
+                    st_lbl = stages[i]
+                    style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE["데이터 부족"])
+                    ax_top.axvspan(dates[i], dates[i + 1], color=style["pdf_fill"], alpha=0.12, lw=0)
+                    ax_top.plot(dates[i : i + 2], closes[i : i + 2], color=style["pdf_fill"], linewidth=1.5)
 
-                excess_val = item.get("curr_excess_ret", np.nan)
-                exc_str = f"{excess_val:+.1f}%p" if pd.notna(excess_val) else "-"
+                ax_top.plot(dates, ma_vals, color="#ea580c", linewidth=1.3, linestyle="--", label=ma_label)
+
+                ax_twin = ax_top.twinx()
+                if np.isfinite(bench_vals).any():
+                    ax_twin.plot(dates, bench_vals, color="#0284c7", linewidth=1.1, linestyle=":", label=bench_label)
+                    ax_twin.tick_params(axis="y", labelsize=6.5, colors="#0284c7")
+
+                ma_str = f"{item['curr_ma']:,.0f}" if pd.notna(item.get("curr_ma", np.nan)) else "-"
                 mrs_str = f"{item['curr_rs']:+.2f}%" if pd.notna(item.get("curr_rs", np.nan)) else "-"
                 short_name = str(item["name"])[:12]
-                sub_title = f"{short_name}({item['code']}) vs {bench_label} | 초과 {exc_str} | RS {mrs_str}"
+                sub_title = (
+                    f"{short_name}({item['code']}) [{item['stage'][:4]}] "
+                    f"{item['curr_price']:,.0f}원 | {ma_label} {item['dist_pct']:+.1f}% | RS {mrs_str}"
+                )
                 if kr_prop:
-                    ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left", fontproperties=kr_prop)
+                    ax_top.set_title(sub_title, fontsize=7.5, fontweight="bold", pad=5, loc="left", fontproperties=kr_prop)
                 else:
-                    ax_top.set_title(sub_title, fontsize=7.6, fontweight="bold", pad=5, loc="left")
+                    ax_top.set_title(sub_title, fontsize=7.5, fontweight="bold", pad=5, loc="left")
 
                 ax_top.tick_params(axis="x", labelbottom=False)
                 ax_top.tick_params(axis="y", labelsize=7)
@@ -1158,9 +1158,10 @@ def _generate_pdf_bytes(items_serializable: list[dict], run_date_str: str, timef
                 ax_bot.tick_params(axis="y", labelsize=6.5)
                 ax_bot.grid(True, linestyle="--", alpha=0.25)
 
+                bench_px_str = f"{item['curr_bench_px']:,.2f}pt" if pd.notna(item.get("curr_bench_px", np.nan)) else "-"
                 foot_txt = (
-                    f"{item['market']}({timeframe} · vs {bench_label}) | 현재가 {item['curr_price']:,.0f}원 | "
-                    f"종목 {item['curr_stock_ret']:+.1f}% vs 지수 {item['curr_bench_ret']:+.1f}%"
+                    f"{item['market']}({timeframe}) | {bench_label} {bench_px_str} | "
+                    f"{ma_label} {ma_str}원 | 거래량 {item.get('vol_ratio_4p', 0.0):.1f}배"
                 )
                 foot_obj = ax_bot.text(0.0, -0.46, foot_txt, transform=ax_bot.transAxes, fontsize=6.8, color="#475569")
                 if kr_prop and foot_obj:
@@ -1181,14 +1182,14 @@ def render():
 
     col_head, col_refresh = st.columns([8, 2])
     with col_head:
-        st.markdown("## 📊 주가 상대 비교 (KOSPI / KOSDAQ 지수 대비)")
-        st.caption(f"코스닥 기업은 KOSDAQ 지수, 코스피 기업은 KOSPI 지수와 비교 | 조회 시각: {run_timestamp}")
+        st.markdown("## 📊 주가 상대 비교 (실제 주가 & 보조축 KOSPI/KOSDAQ)")
+        st.caption(f"코스닥 기업은 코스닥 지수, 코스피 기업은 코스피 지수를 보조축에 배치 | 조회 시각: {run_timestamp}")
     with col_refresh:
         if st.button("🔄 데이터 새로고침", key="refresh_rel_price", use_container_width=True):
             st.cache_data.clear()
             st.rerun()
 
-    col_tf, col_mode, col_query = st.columns([2.2, 3.3, 4.5])
+    col_tf, col_query, col_sort = st.columns([2.2, 4.8, 3.0])
     with col_tf:
         timeframe = st.radio(
             "차트 기준 선택",
@@ -1197,14 +1198,6 @@ def render():
             horizontal=True,
             key="rel_timeframe_radio",
         )
-    with col_mode:
-        view_mode = st.radio(
-            "비교 차트 표시",
-            options=["지수 추이 비교 (100 기준)", "초과수익률 추이 (%p)"],
-            index=0,
-            horizontal=True,
-            key="rel_view_mode_radio",
-        )
     with col_query:
         raw_query = st.text_input(
             "기업명 또는 종목코드 입력 (쉼표/줄바꿈으로 여러 종목 가능)",
@@ -1212,16 +1205,14 @@ def render():
             placeholder="예: 삼성전자, 알테오젠 또는 005930, 196170",
             key="rel_company_query_input",
         )
-
-    col_sort, _ = st.columns([3.5, 6.5])
     with col_sort:
         sort_option = st.selectbox(
             "정렬 기준",
             [
                 "입력 순서 유지",
-                "지수 대비 초과수익률 높은 순",
                 "Mansfield RS 높은 순",
                 "주식 단계 오름차순 (1단계 → 4단계)",
+                "이동평균선 대비 이격률 높은 순",
             ],
             index=0,
             key="rel_company_sort_option",
@@ -1259,7 +1250,7 @@ def render():
     items: list[dict] = []
     failed_fetch: list[str] = []
 
-    with st.spinner(f"{timeframe} 기준으로 종목 및 소속 시장 지수 비교 데이터를 계산하는 중입니다..."):
+    with st.spinner(f"{timeframe} 기준으로 주가 및 지수 데이터를 계산하는 중입니다..."):
         for code, name, market in resolved_list:
             ohlcv_df = _fetch_stock_ohlcv_history(code, market)
             item = _prepare_comparison_item(code, name, market, ohlcv_df, kospi_daily, kosdaq_daily, timeframe)
@@ -1275,12 +1266,12 @@ def render():
         st.error("조회된 종목의 주가 데이터를 불러오지 못했습니다.")
         return
 
-    if sort_option == "지수 대비 초과수익률 높은 순":
-        items.sort(key=lambda x: -(x["curr_excess_ret"] if pd.notna(x["curr_excess_ret"]) else -1e9))
-    elif sort_option == "Mansfield RS 높은 순":
+    if sort_option == "Mansfield RS 높은 순":
         items.sort(key=lambda x: -(x["curr_rs"] if pd.notna(x["curr_rs"]) else -1e9))
     elif sort_option == "주식 단계 오름차순 (1단계 → 4단계)":
         items.sort(key=lambda x: (x["stage_order"], -x["dist_pct"], x["name"]))
+    elif sort_option == "이동평균선 대비 이격률 높은 순":
+        items.sort(key=lambda x: -x["dist_pct"])
 
     pdf_filename = f"주가_상대_비교_{timeframe}_{file_date_str}.pdf"
     serializable_for_pdf = [
@@ -1293,18 +1284,18 @@ def render():
             "benchmark": it["benchmark"],
             "stage": it["stage"],
             "curr_price": it["curr_price"],
+            "curr_bench_px": it["curr_bench_px"],
             "curr_ma": it["curr_ma"],
             "curr_rs": it["curr_rs"],
-            "curr_stock_ret": it["curr_stock_ret"],
-            "curr_bench_ret": it["curr_bench_ret"],
-            "curr_excess_ret": it["curr_excess_ret"],
             "dist_pct": it["dist_pct"],
+            "vol_ratio_4p": it["vol_ratio_4p"],
             "dates": [d.strftime("%Y-%m-%d") for d in it["series_close"].index],
             "closes": it["series_close"].tolist(),
-            "norm_stock": it["norm_stock"].tolist(),
-            "norm_bench": it["norm_bench"].tolist(),
+            "bench": [float(v) if pd.notna(v) else np.nan for v in it["series_bench"].reindex(it["series_close"].index).tolist()],
             "vols": it["series_vol"].tolist(),
             "vol_ma4": [float(v) if pd.notna(v) else 0.0 for v in it["series_vol_ma4"].tolist()],
+            "ma": it["series_ma"].tolist(),
+            "stages": it["stage_series"].tolist(),
             "rs": [float(v) if pd.notna(v) else 0.0 for v in it["rs"].tolist()],
         }
         for it in items
@@ -1312,7 +1303,7 @@ def render():
 
     col_info, col_pdf = st.columns([7, 3])
     with col_info:
-        st.markdown(f"### 📋 지수 대비 상대 성과 요약 ({timeframe} · 2년 기준 · 총 {len(items)}개 기업)")
+        st.markdown(f"### 📋 종목 요약 ({timeframe} 기준 · 총 {len(items)}개 기업)")
     with col_pdf:
         pdf_bytes = _generate_pdf_bytes(serializable_for_pdf, run_date_str, timeframe)
         st.download_button(
@@ -1324,19 +1315,23 @@ def render():
             key=f"download_rel_price_pdf_{timeframe}",
         )
 
+    ma_col_name = items[0]["ma_label"]
+    vol_col_name = f"거래량({items[0]['vol_ratio_label']})"
+
     summary_df = pd.DataFrame([
         {
             "기업명": it["name"],
             "종목코드": it["code"],
             "FnGuide": it["fnguide_url"],
+            "구글뉴스": it["google_news_url"],
             "소속 시장": it["market"],
-            "비교 지수": it["benchmark"],
-            "현재가(원)": f"{it['curr_price']:,.0f}",
-            "종목 수익률": f"{it['curr_stock_ret']:+.1f}%",
-            "지수 수익률": f"{it['curr_bench_ret']:+.1f}%" if pd.notna(it["curr_bench_ret"]) else "-",
-            "초과수익률": f"{it['curr_excess_ret']:+.1f}%p" if pd.notna(it["curr_excess_ret"]) else "-",
-            "Mansfield RS": f"{it['curr_rs']:+.2f}%" if pd.notna(it["curr_rs"]) else "-",
+            "보조축 지수": it["benchmark"],
             "주식 단계": it["stage"],
+            "현재가(원)": f"{it['curr_price']:,.0f}",
+            f"{ma_col_name}(원)": f"{it['curr_ma']:,.0f}" if pd.notna(it["curr_ma"]) else "-",
+            f"{ma_col_name} 대비(%)": f"{it['dist_pct']:+.2f}%",
+            vol_col_name: f"{it.get('vol_ratio_4p', 0.0):.2f}배",
+            "Mansfield RS(%)": f"{it['curr_rs']:+.2f}%" if pd.notna(it["curr_rs"]) else "-",
         }
         for it in items
     ])
@@ -1346,6 +1341,7 @@ def render():
         hide_index=True,
         column_config={
             "FnGuide": st.column_config.LinkColumn("FnGuide", display_text="기업정보 ↗"),
+            "구글뉴스": st.column_config.LinkColumn("구글뉴스", display_text="뉴스검색 ↗"),
         },
     )
 
@@ -1360,9 +1356,9 @@ def render():
             item = items[item_idx]
             with cols[col_idx]:
                 _render_company_header(item)
-                fig = _build_comparison_plotly_chart(item, view_mode=view_mode)
+                fig = _build_plotly_chart(item)
                 st.plotly_chart(
                     fig,
                     use_container_width=True,
-                    key=f"rel_price_chart_{timeframe}_{view_mode}_{item['code']}_{item_idx}",
+                    key=f"rel_price_chart_{timeframe}_{item['code']}_{item_idx}",
                 )
