@@ -39,7 +39,6 @@ INVESTOR_FILE_SPECS: list[tuple[str, str]] = [
 INVESTOR_ORDER: list[str] = ["금융투자", "투신", "사모", "연기금", "외국인"]
 SHEET_ORDER_ALL: list[str] = [*INVESTOR_ORDER, "합계"]
 RANK_COLUMNS_WITH_TOTAL: list[str] = [*INVESTOR_ORDER, "합계"]
-MARKET_CAP_CODE = "2209"
 
 STAGE_SORT_ORDER: dict[str, int] = {
     "1단계 (바닥/기초)": 1,
@@ -141,7 +140,7 @@ def _normalize_code_series(s: pd.Series) -> pd.Series:
 
 
 def _get_col_by_index(df: pd.DataFrame, col_idx: int, label: str) -> pd.Series:
-    """0-based 열 인덱스로 Series 추출 (A=0, B=1, C=2, D=3, G=6, H=7, M=12)"""
+    """0-based 열 인덱스로 Series 추출 (A=0, B=1, C=2, G=6, H=7, M=12)"""
     if df.shape[1] <= col_idx:
         col_letter = get_column_letter(col_idx + 1)
         raise ValueError(f"[{label}] 파일에 {col_letter}열이 존재하지 않습니다. (현재 열 수: {df.shape[1]})")
@@ -176,56 +175,35 @@ def _parse_investor_excel(df: pd.DataFrame, investor_label: str) -> pd.DataFrame
     return out
 
 
-def _parse_market_cap_excel(df: pd.DataFrame) -> pd.DataFrame:
+def _parse_base_info_excel(df: pd.DataFrame) -> pd.DataFrame:
     """
-    전종목시세(data_2209_날짜.XLSX) 파싱:
-    A열(0): 종목코드, B열(1): 종목명, M열(12): 시가총액
+    기본정보(0_data_숫자4개_오늘날짜.xlsx) 파싱:
+    A열(0): 종목코드(티커), B열(1): 종목명, C열(2): 시장구분(업종), M열(12): 시가총액
     """
     if df is None or df.empty:
-        return pd.DataFrame(columns=["종목코드", "시세_종목명", "시가총액"])
+        return pd.DataFrame(columns=["종목코드", "기본_종목명", "시장구분", "업종", "시가총액"])
 
-    code_s = _normalize_code_series(_get_col_by_index(df, 0, "전종목시세(2209)"))
-    name_s = _get_col_by_index(df, 1, "전종목시세(2209)").astype(str).str.strip()
-    mcap_s = _to_numeric_series(_get_col_by_index(df, 12, "전종목시세(2209)"))
+    code_s = _normalize_code_series(_get_col_by_index(df, 0, "기본정보(0_data)"))
+    name_s = _get_col_by_index(df, 1, "기본정보(0_data)").astype(str).str.strip()
+    market_s = _get_col_by_index(df, 2, "기본정보(0_data)").astype(str).str.strip()
+    mcap_s = _to_numeric_series(_get_col_by_index(df, 12, "기본정보(0_data)"))
 
     out = pd.DataFrame({
         "종목코드": code_s,
-        "시세_종목명": name_s,
+        "기본_종목명": name_s,
+        "시장구분": market_s,
+        "업종": market_s,
         "시가총액": mcap_s,
     })
     out = out[out["종목코드"] != ""].drop_duplicates(subset=["종목코드"], keep="first").reset_index(drop=True)
     return out
 
 
-def _parse_all_stocks_excel(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    전종목.XLSX 파싱:
-    A열(0): 종목코드, B열(1): 종목명, C열(2): 시장구분, D열(3): 섹터 -> 업종으로 사용
-    """
-    if df is None or df.empty:
-        return pd.DataFrame(columns=["종목코드", "전종목_종목명", "시장구분", "업종"])
-
-    code_s = _normalize_code_series(_get_col_by_index(df, 0, "전종목"))
-    name_s = _get_col_by_index(df, 1, "전종목").astype(str).str.strip()
-    mkt_s = _get_col_by_index(df, 2, "전종목").astype(str).str.strip()
-    sector_s = _get_col_by_index(df, 3, "전종목").astype(str).str.strip()
-
-    out = pd.DataFrame({
-        "종목코드": code_s,
-        "전종목_종목명": name_s,
-        "시장구분": mkt_s,
-        "업종": sector_s,
-    })
-    out = out[out["종목코드"] != ""].drop_duplicates(subset=["종목코드"], keep="first").reset_index(drop=True)
-    return out
-
-
-def _match_investor_prefix(filename_no_ext: str) -> str | None:
+def _match_investor_prefix(filename_stem: str) -> str | None:
     """
     '1_data_숫자4개_날짜' ~ '5_data_숫자4개_날짜' 형식의 파일명을 투자자명으로 매핑.
-    (예: 1_data_1828_20261208.xlsx -> 금융투자)
     """
-    stem = (filename_no_ext or "").strip().lower()
+    stem = (filename_stem or "").strip().lower()
     for prefix_num, inv_name in INVESTOR_FILE_SPECS:
         pattern = rf"^{re.escape(prefix_num)}_data_\d{{4}}_"
         if re.match(pattern, stem):
@@ -233,21 +211,35 @@ def _match_investor_prefix(filename_no_ext: str) -> str | None:
     return None
 
 
+def _is_base_info_file(filename_stem: str, today_str: str) -> tuple[bool, bool]:
+    """
+    '0_data_숫자4개_오늘날짜' 패턴 매칭 여부 반환.
+    반환: (패턴_일치_여부, 오늘날짜_일치_여부)
+    """
+    stem = (filename_stem or "").strip().lower()
+    m = re.match(r"^0_data_\d{4}_(.+)$", stem)
+    if not m:
+        return False, False
+    date_part = m.group(1)
+    is_today = bool(today_str) and (today_str.lower() in date_part)
+    return True, is_today
+
+
 def _classify_stored_files(
     stored_files: dict[str, bytes],
-) -> tuple[dict[str, tuple[str, bytes]], tuple[str, bytes] | None, tuple[str, bytes] | None, list[str]]:
+    today_str: str,
+) -> tuple[dict[str, tuple[str, bytes]], tuple[str, bytes] | None, list[str]]:
     """
-    세션에 누적 저장된 파일들을 투자자별(1_data_~5_data_), 전종목시세(2209), 전종목으로 분류
+    세션에 누적 저장된 파일들을 투자자별(1_data_~5_data_) 및 기본정보(0_data_숫자4개_오늘날짜)로 분류
     """
     investor_files: dict[str, tuple[str, bytes]] = {}
-    mcap_file: tuple[str, bytes] | None = None
-    all_stocks_file: tuple[str, bytes] | None = None
+    today_base_file: tuple[str, bytes] | None = None
+    fallback_base_file: tuple[str, bytes] | None = None
     unmatched: list[str] = []
 
     for fname, raw_bytes in stored_files.items():
         clean_name = (fname or "").strip()
         stem = Path(clean_name).stem.lower()
-        low = clean_name.lower()
         matched = False
 
         inv_name = _match_investor_prefix(stem)
@@ -255,18 +247,19 @@ def _classify_stored_files(
             investor_files[inv_name] = (clean_name, raw_bytes)
             matched = True
 
-        if not matched and MARKET_CAP_CODE in low:
-            mcap_file = (clean_name, raw_bytes)
-            matched = True
-
-        if not matched and "전종목" in clean_name:
-            all_stocks_file = (clean_name, raw_bytes)
+        is_base_pat, is_today_match = _is_base_info_file(stem, today_str)
+        if not matched and is_base_pat:
+            if is_today_match:
+                today_base_file = (clean_name, raw_bytes)
+            elif fallback_base_file is None:
+                fallback_base_file = (clean_name, raw_bytes)
             matched = True
 
         if not matched:
             unmatched.append(clean_name)
 
-    return investor_files, mcap_file, all_stocks_file, unmatched
+    base_info_file = today_base_file or fallback_base_file
+    return investor_files, base_info_file, unmatched
 
 
 def _compute_desc_rank(values: pd.Series) -> pd.Series:
@@ -288,8 +281,7 @@ def _compute_desc_rank(values: pd.Series) -> pd.Series:
 
 def _build_rank_dataframe(
     investor_dfs: dict[str, pd.DataFrame],
-    mcap_df: pd.DataFrame | None,
-    all_stocks_df: pd.DataFrame | None,
+    base_info_df: pd.DataFrame | None,
     mode: str,
     sort_investor: str,
     sort_metric: str,
@@ -332,32 +324,22 @@ def _build_rank_dataframe(
 
     merged["합계_val"] = sum(merged[f"{inv}_val"] for inv in INVESTOR_ORDER)
 
-    if all_stocks_df is not None and not all_stocks_df.empty:
-        merged = pd.merge(merged, all_stocks_df, on="종목코드", how="left")
+    if base_info_df is not None and not base_info_df.empty:
+        merged = pd.merge(merged, base_info_df, on="종목코드", how="left")
         merged["종목명"] = (
-            merged["종목명"]
+            merged["기본_종목명"]
             .fillna("")
             .replace("", np.nan)
-            .fillna(merged["전종목_종목명"])
-        )
-        merged["시장구분"] = merged["시장구분"].fillna("KRX")
-        merged["업종"] = merged["업종"].fillna("")
-    else:
-        merged["시장구분"] = "KRX"
-        merged["업종"] = ""
-
-    if mcap_df is not None and not mcap_df.empty:
-        merged = pd.merge(merged, mcap_df, on="종목코드", how="left")
-        merged["종목명"] = (
-            merged["종목명"]
-            .fillna("")
-            .replace("", np.nan)
-            .fillna(merged["시세_종목명"])
+            .fillna(merged["종목명"])
             .fillna(merged["종목코드"])
         )
+        merged["시장구분"] = merged["시장구분"].fillna("").replace("", "KRX")
+        merged["업종"] = merged["업종"].fillna("")
         merged["시가총액"] = merged["시가총액"].fillna(0.0)
     else:
         merged["종목명"] = merged["종목명"].fillna("").replace("", np.nan).fillna(merged["종목코드"])
+        merged["시장구분"] = "KRX"
+        merged["업종"] = ""
         merged["시가총액"] = 0.0
 
     market_map = dict(zip(merged["종목코드"].astype(str), merged["시장구분"].astype(str)))
@@ -563,8 +545,7 @@ def _write_single_rank_sheet(
 
 def _export_multi_sheet_xlsx(
     investor_dfs: dict[str, pd.DataFrame],
-    mcap_df: pd.DataFrame | None,
-    all_stocks_df: pd.DataFrame | None,
+    base_info_df: pd.DataFrame | None,
     mode: str,
     sort_metric: str,
     display_limit: int,
@@ -582,8 +563,7 @@ def _export_multi_sheet_xlsx(
 
         sheet_df, _ = _build_rank_dataframe(
             investor_dfs=investor_dfs,
-            mcap_df=mcap_df,
-            all_stocks_df=all_stocks_df,
+            base_info_df=base_info_df,
             mode=mode,
             sort_investor=sheet_label,
             sort_metric=sort_metric,
@@ -602,7 +582,7 @@ def _export_multi_sheet_xlsx(
 
 
 def _format_sector_stats_summary(df: pd.DataFrame) -> str:
-    """표시된 종목들의 업종별 종목 수 통계를 '업종명 N' 형태로 요약"""
+    """표시된 종목들의 업종(시장구분)별 종목 수 통계를 '업종명 N' 형태로 요약"""
     if df is None or df.empty:
         return "업종 정보 없음"
     sector_s = df[("종목 기본정보", "업종")].astype(str).str.strip().replace("", "미분류")
@@ -616,16 +596,18 @@ def _format_sector_stats_summary(df: pd.DataFrame) -> str:
 # ==============================================================================
 def _normalize_market_label(raw_market: str) -> str:
     m = (raw_market or "").strip().upper()
-    if "KOSDAQ" in m or m in {"KQ", "KOSDAQ GLOBAL"}:
-        return "KOSDAQ GLOBAL" if "GLOBAL" in m else "KOSDAQ"
-    if "KOSPI" in m or m in {"KS", "STK", "유가증권"}:
+    if "KOSDAQ" in m or "코스닥" in m or m in {"KQ", "KOSDAQ GLOBAL"}:
+        return "KOSDAQ GLOBAL" if ("GLOBAL" in m or "글로벌" in m) else "KOSDAQ"
+    if "KOSPI" in m or "코스피" in m or m in {"KS", "STK", "유가증권"}:
         return "KOSPI"
+    if "KONEX" in m or "코넥스" in m:
+        return "KONEX"
     return raw_market.strip() if raw_market else "KRX"
 
 
 def _is_kosdaq_market(market: str) -> bool:
     m = (market or "").strip().upper()
-    return "KOSDAQ" in m or m == "KQ"
+    return "KOSDAQ" in m or "코스닥" in m or m == "KQ"
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -1825,14 +1807,13 @@ def render():
 
     with st.expander("📁 업로드 파일 구조 안내", expanded=False):
         st.markdown(
-            """
-            * **금융투자**: `1_data_숫자4개_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
-            * **투신**: `2_data_숫자4개_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
-            * **사모**: `3_data_숫자4개_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
-            * **연기금**: `4_data_숫자4개_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
-            * **외국인**: `5_data_숫자4개_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
-            * **전종목시세(시총)**: `data_2209_날짜.xlsx` (`A열`: 종목코드, `B열`: 종목명, `M열`: 시가총액)
-            * **전종목**: `전종목.xlsx` (`A열`: 종목코드, `B열`: 종목명, `C열`: 시장구분, `D열`: 섹터 → 결과 `업종` 반영)
+            f"""
+            * **기본정보**: `0_data_숫자4개_{today_str}.xlsx` (`A열`: 종목코드/티커, `B열`: 종목명, `C열`: 시장구분 → `업종` 반영, `M열`: 시가총액)
+            * **금융투자**: `1_data_숫자4개_{today_str}.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
+            * **투신**: `2_data_숫자4개_{today_str}.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
+            * **사모**: `3_data_숫자4개_{today_str}.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
+            * **연기금**: `4_data_숫자4개_{today_str}.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
+            * **외국인**: `5_data_숫자4개_{today_str}.xlsx` (`A열`: 종목코드, `B열`: 종목명, `G열`: 거래대금_매수, `H열`: 거래대금_순매수)
             """
         )
 
@@ -1870,25 +1851,20 @@ def render():
         st.info("엑셀 파일들을 업로드하면 투자자별 시가총액 대비 순위, (순)매수대금 순위 및 13_RS 기준 차트/PDF를 제공합니다.")
         return
 
-    investor_files, mcap_file, all_stocks_file, unmatched = _classify_stored_files(stored_files)
+    investor_files, base_info_file, unmatched = _classify_stored_files(stored_files, today_str=today_str)
 
-    st_cols = st.columns(7)
-    for idx, (_, inv_name) in enumerate(INVESTOR_FILE_SPECS):
+    st_cols = st.columns(6)
+    with st_cols[0]:
+        if base_info_file is not None:
+            st.success("✅ 기본정보(0_data)")
+        else:
+            st.warning("⬜ 기본정보(0_data)")
+    for idx, (_, inv_name) in enumerate(INVESTOR_FILE_SPECS, start=1):
         with st_cols[idx]:
             if inv_name in investor_files:
                 st.success(f"✅ {inv_name}")
             else:
                 st.warning(f"⬜ {inv_name}")
-    with st_cols[5]:
-        if mcap_file is not None:
-            st.success("✅ 시총(2209)")
-        else:
-            st.warning("⬜ 시총(2209)")
-    with st_cols[6]:
-        if all_stocks_file is not None:
-            st.success("✅ 전종목")
-        else:
-            st.warning("⬜ 전종목")
 
     st.caption(f"현재 누적 업로드된 파일 ({len(stored_files)}개): {', '.join(stored_files.keys())}")
 
@@ -1905,23 +1881,17 @@ def render():
             raw_df = _read_excel_bytes(raw_bytes, fname)
             investor_dfs[inv_name] = _parse_investor_excel(raw_df, inv_name)
 
-        mcap_df = None
-        if mcap_file is not None:
-            raw_mcap = _read_excel_bytes(mcap_file[1], mcap_file[0])
-            mcap_df = _parse_market_cap_excel(raw_mcap)
-
-        all_stocks_df = None
-        if all_stocks_file is not None:
-            raw_all = _read_excel_bytes(all_stocks_file[1], all_stocks_file[0])
-            all_stocks_df = _parse_all_stocks_excel(raw_all)
+        base_info_df = None
+        if base_info_file is not None:
+            raw_base = _read_excel_bytes(base_info_file[1], base_info_file[0])
+            base_info_df = _parse_base_info_excel(raw_base)
     except Exception as exc:
         st.error(f"엑셀 처리 중 오류가 발생했습니다: {exc}")
         return
 
     full_result_df, market_map = _build_rank_dataframe(
         investor_dfs=investor_dfs,
-        mcap_df=mcap_df,
-        all_stocks_df=all_stocks_df,
+        base_info_df=base_info_df,
         mode=mode,
         sort_investor=sort_investor,
         sort_metric=sort_metric,
@@ -1934,8 +1904,7 @@ def render():
     sliced_result_df = full_result_df.head(display_limit).reset_index(drop=True)
     xlsx_bytes = _export_multi_sheet_xlsx(
         investor_dfs=investor_dfs,
-        mcap_df=mcap_df,
-        all_stocks_df=all_stocks_df,
+        base_info_df=base_info_df,
         mode=mode,
         sort_metric=sort_metric,
         display_limit=display_limit,
@@ -1945,10 +1914,10 @@ def render():
     col_info, col_btn = st.columns([6.5, 3.5])
     with col_info:
         st.metric(
-            f"표시 종목 수 (전체 {len(full_result_df):,}개 중) / 업종별 통계(종목 수)",
+            f"표시 종목 수 (전체 {len(full_result_df):,}개 중) / 시장구분(업종)별 통계",
             f"{len(sliced_result_df):,}개",
         )
-        st.caption(f"**업종별 통계:** {sector_stats_str}")
+        st.caption(f"**시장구분(업종)별 통계:** {sector_stats_str}")
     with col_btn:
         st.download_button(
             label=f"📥 {xlsx_filename} 다운로드 (6개 시트)",
