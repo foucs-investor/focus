@@ -134,6 +134,7 @@ def _load_records() -> list[dict]:
                     "tag_descriptions": [str(d).strip() for d in tag_descs if str(d).strip()],
                     "schedule": str(item.get("schedule") or "").strip(),
                     "idea": str(item.get("idea") or "").strip(),
+                    "peers": str(item.get("peers") or "").strip(),
                     "updated_at": str(item.get("updated_at") or ""),
                 })
             return cleaned
@@ -1027,6 +1028,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         "태그 설명",
         "일정",
         "투자아이디어",
+        "PEERS",
         "FnGuide",
         "최종수정일시",
     ]
@@ -1057,6 +1059,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         descs_str = "\n".join(rec.get("tag_descriptions", []))
         sched_val = str(rec.get("schedule") or "").strip()
         idea_val = str(rec.get("idea") or "").strip()
+        peers_val = str(rec.get("peers") or "").strip()
         updated_val = str(rec.get("updated_at") or "").strip()
         fg_url = _build_fnguide_url(code_val) if code_val else ""
 
@@ -1065,6 +1068,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             descs_str.count("\n") + 1 if descs_str else 1,
             sched_val.count("\n") + 1 if sched_val else 1,
             idea_val.count("\n") + 1 if idea_val else 1,
+            peers_val.count("\n") + 1 if peers_val else 1,
         )
         ws.row_dimensions[r_idx].height = max(22, min(140, max_lines * 16 + 6))
 
@@ -1077,6 +1081,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             descs_str,
             sched_val,
             idea_val,
+            peers_val,
             f"FnGuide-{name_val}" if code_val else "-",
             updated_val,
         ]
@@ -1091,11 +1096,11 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             if c_idx == 1:
                 cell.alignment = Alignment(horizontal="center", vertical="top")
                 cell.number_format = "@"
-            elif c_idx in {2, 3, 4, 10}:
+            elif c_idx in {2, 3, 4, 11}:
                 cell.alignment = Alignment(horizontal="left", vertical="top")
-            elif c_idx in {5, 6, 7, 8}:
+            elif c_idx in {5, 6, 7, 8, 9}:
                 cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
-            elif c_idx == 9:
+            elif c_idx == 10:
                 cell.alignment = Alignment(horizontal="left", vertical="top")
                 if fg_url:
                     cell.hyperlink = fg_url
@@ -1107,11 +1112,12 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         3: 14,
         4: 18,
         5: 28,
-        6: 38,
-        7: 34,
-        8: 42,
-        9: 20,
+        6: 36,
+        7: 32,
+        8: 40,
+        9: 30,
         10: 20,
+        11: 20,
     }
     for c_idx, w in col_widths.items():
         ws.column_dimensions[get_column_letter(c_idx)].width = w
@@ -1156,6 +1162,8 @@ def _parse_uploaded_xlsx_records(
             col_map["schedule"] = col
         elif c_norm in {"투자아이디어", "아이디어", "메모", "idea"}:
             col_map["idea"] = col
+        elif c_norm in {"peers", "peer", "피어", "피어그룹", "경쟁사"}:
+            col_map["peers"] = col
         elif c_norm in {"최종수정일시", "수정일시", "updated_at"}:
             col_map["updated_at"] = col
 
@@ -1194,6 +1202,7 @@ def _parse_uploaded_xlsx_records(
         raw_descs = str(row[col_map["tag_descriptions"]]).strip() if "tag_descriptions" in col_map else ""
         raw_sched = str(row[col_map["schedule"]]).strip() if "schedule" in col_map else ""
         raw_idea = str(row[col_map["idea"]]).strip() if "idea" in col_map else ""
+        raw_peers = str(row[col_map["peers"]]).strip() if "peers" in col_map else ""
         raw_upd = str(row[col_map["updated_at"]]).strip() if "updated_at" in col_map else ""
 
         rec_id = final_code if final_code else final_name
@@ -1207,6 +1216,7 @@ def _parse_uploaded_xlsx_records(
             "tag_descriptions": _parse_multiline_items(raw_descs),
             "schedule": raw_sched,
             "idea": raw_idea,
+            "peers": raw_peers,
             "updated_at": raw_upd or now_str,
         })
 
@@ -1257,6 +1267,8 @@ def _merge_or_replace_records(
                 cur["schedule"] = inc["schedule"]
             if inc.get("idea"):
                 cur["idea"] = inc["idea"]
+            if inc.get("peers"):
+                cur["peers"] = inc["peers"]
             cur["updated_at"] = inc.get("updated_at") or cur.get("updated_at") or ""
         else:
             merged.insert(0, inc)
@@ -1412,6 +1424,7 @@ def render():
         init_descs = "\n".join(editing_rec.get("tag_descriptions", [])) if editing_rec else ""
         init_schedule = editing_rec.get("schedule", "") if editing_rec else ""
         init_idea = editing_rec.get("idea", "") if editing_rec else ""
+        init_peers = editing_rec.get("peers", "") if editing_rec else ""
 
         form_key = (
             f"nav_entry_form_edit_{edit_id}"
@@ -1434,7 +1447,7 @@ def render():
                     placeholder="예: 반도체 후공정 / HBM 본더",
                 )
 
-            c_in3, c_in4, c_in5, c_in6 = st.columns([0.9, 1.15, 1.0, 1.25])
+            c_in3, c_in4, c_in5, c_in6, c_in7 = st.columns([0.85, 1.1, 0.95, 1.2, 0.9])
             with c_in3:
                 in_tags = st.text_area(
                     "태그 (필수 · 다수입력가능 · 쉼표/줄바꿈 구분)",
@@ -1462,6 +1475,13 @@ def render():
                     value=init_idea,
                     height=140,
                     placeholder="핵심 투자 포인트, 밸류에이션, 리스크 요인 등을 자유롭게 메모하세요.",
+                )
+            with c_in7:
+                in_peers = st.text_area(
+                    "PEERS (선택 · 메모장 형태)",
+                    value=init_peers,
+                    height=140,
+                    placeholder="예:\n- 국내: 한미반도체, 세메스\n- 해외: ASMPT, Besi\n- 밸류에이션 비교 메모",
                 )
 
             b_col1, b_col2, _ = st.columns([2.2, 1.8, 6.0])
@@ -1510,6 +1530,7 @@ def render():
                 clean_ind = (in_industry or "").strip()
                 clean_sched = (in_schedule or "").strip()
                 clean_idea = (in_idea or "").strip()
+                clean_peers = (in_peers or "").strip()
 
                 target_id = editing_rec["id"] if editing_rec else (code if code else resolved_name)
                 existing_idx = next(
@@ -1533,6 +1554,7 @@ def render():
                     "tag_descriptions": parsed_descs,
                     "schedule": clean_sched,
                     "idea": clean_idea,
+                    "peers": clean_peers,
                     "updated_at": now_str,
                 }
 
@@ -1572,7 +1594,7 @@ def render():
     c_search, c_period, c_reset = st.columns([5.5, 2.2, 2.3])
     with c_search:
         keyword_search = st.text_input(
-            "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 일정, 투자아이디어 통합 검색)",
+            "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 일정, 투자아이디어, PEERS 통합 검색)",
             value="",
             placeholder="검색어를 입력하거나 아래 태그 버튼을 클릭하세요...",
             key="nav_keyword_search_box",
@@ -1658,6 +1680,7 @@ def render():
             or any(kw in d.lower() for d in r.get("tag_descriptions", []))
             or kw in r.get("schedule", "").lower()
             or kw in r.get("idea", "").lower()
+            or kw in r.get("peers", "").lower()
         ]
 
     st.caption(
@@ -1681,7 +1704,7 @@ def render():
 
     with left_col:
         st.markdown(f"### 📋 연결 기업 및 태그 상세 ({len(filtered_records)}건)")
-        st.caption("기업·산업·태그·태그설명·일정·투자아이디어를 클릭하면 차트 및 연관 자료가 확장됩니다.")
+        st.caption("기업·산업·태그·태그설명·일정·투자아이디어·PEERS를 클릭하면 차트 및 연관 자료가 확장됩니다.")
 
         for rec in filtered_records:
             rec_id = rec["id"]
@@ -1815,6 +1838,23 @@ def render():
                         }
                         st.rerun()
 
+                peers_txt = rec.get("peers", "")
+                if peers_txt:
+                    short_peers = peers_txt.replace("\n", " ")
+                    short_peers = short_peers if len(short_peers) <= 50 else short_peers[:50] + "..."
+                    if st.button(
+                        f"🤝 PEERS: {short_peers}",
+                        key=f"nav_card_peers_{rec_id}",
+                        use_container_width=True,
+                    ):
+                        st.session_state["nav_selected_record_id"] = rec_id
+                        st.session_state["nav_expand_filter"] = {
+                            "type": "peers",
+                            "value": peers_txt,
+                            "source_company": rec["name"],
+                        }
+                        st.rerun()
+
                 st.markdown("<hr style='margin:8px 0;border-color:#1e293b;'>", unsafe_allow_html=True)
 
         exp_state = st.session_state.get("nav_expand_filter")
@@ -1830,7 +1870,7 @@ def render():
                     st.markdown(
                         f"- **{rel['name']}** ({rel.get('code') or '-'}) | "
                         f"태그: `{', '.join(rel.get('tags', []))}` | "
-                        f"일정: {rel.get('schedule') or '-'} | "
+                        f"PEERS: {rel.get('peers') or '-'} | "
                         f"아이디어: {rel.get('idea') or '-'}"
                     )
             elif exp_type == "tag":
@@ -1855,7 +1895,7 @@ def render():
                         in " ".join(
                             r.get("tag_descriptions", [])
                             + r.get("tags", [])
-                            + [r.get("schedule", ""), r.get("idea", "")]
+                            + [r.get("schedule", ""), r.get("idea", ""), r.get("peers", "")]
                         ).lower()
                         for tok in kw_tokens
                     )
@@ -1878,7 +1918,8 @@ def render():
                     and any(
                         tok.lower()
                         in " ".join(
-                            r.get("tags", []) + [r.get("industry", ""), r.get("schedule", ""), r.get("idea", "")]
+                            r.get("tags", [])
+                            + [r.get("industry", ""), r.get("schedule", ""), r.get("idea", ""), r.get("peers", "")]
                         ).lower()
                         for tok in kw_tokens
                     )
@@ -1900,7 +1941,8 @@ def render():
                     and any(
                         tok.lower()
                         in " ".join(
-                            r.get("tags", []) + [r.get("industry", ""), r.get("schedule", ""), r.get("idea", "")]
+                            r.get("tags", [])
+                            + [r.get("industry", ""), r.get("schedule", ""), r.get("idea", ""), r.get("peers", "")]
                         ).lower()
                         for tok in kw_tokens
                     )
@@ -1912,6 +1954,29 @@ def render():
                             f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
                             f"태그: `{', '.join(rel.get('tags', []))}`"
                         )
+            elif exp_type == "peers":
+                st.info(f"**[{exp_state.get('source_company', '')}] PEERS 메모 전문:**\n\n{exp_val}")
+                kw_tokens = [w for w in re.split(r"[\s,/()·\-:]+", exp_val) if len(w) >= 2][:8]
+                related = [
+                    r
+                    for r in records
+                    if r.get("name") != exp_state.get("source_company")
+                    and any(
+                        tok.lower()
+                        in " ".join(
+                            [r.get("name", ""), r.get("industry", ""), r.get("peers", ""), r.get("idea", "")]
+                            + r.get("tags", [])
+                        ).lower()
+                        for tok in kw_tokens
+                    )
+                ]
+                if related:
+                    st.markdown(f"**등록된 연관/PEER 후보 기업 ({len(related)}개):**")
+                    for rel in related:
+                        st.markdown(
+                            f"- **{rel['name']}** ({rel.get('code') or '-'}, {rel.get('industry') or '-'}) | "
+                            f"PEERS: {rel.get('peers') or '-'}"
+                        )
             elif exp_type == "company":
                 sel_obj = next((r for r in records if r["name"] == exp_val), None)
                 if sel_obj:
@@ -1921,7 +1986,8 @@ def render():
                         f"- **태그:** {', '.join('#' + t for t in sel_obj.get('tags', []))}\n"
                         f"- **태그 설명:** {' / '.join(sel_obj.get('tag_descriptions', [])) or '-'}\n"
                         f"- **일정:** {sel_obj.get('schedule') or '-'}\n"
-                        f"- **투자아이디어:** {sel_obj.get('idea') or '-'}"
+                        f"- **투자아이디어:** {sel_obj.get('idea') or '-'}\n"
+                        f"- **PEERS:** {sel_obj.get('peers') or '-'}"
                     )
 
     # --------------------------------------------------------------------------
@@ -1958,6 +2024,8 @@ def render():
             st.warning(f"📅 **일정:**\n\n{selected_rec['schedule']}")
         if selected_rec.get("idea"):
             st.info(f"💡 **투자아이디어:**\n\n{selected_rec['idea']}")
+        if selected_rec.get("peers"):
+            st.success(f"🤝 **PEERS:**\n\n{selected_rec['peers']}")
 
         if not sel_code:
             listing_df = _load_krx_listing()
