@@ -132,6 +132,7 @@ def _load_records() -> list[dict]:
                     "industry": str(item.get("industry") or "").strip(),
                     "tags": [str(t).strip() for t in tags if str(t).strip()],
                     "tag_descriptions": [str(d).strip() for d in tag_descs if str(d).strip()],
+                    "schedule": str(item.get("schedule") or "").strip(),
                     "idea": str(item.get("idea") or "").strip(),
                     "updated_at": str(item.get("updated_at") or ""),
                 })
@@ -1024,6 +1025,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         "산업",
         "태그",
         "태그 설명",
+        "일정",
         "투자아이디어",
         "FnGuide",
         "최종수정일시",
@@ -1053,6 +1055,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         ind_val = str(rec.get("industry") or "").strip()
         tags_str = ", ".join(rec.get("tags", []))
         descs_str = "\n".join(rec.get("tag_descriptions", []))
+        sched_val = str(rec.get("schedule") or "").strip()
         idea_val = str(rec.get("idea") or "").strip()
         updated_val = str(rec.get("updated_at") or "").strip()
         fg_url = _build_fnguide_url(code_val) if code_val else ""
@@ -1060,6 +1063,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         max_lines = max(
             1,
             descs_str.count("\n") + 1 if descs_str else 1,
+            sched_val.count("\n") + 1 if sched_val else 1,
             idea_val.count("\n") + 1 if idea_val else 1,
         )
         ws.row_dimensions[r_idx].height = max(22, min(140, max_lines * 16 + 6))
@@ -1071,6 +1075,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             ind_val,
             tags_str,
             descs_str,
+            sched_val,
             idea_val,
             f"FnGuide-{name_val}" if code_val else "-",
             updated_val,
@@ -1086,11 +1091,11 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             if c_idx == 1:
                 cell.alignment = Alignment(horizontal="center", vertical="top")
                 cell.number_format = "@"
-            elif c_idx in {2, 3, 4, 9}:
+            elif c_idx in {2, 3, 4, 10}:
                 cell.alignment = Alignment(horizontal="left", vertical="top")
-            elif c_idx in {5, 6, 7}:
+            elif c_idx in {5, 6, 7, 8}:
                 cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
-            elif c_idx == 8:
+            elif c_idx == 9:
                 cell.alignment = Alignment(horizontal="left", vertical="top")
                 if fg_url:
                     cell.hyperlink = fg_url
@@ -1102,10 +1107,11 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         3: 14,
         4: 18,
         5: 28,
-        6: 40,
-        7: 45,
-        8: 20,
+        6: 38,
+        7: 34,
+        8: 42,
         9: 20,
+        10: 20,
     }
     for c_idx, w in col_widths.items():
         ws.column_dimensions[get_column_letter(c_idx)].width = w
@@ -1146,6 +1152,8 @@ def _parse_uploaded_xlsx_records(
             col_map["tags"] = col
         elif c_norm in {"태그설명", "설명", "tag_descriptions", "descriptions"}:
             col_map["tag_descriptions"] = col
+        elif c_norm in {"일정", "주요일정", "schedule", "events"}:
+            col_map["schedule"] = col
         elif c_norm in {"투자아이디어", "아이디어", "메모", "idea"}:
             col_map["idea"] = col
         elif c_norm in {"최종수정일시", "수정일시", "updated_at"}:
@@ -1184,6 +1192,7 @@ def _parse_uploaded_xlsx_records(
 
         raw_ind = str(row[col_map["industry"]]).strip() if "industry" in col_map else ""
         raw_descs = str(row[col_map["tag_descriptions"]]).strip() if "tag_descriptions" in col_map else ""
+        raw_sched = str(row[col_map["schedule"]]).strip() if "schedule" in col_map else ""
         raw_idea = str(row[col_map["idea"]]).strip() if "idea" in col_map else ""
         raw_upd = str(row[col_map["updated_at"]]).strip() if "updated_at" in col_map else ""
 
@@ -1196,6 +1205,7 @@ def _parse_uploaded_xlsx_records(
             "industry": raw_ind,
             "tags": tags,
             "tag_descriptions": _parse_multiline_items(raw_descs),
+            "schedule": raw_sched,
             "idea": raw_idea,
             "updated_at": raw_upd or now_str,
         })
@@ -1243,6 +1253,8 @@ def _merge_or_replace_records(
             cur["industry"] = inc.get("industry") or cur.get("industry") or ""
             cur["tags"] = comb_tags
             cur["tag_descriptions"] = comb_descs
+            if inc.get("schedule"):
+                cur["schedule"] = inc["schedule"]
             if inc.get("idea"):
                 cur["idea"] = inc["idea"]
             cur["updated_at"] = inc.get("updated_at") or cur.get("updated_at") or ""
@@ -1270,8 +1282,10 @@ def render():
         st.session_state["nav_expand_filter"] = None
     if "nav_edit_target_id" not in st.session_state:
         st.session_state["nav_edit_target_id"] = None
-    if "nav_news_period" not in st.session_state:
-        st.session_state["nav_news_period"] = "qdr:w"
+    if "nav_new_form_ver" not in st.session_state:
+        st.session_state["nav_new_form_ver"] = 0
+    if "nav_flash_msg" not in st.session_state:
+        st.session_state["nav_flash_msg"] = None
 
     records: list[dict] = st.session_state["nav_records"]
 
@@ -1293,6 +1307,11 @@ def render():
             key="nav_download_xlsx_btn",
         )
 
+    # st.rerun() 이후에도 저장/삭제 완료 메시지 표시
+    flash_msg = st.session_state.pop("nav_flash_msg", None)
+    if flash_msg:
+        st.success(flash_msg)
+
     # --------------------------------------------------------------------------
     # 1. 입력 / 수정 및 엑셀 업로드 복원 영역 (접이식)
     # --------------------------------------------------------------------------
@@ -1301,7 +1320,7 @@ def render():
 
     with st.expander(
         f"✏️ 기업별 태그 등록 / 수정 & 엑셀 업로드 {'(수정 모드: ' + editing_rec['name'] + ')' if editing_rec else ''}",
-        expanded=(len(records) == 0 or editing_rec is not None),
+        expanded=(len(records) == 0 or editing_rec is not None or bool(flash_msg)),
     ):
         st.markdown("#### 📂 다운로드 받은 엑셀 파일 업로드 (입력 반영)")
         up_col1, up_col2, up_col3 = st.columns([5.2, 2.6, 2.2])
@@ -1344,8 +1363,8 @@ def render():
                 _save_records(updated_recs)
                 st.session_state["nav_records"] = updated_recs
                 st.session_state["nav_selected_record_id"] = incoming_recs[0]["id"]
-                st.success(
-                    f"엑셀에서 **{len(incoming_recs)}개** 기업 항목을 불러와 저장소에 반영했습니다 "
+                st.session_state["nav_flash_msg"] = (
+                    f"✅ 엑셀에서 **{len(incoming_recs)}개** 기업 항목을 불러와 저장소에 반영했습니다 "
                     f"(총 {len(updated_recs)}개 기업)."
                 )
                 st.rerun()
@@ -1374,6 +1393,7 @@ def render():
             if chosen_edit_label == "➕ 신규 등록":
                 if st.session_state["nav_edit_target_id"] is not None:
                     st.session_state["nav_edit_target_id"] = None
+                    st.session_state["nav_new_form_ver"] += 1
                     st.rerun()
             else:
                 sel_idx = edit_options.index(chosen_edit_label) - 1
@@ -1390,9 +1410,16 @@ def render():
         init_industry = editing_rec.get("industry", "") if editing_rec else ""
         init_tags = "\n".join(editing_rec.get("tags", [])) if editing_rec else ""
         init_descs = "\n".join(editing_rec.get("tag_descriptions", [])) if editing_rec else ""
+        init_schedule = editing_rec.get("schedule", "") if editing_rec else ""
         init_idea = editing_rec.get("idea", "") if editing_rec else ""
 
-        with st.form(key=f"nav_entry_form_{edit_id or 'new'}", clear_on_submit=False):
+        form_key = (
+            f"nav_entry_form_edit_{edit_id}"
+            if edit_id
+            else f"nav_entry_form_new_{st.session_state['nav_new_form_ver']}"
+        )
+
+        with st.form(key=form_key, clear_on_submit=False):
             c_in1, c_in2 = st.columns([1.2, 1.0])
             with c_in1:
                 in_company = st.text_input(
@@ -1407,26 +1434,33 @@ def render():
                     placeholder="예: 반도체 후공정 / HBM 본더",
                 )
 
-            c_in3, c_in4, c_in5 = st.columns([1.0, 1.2, 1.4])
+            c_in3, c_in4, c_in5, c_in6 = st.columns([0.9, 1.15, 1.0, 1.25])
             with c_in3:
                 in_tags = st.text_area(
                     "태그 (필수 · 다수입력가능 · 쉼표/줄바꿈 구분)",
                     value=init_tags,
-                    height=130,
+                    height=140,
                     placeholder="예:\nHBM\nTC본더\n실적턴어라운드",
                 )
             with c_in4:
                 in_tag_descs = st.text_area(
                     "태그 설명 (선택 · 다수입력가능 · 줄바꿈 구분)",
                     value=init_descs,
-                    height=130,
+                    height=140,
                     placeholder="예:\nHBM4용 듀얼 TC본더 납품 확대\n북미 빅테크 고객사 CAPA 증설 수혜",
                 )
             with c_in5:
+                in_schedule = st.text_area(
+                    "일정 (선택 · 메모장 형태)",
+                    value=init_schedule,
+                    height=140,
+                    placeholder="예:\n- 1Q27 신규 라인 가동 예정\n- 2027.03 실적 발표 / 고객사 퀄 테스트 완료",
+                )
+            with c_in6:
                 in_idea = st.text_area(
                     "투자아이디어 (선택 · 메모장 형태)",
                     value=init_idea,
-                    height=130,
+                    height=140,
                     placeholder="핵심 투자 포인트, 밸류에이션, 리스크 요인 등을 자유롭게 메모하세요.",
                 )
 
@@ -1445,13 +1479,15 @@ def render():
                 )
 
         if delete_clicked and editing_rec is not None:
+            deleted_name = editing_rec["name"]
             records = [r for r in records if r["id"] != editing_rec["id"]]
             _save_records(records)
             st.session_state["nav_records"] = records
             st.session_state["nav_edit_target_id"] = None
+            st.session_state["nav_new_form_ver"] += 1
             if st.session_state.get("nav_selected_record_id") == editing_rec["id"]:
                 st.session_state["nav_selected_record_id"] = None
-            st.success(f"'{editing_rec['name']}' 항목을 삭제했습니다.")
+            st.session_state["nav_flash_msg"] = f"🗑️ '{deleted_name}' 항목을 삭제했습니다."
             st.rerun()
 
         if submitted:
@@ -1472,6 +1508,7 @@ def render():
 
                 parsed_descs = _parse_multiline_items(in_tag_descs)
                 clean_ind = (in_industry or "").strip()
+                clean_sched = (in_schedule or "").strip()
                 clean_idea = (in_idea or "").strip()
 
                 target_id = editing_rec["id"] if editing_rec else (code if code else resolved_name)
@@ -1494,6 +1531,7 @@ def render():
                     "industry": clean_ind,
                     "tags": parsed_tags,
                     "tag_descriptions": parsed_descs,
+                    "schedule": clean_sched,
                     "idea": clean_idea,
                     "updated_at": now_str,
                 }
@@ -1508,7 +1546,10 @@ def render():
                 st.session_state["nav_records"] = records
                 st.session_state["nav_selected_record_id"] = new_entry["id"]
                 st.session_state["nav_edit_target_id"] = None
-                st.success(f"**{resolved_name}** ({code or '코드미상'}) 태그 정보가 저장되었습니다.")
+                st.session_state["nav_new_form_ver"] += 1
+                st.session_state["nav_flash_msg"] = (
+                    f"✅ **{resolved_name}** ({code or '코드미상'}) 태그 정보가 저장되었습니다."
+                )
                 st.rerun()
 
     if not records:
@@ -1531,7 +1572,7 @@ def render():
     c_search, c_period, c_reset = st.columns([5.5, 2.2, 2.3])
     with c_search:
         keyword_search = st.text_input(
-            "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 투자아이디어 통합 검색)",
+            "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 일정, 투자아이디어 통합 검색)",
             value="",
             placeholder="검색어를 입력하거나 아래 태그 버튼을 클릭하세요...",
             key="nav_keyword_search_box",
@@ -1588,14 +1629,12 @@ def render():
         else (keyword_search.strip() if keyword_search else "")
     )
     if google_target_query:
-        g_news_url = _build_google_search_url(f"{google_target_query} 뉴스", period_code=period_code)
-        g_web_url = _build_google_search_url(google_target_query, period_code=period_code)
+        g_news_url = _build_google_search_url(google_target_query, period_code=period_code)
         st.markdown(
             f"""
             <div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;background-color:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);padding:8px 12px;border-radius:8px;margin-top:8px;">
-                <span style="font-size:13px;color:#e2e8f0;font-weight:600;">🌐 태그 <b>#{google_target_query}</b> 구글 검색 ({chosen_period_lbl}):</span>
+                <span style="font-size:13px;color:#e2e8f0;font-weight:600;">🌐 태그 <b>#{google_target_query}</b> 구글 뉴스검색 ({chosen_period_lbl}):</span>
                 <a href="{g_news_url}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;background-color:#0f172a;border:1px solid #38bdf8;padding:3px 10px;border-radius:6px;font-size:12px;font-weight:700;text-decoration:none;">📰 구글 뉴스검색 열기 ↗</a>
-                <a href="{g_web_url}" target="_blank" rel="noopener noreferrer" style="color:#facc15;background-color:#0f172a;border:1px solid #eab308;padding:3px 10px;border-radius:6px;font-size:12px;font-weight:700;text-decoration:none;">🔎 구글 통합검색 열기 ↗</a>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1617,6 +1656,7 @@ def render():
             or kw in r.get("industry", "").lower()
             or any(kw in t.lower() for t in r.get("tags", []))
             or any(kw in d.lower() for d in r.get("tag_descriptions", []))
+            or kw in r.get("schedule", "").lower()
             or kw in r.get("idea", "").lower()
         ]
 
@@ -1641,7 +1681,7 @@ def render():
 
     with left_col:
         st.markdown(f"### 📋 연결 기업 및 태그 상세 ({len(filtered_records)}건)")
-        st.caption("기업·산업·태그·태그설명·투자아이디어를 클릭하면 차트 및 연관 자료가 확장됩니다.")
+        st.caption("기업·산업·태그·태그설명·일정·투자아이디어를 클릭하면 차트 및 연관 자료가 확장됩니다.")
 
         for rec in filtered_records:
             rec_id = rec["id"]
@@ -1741,6 +1781,23 @@ def render():
                         }
                         st.rerun()
 
+                sched_txt = rec.get("schedule", "")
+                if sched_txt:
+                    short_sched = sched_txt.replace("\n", " ")
+                    short_sched = short_sched if len(short_sched) <= 50 else short_sched[:50] + "..."
+                    if st.button(
+                        f"📅 일정: {short_sched}",
+                        key=f"nav_card_sched_{rec_id}",
+                        use_container_width=True,
+                    ):
+                        st.session_state["nav_selected_record_id"] = rec_id
+                        st.session_state["nav_expand_filter"] = {
+                            "type": "schedule",
+                            "value": sched_txt,
+                            "source_company": rec["name"],
+                        }
+                        st.rerun()
+
                 idea_txt = rec.get("idea", "")
                 if idea_txt:
                     short_idea = idea_txt.replace("\n", " ")
@@ -1773,11 +1830,12 @@ def render():
                     st.markdown(
                         f"- **{rel['name']}** ({rel.get('code') or '-'}) | "
                         f"태그: `{', '.join(rel.get('tags', []))}` | "
+                        f"일정: {rel.get('schedule') or '-'} | "
                         f"아이디어: {rel.get('idea') or '-'}"
                     )
             elif exp_type == "tag":
                 related = [r for r in records if exp_val in r.get("tags", [])]
-                tag_news_url = _build_google_search_url(f"{exp_val} 뉴스", period_code=period_code)
+                tag_news_url = _build_google_search_url(exp_val, period_code=period_code)
                 st.info(
                     f"**태그 `#{exp_val}` 공유 기업 ({len(related)}개)** — "
                     f"[🌐 구글 뉴스검색 바로가기 ↗]({tag_news_url})"
@@ -1793,7 +1851,12 @@ def render():
                     r
                     for r in records
                     if any(
-                        tok.lower() in " ".join(r.get("tag_descriptions", []) + r.get("tags", []) + [r.get("idea", "")]).lower()
+                        tok.lower()
+                        in " ".join(
+                            r.get("tag_descriptions", [])
+                            + r.get("tags", [])
+                            + [r.get("schedule", ""), r.get("idea", "")]
+                        ).lower()
                         for tok in kw_tokens
                     )
                 ]
@@ -1805,6 +1868,28 @@ def render():
                             f"- **{rel['name']}** (`{', '.join(rel.get('tags', []))}`): "
                             f"{' / '.join(rel.get('tag_descriptions', [])) or '-'}"
                         )
+            elif exp_type == "schedule":
+                st.info(f"**[{exp_state.get('source_company', '')}] 일정 메모 전문:**\n\n{exp_val}")
+                kw_tokens = [w for w in re.split(r"[\s,/()·\-]+", exp_val) if len(w) >= 2][:6]
+                related = [
+                    r
+                    for r in records
+                    if r.get("name") != exp_state.get("source_company")
+                    and any(
+                        tok.lower()
+                        in " ".join(
+                            r.get("tags", []) + [r.get("industry", ""), r.get("schedule", ""), r.get("idea", "")]
+                        ).lower()
+                        for tok in kw_tokens
+                    )
+                ]
+                if related:
+                    st.markdown(f"**연관 일정/키워드 기업 ({len(related)}개):**")
+                    for rel in related:
+                        st.markdown(
+                            f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
+                            f"일정: {rel.get('schedule') or '-'}"
+                        )
             elif exp_type == "idea":
                 st.info(f"**[{exp_state.get('source_company', '')}] 투자아이디어 전문:**\n\n{exp_val}")
                 kw_tokens = [w for w in re.split(r"[\s,/()·]+", exp_val) if len(w) >= 2][:6]
@@ -1813,7 +1898,10 @@ def render():
                     for r in records
                     if r.get("name") != exp_state.get("source_company")
                     and any(
-                        tok.lower() in " ".join(r.get("tags", []) + [r.get("industry", ""), r.get("idea", "")]).lower()
+                        tok.lower()
+                        in " ".join(
+                            r.get("tags", []) + [r.get("industry", ""), r.get("schedule", ""), r.get("idea", "")]
+                        ).lower()
                         for tok in kw_tokens
                     )
                 ]
@@ -1832,6 +1920,7 @@ def render():
                         f"- **산업:** {sel_obj.get('industry') or '-'}\n"
                         f"- **태그:** {', '.join('#' + t for t in sel_obj.get('tags', []))}\n"
                         f"- **태그 설명:** {' / '.join(sel_obj.get('tag_descriptions', [])) or '-'}\n"
+                        f"- **일정:** {sel_obj.get('schedule') or '-'}\n"
                         f"- **투자아이디어:** {sel_obj.get('idea') or '-'}"
                     )
 
@@ -1854,7 +1943,7 @@ def render():
             chart_tf = st.radio(
                 "차트 주기",
                 options=["일봉", "주봉"],
-                index=0,
+                index=1,  # 기본값: 주봉
                 horizontal=True,
                 key="nav_right_chart_timeframe",
             )
@@ -1865,6 +1954,8 @@ def render():
         )
         if selected_rec.get("tag_descriptions"):
             st.caption("📌 " + " / ".join(selected_rec["tag_descriptions"]))
+        if selected_rec.get("schedule"):
+            st.warning(f"📅 **일정:**\n\n{selected_rec['schedule']}")
         if selected_rec.get("idea"):
             st.info(f"💡 **투자아이디어:**\n\n{selected_rec['idea']}")
 
