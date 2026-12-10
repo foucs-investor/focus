@@ -1509,8 +1509,16 @@ def _write_pdf_page_with_links(
     link_specs: list[tuple[object, str]],
 ) -> None:
     """
-    페이지를 PDF에 저장한 뒤, 직전 페이지의 /Annots 배열에 외부 URL(/URI) 링크 주석을 추가.
+    텍스트 객체에 set_url(url)을 먼저 설정한 뒤 페이지를 저장하고,
+    직전 페이지의 /Annots 배열에도 외부 URL(/URI) 링크 주석을 보완 추가합니다.
     """
+    for text_obj, url in link_specs:
+        if url and text_obj is not None and hasattr(text_obj, "set_url"):
+            try:
+                text_obj.set_url(url)
+            except Exception:
+                pass
+
     pdf.savefig(fig, dpi=150)
 
     if not link_specs:
@@ -1541,6 +1549,15 @@ def _write_pdf_page_with_links(
             annots = []
             page_dict[Name("Annots")] = annots
 
+        existing_rects = set()
+        for existing in annots:
+            try:
+                r_val = existing.get(Name("Rect")) if hasattr(existing, "get") else None
+                if r_val:
+                    existing_rects.add(tuple(round(float(x), 1) for x in r_val))
+            except Exception:
+                continue
+
         for text_obj, url in link_specs:
             if not url or text_obj is None:
                 continue
@@ -1554,6 +1571,10 @@ def _write_pdf_page_with_links(
             x1 = (bbox_px.x1 / fig_w_px) * fig_w_pt + pad_x
             y0 = (bbox_px.y0 / fig_h_px) * fig_h_pt - pad_y
             y1 = (bbox_px.y1 / fig_h_px) * fig_h_pt + pad_y
+            rect_key = (round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1))
+            if rect_key in existing_rects:
+                continue
+            existing_rects.add(rect_key)
 
             action_dict = {
                 Name("Type"): Name("Action"),
@@ -1701,9 +1722,10 @@ def _generate_pdf_bytes(
                     color="#047857",
                     va="bottom",
                     ha="left",
+                    url=google_url,
                 )
                 f_link_obj = ax_top.text(
-                    0.26,
+                    0.28,
                     1.03,
                     f"[FnGuide-{name_str}]",
                     transform=ax_top.transAxes,
@@ -1712,6 +1734,7 @@ def _generate_pdf_bytes(
                     color="#0369a1",
                     va="bottom",
                     ha="left",
+                    url=fnguide_url,
                 )
                 if kr_prop:
                     g_link_obj.set_fontproperties(kr_prop)
