@@ -1,9 +1,12 @@
 from datetime import datetime
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import openpyxl
+from openpyxl.styles import Alignment, Font, PatternFill
 import pandas as pd
 import requests
 import streamlit as st
@@ -19,6 +22,8 @@ KST = ZoneInfo("Asia/Seoul")
 # GitHub Gist 영속 저장 설정
 NAVIGATOR_GIST_FILENAME = "must_read_blogs.json"
 GITHUB_API_BASE = "https://api.github.com"
+
+EXCEL_COLUMNS = ["기업명", "제목", "블로그 URL", "메모", "등록일시"]
 
 
 def _get_secret_or_env(key: str, default: str = "") -> str:
@@ -213,12 +218,228 @@ def _save_blogs(blogs: list[dict]) -> None:
 
 def _normalize_url(raw_url: str) -> str:
     """URL 앞뒤 공백을 제거하고 스킴(http/https)이 없으면 https://를 붙입니다."""
-    url = raw_url.strip()
-    if not url:
+    url = str(raw_url or "").strip()
+    if not url or url.lower() in {"nan", "none"}:
         return ""
     if not url.startswith(("http://", "https://")):
         url = f"https://{url}"
     return url
+
+
+def _build_excel_filename(today_str: str) -> str:
+    return f"기업별_읽어야할_블로그_{today_str}.xlsx"
+
+
+def _build_blogs_excel_bytes(blogs: list[dict]) -> bytes:
+    """블로그 목록을 스타일이 적용된 .xlsx 바이트로 생성합니다."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "읽어야할_블로그"
+
+    header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    header_font = Font(name="맑은 고딕", size=10.5, bold=True, color="FFFFFF")
+    body_font = Font(name="맑은 고딕", size=10, color="111827")
+    link_font = Font(name="맑은 고딕", size=10, underline="single", color="0369A1")
+
+    ws.append(EXCEL_COLUMNS)
+    for c_idx in range(1, len(EXCEL_COLUMNS) + 1):
+        cell = ws.cell(row=1, column=c_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for r_idx, item in enumerate(blogs, start=2):
+        company = str(item.get("company") or "").strip()
+        title = str(item.get("title") or company).strip()
+        url = _normalize_url(str(item.get("url") or ""))
+        memo = str(item.get("memo") or "").strip()
+        created_at = str(item.get("created_at") or "").strip()
+
+        ws.cell(row=r_idx, column=1, value=company).font = body_font
+        ws.cell(row=r_idx, column=2, value=title).font = body_font
+
+        url_cell = ws.cell(row=r_idx, column=3, value=url)
+        if url:
+            url_cell.hyperlink = url
+            url_cell.font = link_font
+        else:
+            url_cell.font = body_font
+
+        ws.cell(row=r_idx, column=4, value=memo).font = body_font
+        ws.cell(row=r_idx, column=5, value=created_at).font = body_font
+
+        for c_idx in range(1, len(EXCEL_COLUMNS) + 1):
+            ws.cell(row=r_idx, column=c_idx).alignment = Alignment(
+                horizontal="center" if c_idx == 5 else "left",
+                vertical="center",
+            )
+
+    col_widths = {"A": 22, "B": 34, "C": 46, "D": 28, "E": 18}
+    for col_letter, width in col_widths.items():
+        ws.column_dimensions[col_letter].width = width
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def _clean_cell_str(val: object) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() in {"nan", "none"} else s
+
+
+def _parse_uploaded_blogs_excel(raw_bytes: bytes, filename: str) -> tuple[list[dict], list[str]]:
+    """업로드된 엑셀 파일에서 블로그 항목 리스트와 경고/스킵 사유를 추출합니다."""
+    low_name = (filename or "").lower()
+    if low_name.endswith(".csv"):
+        df = None
+        for enc in ("utf-8-sig", "cp949", "euc-kr", "utf-8"):
+            try:
+                df = pd.read_csv(BytesIO(raw_bytes), encoding=enc, dtype=str)
+                break
+            except Exception:
+                continue
+        if df is None:
+            raise ValueError("CSV 파일을 읽을 수 없습니다.")
+    else:
+        df = pd.read_excel(BytesIO(raw_bytes), dtype=str)
+
+    if df is None or df.empty:
+        return [], ["엑셀 파일에 데이터가 없습니다."]
+
+    col_map = {str(c).strip().lower(): c for c in df.columns}
+
+    def _pick_col(candidates: list[str], fallback_idx: int | None = None) -> object:
+        for cand in candidates:
+            if cand.lower() in col_map:
+                return col_map[cand.lower()]
+        if fallback_idx is not None and df.shape[1] > fallback_idx:
+            return df.columns[fallback_idx]
+        return None
+
+    company_col = _pick_col(["기업명", "company", "종목명", "종목"], 0)
+    title_col = _pick_col(["제목", "title", "글 제목", "요약"], 1)
+    url_col = _pick_col(["블로그 url", "url", "링크", "블로그"], 2)
+    memo_col = _pick_col(["메모", "memo", "태그"], 3)
+    created_col = _pick_col(["등록일시", "created_at", "등록일"], 4)
+
+    if company_col is None or url_col is None:
+        raise ValueError("엑셀에 '기업명' 및 '블로그 URL' 열이 필요합니다.")
+
+    now_dt = datetime.now(KST)
+    parsed_items: list[dict] = []
+    warnings: list[str] = []
+
+    for idx, row in df.iterrows():
+        company = _clean_cell_str(row.get(company_col)) if company_col is not None else ""
+        raw_url = _clean_cell_str(row.get(url_col)) if url_col is not None else ""
+        norm_url = _normalize_url(raw_url)
+
+        if not company and not norm_url:
+            continue
+        if not company or not norm_url:
+            warnings.append(f"{idx + 2}행: 기업명 또는 블로그 URL이 비어 있어 건너뛰었습니다.")
+            continue
+
+        title = _clean_cell_str(row.get(title_col)) if title_col is not None else ""
+        memo = _clean_cell_str(row.get(memo_col)) if memo_col is not None else ""
+        created_at = _clean_cell_str(row.get(created_col)) if created_col is not None else ""
+
+        parsed_items.append({
+            "id": f"{now_dt.strftime('%Y%m%d%H%M%S%f')}_{idx}",
+            "company": company,
+            "url": norm_url,
+            "title": title or company,
+            "memo": memo,
+            "created_at": created_at or now_dt.strftime("%Y-%m-%d %H:%M"),
+        })
+
+    return parsed_items, warnings
+
+
+def _render_excel_import_section(blogs: list[dict]) -> None:
+    """엑셀 파일 업로드 및 기존 목록 병합/교체 UI를 렌더링합니다."""
+    with st.expander("📤 엑셀 파일 업로드 가져오기 (.xlsx / .xls)", expanded=False):
+        st.caption(
+            "다운로드한 엑셀 파일(`기업별_읽어야할_블로그_오늘날짜.xlsx`)을 업로드하면 "
+            "목록에 반영하고 GitHub Gist에도 저장합니다."
+        )
+        import_mode = st.radio(
+            "가져오기 방식",
+            options=["기존 목록에 추가(중복 URL·기업명 제외)", "기존 목록 전체 교체"],
+            index=0,
+            horizontal=True,
+            key="blog_excel_import_mode",
+        )
+        uploaded_file = st.file_uploader(
+            "블로그 엑셀 파일 선택",
+            type=["xlsx", "xls", "csv"],
+            key="blog_excel_uploader",
+        )
+
+        if uploaded_file is not None:
+            try:
+                imported_rows, row_warnings = _parse_uploaded_blogs_excel(
+                    uploaded_file.getvalue(),
+                    uploaded_file.name,
+                )
+            except Exception as exc:
+                st.error(f"엑셀 파일 파싱 실패: {exc}")
+                return
+
+            for w in row_warnings[:10]:
+                st.warning(w)
+
+            st.markdown(f"**읽어온 유효 항목: {len(imported_rows)}건**")
+            if imported_rows:
+                st.dataframe(
+                    pd.DataFrame(imported_rows)[["company", "title", "url", "memo", "created_at"]].rename(
+                        columns={
+                            "company": "기업명",
+                            "title": "제목",
+                            "url": "블로그 URL",
+                            "memo": "메모",
+                            "created_at": "등록일시",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            if st.button("엑셀 데이터 적용 및 저장", type="primary", key="apply_blog_excel_btn"):
+                if not imported_rows:
+                    st.warning("적용할 유효한 항목이 없습니다.")
+                    return
+
+                if import_mode.startswith("기존 목록 전체 교체"):
+                    final_blogs = imported_rows
+                    added_count = len(imported_rows)
+                else:
+                    existing_keys = {
+                        (
+                            str(b.get("company") or "").strip().lower(),
+                            _normalize_url(str(b.get("url") or "")).lower(),
+                        )
+                        for b in blogs
+                    }
+                    final_blogs = list(blogs)
+                    added_count = 0
+                    for item in imported_rows:
+                        key = (
+                            item["company"].strip().lower(),
+                            _normalize_url(item["url"]).lower(),
+                        )
+                        if key not in existing_keys:
+                            existing_keys.add(key)
+                            final_blogs.append(item)
+                            added_count += 1
+
+                _save_blogs(final_blogs)
+                st.success(f"엑셀 반영 완료: {added_count}건 추가 (총 {len(final_blogs)}건)")
+                st.rerun()
 
 
 def _render_add_form(blogs: list[dict]) -> None:
@@ -329,9 +550,12 @@ def _render_edit_modal(blogs: list[dict], target_id: str) -> None:
 
 
 def render():
+    today_str = datetime.now(KST).strftime("%Y%m%d")
+    excel_filename = _build_excel_filename(today_str)
+
     st.markdown("## 📝 기업별 관심 블로그 관리 및 조회")
     st.caption(
-        f"기업명과 관련 블로그 URL을 등록하고, GitHub Gist (`{NAVIGATOR_GIST_FILENAME}`)에 저장해 앱 재실행 후에도 유지합니다."
+        f"기업명과 관련 블로그 URL을 등록하고, GitHub Gist (`{NAVIGATOR_GIST_FILENAME}`) 및 엑셀 파일로 관리합니다."
     )
 
     token, gist_id, filename = _get_gist_config()
@@ -342,8 +566,9 @@ def render():
 
     blogs = _load_blogs()
 
-    # 1. 신규 블로그 등록
+    # 1. 신규 블로그 등록 & 엑셀 업로드 가져오기
     _render_add_form(blogs)
+    _render_excel_import_section(blogs)
 
     st.divider()
 
@@ -352,7 +577,7 @@ def render():
 
     if not blogs:
         st.info(
-            "아직 저장된 기업 블로그가 없습니다. 위 입력창에서 첫 번째 URL을 등록해 보세요."
+            "아직 저장된 기업 블로그가 없습니다. 위 입력창이나 엑셀 업로드로 첫 번째 URL을 등록해 보세요."
         )
         return
 
@@ -389,7 +614,22 @@ def render():
             or q in b["url"].lower()
         ]
 
-    st.markdown(f"**조회 결과: 총 {len(filtered_blogs)}건**")
+    export_targets = filtered_blogs if filtered_blogs else blogs
+    excel_bytes = _build_blogs_excel_bytes(export_targets)
+
+    res_col1, res_col2 = st.columns([6.5, 3.5])
+    with res_col1:
+        st.markdown(f"**조회 결과: 총 {len(filtered_blogs)}건**")
+    with res_col2:
+        st.download_button(
+            label=f"📥 {excel_filename}",
+            data=excel_bytes,
+            file_name=excel_filename,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            type="primary",
+            key="download_company_blogs_excel",
+        )
 
     if not filtered_blogs:
         st.warning("검색 조건에 일치하는 블로그 기록이 없습니다.")
