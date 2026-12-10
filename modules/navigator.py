@@ -1,7 +1,9 @@
 # modules/navigator.py
 from datetime import datetime
 from io import BytesIO
+import base64
 import json
+import os
 from pathlib import Path
 import re
 from urllib.parse import quote_plus
@@ -23,7 +25,7 @@ MENU_NAME = "navigator"
 KST = ZoneInfo("Asia/Seoul")
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
 
-# 영구 저장 경로 (프로그램 종료 후에도 유지)
+# 로컬 캐시/폴백 저장 경로
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 STORAGE_FILE = DATA_DIR / "navigator_tags.json"
 
@@ -97,58 +99,233 @@ FALLBACK_KR_STOCKS: list[dict[str, str]] = [
 
 
 # ==============================================================================
-# 영구 저장소 (JSON) 로드 / 세이브 & 파싱 유틸
+# 외부 영구 저장소 (GitHub Gist / Repo) & 로컬 JSON 로드/세이브
 # ==============================================================================
+def _get_secret_or_env(key: str) -> str:
+    try:
+        if key in st.secrets and st.secrets[key]:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return str(os.environ.get(key) or "").strip()
+
+
+def _get_cloud_storage_config() -> dict[str, str]:
+    token = _get_secret_or_env("NAVIGATOR_GITHUB_TOKEN") or _get_secret_or_env("GITHUB_TOKEN")
+    gist_id = _get_secret_or_env("NAVIGATOR_GIST_ID")
+    gist_filename = _get_secret_or_env("NAVIGATOR_GIST_FILENAME") or "navigator_tags.json"
+    repo = _get_secret_or_env("NAVIGATOR_GITHUB_REPO")
+    repo_path = _get_secret_or_env("NAVIGATOR_GITHUB_PATH") or "data/navigator_tags.json"
+    branch = _get_secret_or_env("NAVIGATOR_GITHUB_BRANCH") or "main"
+    return {
+        "token": token,
+        "gist_id": gist_id,
+        "gist_filename": gist_filename,
+        "repo": repo,
+        "repo_path": repo_path,
+        "branch": branch,
+    }
+
+
+def _gh_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _load_from_github(cfg: dict[str, str]) -> list[dict] | None:
+    token = cfg.get("token", "")
+    if not token:
+        return None
+
+    # 1) GitHub Gist 우선 조회
+    if cfg.get("gist_id"):
+        try:
+            url = f"https://api.github.com/gists/{cfg['gist_id']}"
+            resp = requests.get(url, headers=_gh_headers(token), timeout=8)
+            resp.raise_for_status()
+            files = resp.json().get("files") or {}
+            fname = cfg.get("gist_filename") or "navigator_tags.json"
+            target_file = files.get(fname) or next(iter(files.values()), None)
+            if isinstance(target_file, dict):
+                content = target_file.get("content")
+                if isinstance(content, str) and content.strip():
+                    parsed = json.loads(content)
+                    if isinstance(parsed, list):
+                        return parsed
+        except Exception:
+            return None
+
+    # 2) GitHub Repository 파일 조회
+    if cfg.get("repo"):
+        try:
+            url = f"https://api.github.com/repos/{cfg['repo']}/contents/{cfg['repo_path']}"
+            resp = requests.get(
+                url,
+                headers=_gh_headers(token),
+                params={"ref": cfg.get("branch", "main")},
+                timeout=8,
+            )
+            if resp.status_code == 404:
+                return []
+            resp.raise_for_status()
+            content_b64 = resp.json().get("content", "")
+            if content_b64:
+                decoded = base64.b64decode(content_b64).decode("utf-8")
+                parsed = json.loads(decoded)
+                if isinstance(parsed, list):
+                    return parsed
+        except Exception:
+            return None
+
+    return None
+
+
+def _save_to_github(cfg: dict[str, str], payload_json: str) -> tuple[bool, str]:
+    token = cfg.get("token", "")
+    if not token:
+        return False, "외부 저장소 미설정 (재시작 시 로컬 파일이 초기화될 수 있습니다)"
+
+    # 1) GitHub Gist 저장
+    if cfg.get("gist_id"):
+        try:
+            fname = cfg.get("gist_filename") or "navigator_tags.json"
+            url = f"https://api.github.com/gists/{cfg['gist_id']}"
+            resp = requests.patch(
+                url,
+                headers=_gh_headers(token),
+                json={"files": {fname: {"content": payload_json}}},
+                timeout=8,
+            )
+            resp.raise_for_status()
+            return True, "GitHub Gist 영구 저장 완료"
+        except Exception as e:
+            return False, f"Gist 저장 실패: {e}"
+
+    # 2) GitHub Repository 파일 저장
+    if cfg.get("repo"):
+        try:
+            url = f"https://api.github.com/repos/{cfg['repo']}/contents/{cfg['repo_path']}"
+            branch = cfg.get("branch", "main")
+            sha = None
+            get_resp = requests.get(
+                url,
+                headers=_gh_headers(token),
+                params={"ref": branch},
+                timeout=8,
+            )
+            if get_resp.status_code == 200:
+                sha = get_resp.json().get("sha")
+
+            body: dict = {
+                "message": f"chore(navigator): update tags ({datetime.now(KST).strftime('%Y-%m-%d %H:%M')})",
+                "content": base64.b64encode(payload_json.encode("utf-8")).decode("ascii"),
+                "branch": branch,
+            }
+            if sha:
+                body["sha"] = sha
+
+            put_resp = requests.put(url, headers=_gh_headers(token), json=body, timeout=8)
+            put_resp.raise_for_status()
+            return True, "GitHub 저장소 영구 저장 완료"
+        except Exception as e:
+            return False, f"GitHub 저장소 저장 실패: {e}"
+
+    return False, "외부 저장소 미설정 (재시작 시 로컬 파일이 초기화될 수 있습니다)"
+
+
 def _ensure_storage_dir() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _load_records() -> list[dict]:
+def _normalize_record_list(raw_list: list) -> list[dict]:
+    cleaned: list[dict] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code", "")).strip()
+        name = str(item.get("name", "")).strip()
+        if not (code or name):
+            continue
+        tags = item.get("tags", [])
+        if isinstance(tags, str):
+            tags = _parse_multi_items(tags)
+        tag_descs = item.get("tag_descriptions", [])
+        if isinstance(tag_descs, str):
+            tag_descs = _parse_multiline_items(tag_descs)
+        spike_val = str(
+            item.get("spike_reason")
+            or item.get("price_driver")
+            or item.get("주요가격 급등락 원인")
+            or ""
+        ).strip()
+        cleaned.append({
+            "id": str(item.get("id") or f"{code}_{name}"),
+            "code": code,
+            "name": name,
+            "market": str(item.get("market") or "KRX").strip(),
+            "industry": str(item.get("industry") or "").strip(),
+            "tags": [str(t).strip() for t in tags if str(t).strip()],
+            "tag_descriptions": [str(d).strip() for d in tag_descs if str(d).strip()],
+            "schedule": str(item.get("schedule") or "").strip(),
+            "idea": str(item.get("idea") or "").strip(),
+            "spike_reason": spike_val,
+            "peers": str(item.get("peers") or "").strip(),
+            "updated_at": str(item.get("updated_at") or ""),
+        })
+    return cleaned
+
+
+def _load_records() -> tuple[list[dict], str]:
     _ensure_storage_dir()
-    if not STORAGE_FILE.exists():
-        return []
+    cfg = _get_cloud_storage_config()
+    remote_raw = _load_from_github(cfg)
+
+    if remote_raw is not None:
+        cleaned_remote = _normalize_record_list(remote_raw)
+        try:
+            STORAGE_FILE.write_text(
+                json.dumps(cleaned_remote, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        return cleaned_remote, "GitHub 클라우드 동기화 활성"
+
+    if STORAGE_FILE.exists():
+        try:
+            raw = json.loads(STORAGE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                status = (
+                    "로컬 저장소 (외부 저장소 미설정 - 앱 재실행 시 초기화 주의)"
+                    if not (cfg.get("gist_id") or cfg.get("repo"))
+                    else "로컬 캐시 (클라우드 연결 확인 필요)"
+                )
+                return _normalize_record_list(raw), status
+        except Exception:
+            pass
+
+    status = (
+        "로컬 저장소 (외부 저장소 미설정 - 앱 재실행 시 초기화 주의)"
+        if not (cfg.get("gist_id") or cfg.get("repo"))
+        else "GitHub 클라우드 연결됨 (빈 데이터)"
+    )
+    return [], status
+
+
+def _save_records(records: list[dict]) -> str:
+    _ensure_storage_dir()
+    payload = json.dumps(records, ensure_ascii=False, indent=2)
     try:
-        raw = json.loads(STORAGE_FILE.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            cleaned: list[dict] = []
-            for item in raw:
-                if not isinstance(item, dict):
-                    continue
-                code = str(item.get("code", "")).strip()
-                name = str(item.get("name", "")).strip()
-                if not (code or name):
-                    continue
-                tags = item.get("tags", [])
-                if isinstance(tags, str):
-                    tags = _parse_multi_items(tags)
-                tag_descs = item.get("tag_descriptions", [])
-                if isinstance(tag_descs, str):
-                    tag_descs = _parse_multiline_items(tag_descs)
-                cleaned.append({
-                    "id": str(item.get("id") or f"{code}_{name}"),
-                    "code": code,
-                    "name": name,
-                    "market": str(item.get("market") or "KRX").strip(),
-                    "industry": str(item.get("industry") or "").strip(),
-                    "tags": [str(t).strip() for t in tags if str(t).strip()],
-                    "tag_descriptions": [str(d).strip() for d in tag_descs if str(d).strip()],
-                    "schedule": str(item.get("schedule") or "").strip(),
-                    "idea": str(item.get("idea") or "").strip(),
-                    "peers": str(item.get("peers") or "").strip(),
-                    "updated_at": str(item.get("updated_at") or ""),
-                })
-            return cleaned
+        STORAGE_FILE.write_text(payload, encoding="utf-8")
     except Exception:
         pass
-    return []
 
-
-def _save_records(records: list[dict]) -> None:
-    _ensure_storage_dir()
-    STORAGE_FILE.write_text(
-        json.dumps(records, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    cfg = _get_cloud_storage_config()
+    _, msg = _save_to_github(cfg, payload)
+    return msg
 
 
 def _parse_multi_items(raw_text: str) -> list[str]:
@@ -1028,6 +1205,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         "태그 설명",
         "일정",
         "투자아이디어",
+        "주요가격 급등락 원인",
         "PEERS",
         "FnGuide",
         "최종수정일시",
@@ -1059,6 +1237,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         descs_str = "\n".join(rec.get("tag_descriptions", []))
         sched_val = str(rec.get("schedule") or "").strip()
         idea_val = str(rec.get("idea") or "").strip()
+        spike_val = str(rec.get("spike_reason") or "").strip()
         peers_val = str(rec.get("peers") or "").strip()
         updated_val = str(rec.get("updated_at") or "").strip()
         fg_url = _build_fnguide_url(code_val) if code_val else ""
@@ -1068,6 +1247,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             descs_str.count("\n") + 1 if descs_str else 1,
             sched_val.count("\n") + 1 if sched_val else 1,
             idea_val.count("\n") + 1 if idea_val else 1,
+            spike_val.count("\n") + 1 if spike_val else 1,
             peers_val.count("\n") + 1 if peers_val else 1,
         )
         ws.row_dimensions[r_idx].height = max(22, min(140, max_lines * 16 + 6))
@@ -1081,6 +1261,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             descs_str,
             sched_val,
             idea_val,
+            spike_val,
             peers_val,
             f"FnGuide-{name_val}" if code_val else "-",
             updated_val,
@@ -1096,11 +1277,11 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             if c_idx == 1:
                 cell.alignment = Alignment(horizontal="center", vertical="top")
                 cell.number_format = "@"
-            elif c_idx in {2, 3, 4, 11}:
+            elif c_idx in {2, 3, 4, 12}:
                 cell.alignment = Alignment(horizontal="left", vertical="top")
-            elif c_idx in {5, 6, 7, 8, 9}:
+            elif c_idx in {5, 6, 7, 8, 9, 10}:
                 cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
-            elif c_idx == 10:
+            elif c_idx == 11:
                 cell.alignment = Alignment(horizontal="left", vertical="top")
                 if fg_url:
                     cell.hyperlink = fg_url
@@ -1115,9 +1296,10 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         6: 36,
         7: 32,
         8: 40,
-        9: 30,
-        10: 20,
+        9: 38,
+        10: 30,
         11: 20,
+        12: 20,
     }
     for c_idx, w in col_widths.items():
         ws.column_dimensions[get_column_letter(c_idx)].width = w
@@ -1162,6 +1344,8 @@ def _parse_uploaded_xlsx_records(
             col_map["schedule"] = col
         elif c_norm in {"투자아이디어", "아이디어", "메모", "idea"}:
             col_map["idea"] = col
+        elif c_norm in {"주요가격급등락원인", "급등락원인", "가격급등락원인", "spike_reason", "price_driver"}:
+            col_map["spike_reason"] = col
         elif c_norm in {"peers", "peer", "피어", "피어그룹", "경쟁사"}:
             col_map["peers"] = col
         elif c_norm in {"최종수정일시", "수정일시", "updated_at"}:
@@ -1202,6 +1386,7 @@ def _parse_uploaded_xlsx_records(
         raw_descs = str(row[col_map["tag_descriptions"]]).strip() if "tag_descriptions" in col_map else ""
         raw_sched = str(row[col_map["schedule"]]).strip() if "schedule" in col_map else ""
         raw_idea = str(row[col_map["idea"]]).strip() if "idea" in col_map else ""
+        raw_spike = str(row[col_map["spike_reason"]]).strip() if "spike_reason" in col_map else ""
         raw_peers = str(row[col_map["peers"]]).strip() if "peers" in col_map else ""
         raw_upd = str(row[col_map["updated_at"]]).strip() if "updated_at" in col_map else ""
 
@@ -1216,6 +1401,7 @@ def _parse_uploaded_xlsx_records(
             "tag_descriptions": _parse_multiline_items(raw_descs),
             "schedule": raw_sched,
             "idea": raw_idea,
+            "spike_reason": raw_spike,
             "peers": raw_peers,
             "updated_at": raw_upd or now_str,
         })
@@ -1267,6 +1453,8 @@ def _merge_or_replace_records(
                 cur["schedule"] = inc["schedule"]
             if inc.get("idea"):
                 cur["idea"] = inc["idea"]
+            if inc.get("spike_reason"):
+                cur["spike_reason"] = inc["spike_reason"]
             if inc.get("peers"):
                 cur["peers"] = inc["peers"]
             cur["updated_at"] = inc.get("updated_at") or cur.get("updated_at") or ""
@@ -1284,8 +1472,10 @@ def render():
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     xlsx_filename = f"기업별_태그_{file_date_str}.xlsx"
 
-    if "nav_records" not in st.session_state:
-        st.session_state["nav_records"] = _load_records()
+    if "nav_records" not in st.session_state or "nav_storage_status" not in st.session_state:
+        loaded_recs, loaded_status = _load_records()
+        st.session_state["nav_records"] = loaded_recs
+        st.session_state["nav_storage_status"] = loaded_status
     if "nav_selected_tag" not in st.session_state:
         st.session_state["nav_selected_tag"] = "전체"
     if "nav_selected_record_id" not in st.session_state:
@@ -1300,11 +1490,14 @@ def render():
         st.session_state["nav_flash_msg"] = None
 
     records: list[dict] = st.session_state["nav_records"]
+    storage_status: str = st.session_state.get("nav_storage_status", "")
 
     col_title, col_dl = st.columns([7.2, 2.8])
     with col_title:
         st.markdown("## 🧭 기업별 태그 & 투자아이디어 Navigator")
-        st.caption(f"영구 저장 위치: `{STORAGE_FILE}` | 등록 기업: **{len(records)}개**")
+        st.caption(
+            f"저장 상태: **{storage_status}** | 로컬 경로: `{STORAGE_FILE}` | 등록 기업: **{len(records)}개**"
+        )
     with col_dl:
         st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
         xlsx_bytes = _export_records_to_xlsx(records)
@@ -1317,6 +1510,13 @@ def render():
             type="primary",
             disabled=len(records) == 0,
             key="nav_download_xlsx_btn",
+        )
+
+    if "외부 저장소 미설정" in storage_status:
+        st.warning(
+            "Streamlit Cloud 재실행·슬립 복귀 시 로컬 파일이 초기화될 수 있습니다. "
+            "영구 보관을 원하시면 Secrets에 `NAVIGATOR_GITHUB_TOKEN` + `NAVIGATOR_GIST_ID`를 설정하거나, "
+            "우측 상단 버튼으로 **엑셀 파일(.xlsx)**을 백업해 두세요."
         )
 
     # st.rerun() 이후에도 저장/삭제 완료 메시지 표시
@@ -1372,12 +1572,12 @@ def render():
             if incoming_recs:
                 mode_key = "replace" if upload_mode_label == "기존 자료 덮어쓰기" else "merge"
                 updated_recs = _merge_or_replace_records(records, incoming_recs, mode=mode_key)
-                _save_records(updated_recs)
+                save_msg = _save_records(updated_recs)
                 st.session_state["nav_records"] = updated_recs
                 st.session_state["nav_selected_record_id"] = incoming_recs[0]["id"]
                 st.session_state["nav_flash_msg"] = (
-                    f"✅ 엑셀에서 **{len(incoming_recs)}개** 기업 항목을 불러와 저장소에 반영했습니다 "
-                    f"(총 {len(updated_recs)}개 기업)."
+                    f"✅ 엑셀에서 **{len(incoming_recs)}개** 기업 항목을 반영했습니다 "
+                    f"(총 {len(updated_recs)}개 기업 · {save_msg})."
                 )
                 st.rerun()
 
@@ -1424,6 +1624,7 @@ def render():
         init_descs = "\n".join(editing_rec.get("tag_descriptions", [])) if editing_rec else ""
         init_schedule = editing_rec.get("schedule", "") if editing_rec else ""
         init_idea = editing_rec.get("idea", "") if editing_rec else ""
+        init_spike = editing_rec.get("spike_reason", "") if editing_rec else ""
         init_peers = editing_rec.get("peers", "") if editing_rec else ""
 
         form_key = (
@@ -1447,7 +1648,7 @@ def render():
                     placeholder="예: 반도체 후공정 / HBM 본더",
                 )
 
-            c_in3, c_in4, c_in5, c_in6, c_in7 = st.columns([0.85, 1.1, 0.95, 1.2, 0.9])
+            c_in3, c_in4, c_in5, c_in6, c_in7, c_in8 = st.columns([0.8, 1.05, 0.9, 1.1, 1.15, 0.85])
             with c_in3:
                 in_tags = st.text_area(
                     "태그 (필수 · 다수입력가능 · 쉼표/줄바꿈 구분)",
@@ -1477,6 +1678,13 @@ def render():
                     placeholder="핵심 투자 포인트, 밸류에이션, 리스크 요인 등을 자유롭게 메모하세요.",
                 )
             with c_in7:
+                in_spike = st.text_area(
+                    "주요가격 급등락 원인 (선택 · 메모장 형태)",
+                    value=init_spike,
+                    height=140,
+                    placeholder="예:\n- 2026.11 대규모 수주 공시로 급등\n- 차익실현 매물 출회 및 경쟁사 이슈로 단기 조정",
+                )
+            with c_in8:
                 in_peers = st.text_area(
                     "PEERS (선택 · 메모장 형태)",
                     value=init_peers,
@@ -1501,13 +1709,13 @@ def render():
         if delete_clicked and editing_rec is not None:
             deleted_name = editing_rec["name"]
             records = [r for r in records if r["id"] != editing_rec["id"]]
-            _save_records(records)
+            save_msg = _save_records(records)
             st.session_state["nav_records"] = records
             st.session_state["nav_edit_target_id"] = None
             st.session_state["nav_new_form_ver"] += 1
             if st.session_state.get("nav_selected_record_id") == editing_rec["id"]:
                 st.session_state["nav_selected_record_id"] = None
-            st.session_state["nav_flash_msg"] = f"🗑️ '{deleted_name}' 항목을 삭제했습니다."
+            st.session_state["nav_flash_msg"] = f"🗑️ '{deleted_name}' 항목을 삭제했습니다 ({save_msg})."
             st.rerun()
 
         if submitted:
@@ -1530,6 +1738,7 @@ def render():
                 clean_ind = (in_industry or "").strip()
                 clean_sched = (in_schedule or "").strip()
                 clean_idea = (in_idea or "").strip()
+                clean_spike = (in_spike or "").strip()
                 clean_peers = (in_peers or "").strip()
 
                 target_id = editing_rec["id"] if editing_rec else (code if code else resolved_name)
@@ -1554,6 +1763,7 @@ def render():
                     "tag_descriptions": parsed_descs,
                     "schedule": clean_sched,
                     "idea": clean_idea,
+                    "spike_reason": clean_spike,
                     "peers": clean_peers,
                     "updated_at": now_str,
                 }
@@ -1564,13 +1774,13 @@ def render():
                 else:
                     records.insert(0, new_entry)
 
-                _save_records(records)
+                save_msg = _save_records(records)
                 st.session_state["nav_records"] = records
                 st.session_state["nav_selected_record_id"] = new_entry["id"]
                 st.session_state["nav_edit_target_id"] = None
                 st.session_state["nav_new_form_ver"] += 1
                 st.session_state["nav_flash_msg"] = (
-                    f"✅ **{resolved_name}** ({code or '코드미상'}) 태그 정보가 저장되었습니다."
+                    f"✅ **{resolved_name}** ({code or '코드미상'}) 태그 정보가 저장되었습니다 ({save_msg})."
                 )
                 st.rerun()
 
@@ -1594,7 +1804,7 @@ def render():
     c_search, c_period, c_reset = st.columns([5.5, 2.2, 2.3])
     with c_search:
         keyword_search = st.text_input(
-            "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 일정, 투자아이디어, PEERS 통합 검색)",
+            "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 일정, 투자아이디어, 급등락원인, PEERS 통합 검색)",
             value="",
             placeholder="검색어를 입력하거나 아래 태그 버튼을 클릭하세요...",
             key="nav_keyword_search_box",
@@ -1680,6 +1890,7 @@ def render():
             or any(kw in d.lower() for d in r.get("tag_descriptions", []))
             or kw in r.get("schedule", "").lower()
             or kw in r.get("idea", "").lower()
+            or kw in r.get("spike_reason", "").lower()
             or kw in r.get("peers", "").lower()
         ]
 
@@ -1704,7 +1915,7 @@ def render():
 
     with left_col:
         st.markdown(f"### 📋 연결 기업 및 태그 상세 ({len(filtered_records)}건)")
-        st.caption("기업·산업·태그·태그설명·일정·투자아이디어·PEERS를 클릭하면 차트 및 연관 자료가 확장됩니다.")
+        st.caption("기업·산업·태그·태그설명·일정·투자아이디어·급등락원인·PEERS를 클릭하면 차트 및 연관 자료가 확장됩니다.")
 
         for rec in filtered_records:
             rec_id = rec["id"]
@@ -1838,6 +2049,23 @@ def render():
                         }
                         st.rerun()
 
+                spike_txt = rec.get("spike_reason", "")
+                if spike_txt:
+                    short_spike = spike_txt.replace("\n", " ")
+                    short_spike = short_spike if len(short_spike) <= 50 else short_spike[:50] + "..."
+                    if st.button(
+                        f"⚡ 급등락 원인: {short_spike}",
+                        key=f"nav_card_spike_{rec_id}",
+                        use_container_width=True,
+                    ):
+                        st.session_state["nav_selected_record_id"] = rec_id
+                        st.session_state["nav_expand_filter"] = {
+                            "type": "spike_reason",
+                            "value": spike_txt,
+                            "source_company": rec["name"],
+                        }
+                        st.rerun()
+
                 peers_txt = rec.get("peers", "")
                 if peers_txt:
                     short_peers = peers_txt.replace("\n", " ")
@@ -1871,6 +2099,7 @@ def render():
                         f"- **{rel['name']}** ({rel.get('code') or '-'}) | "
                         f"태그: `{', '.join(rel.get('tags', []))}` | "
                         f"PEERS: {rel.get('peers') or '-'} | "
+                        f"급등락원인: {rel.get('spike_reason') or '-'} | "
                         f"아이디어: {rel.get('idea') or '-'}"
                     )
             elif exp_type == "tag":
@@ -1895,7 +2124,12 @@ def render():
                         in " ".join(
                             r.get("tag_descriptions", [])
                             + r.get("tags", [])
-                            + [r.get("schedule", ""), r.get("idea", ""), r.get("peers", "")]
+                            + [
+                                r.get("schedule", ""),
+                                r.get("idea", ""),
+                                r.get("spike_reason", ""),
+                                r.get("peers", ""),
+                            ]
                         ).lower()
                         for tok in kw_tokens
                     )
@@ -1919,7 +2153,13 @@ def render():
                         tok.lower()
                         in " ".join(
                             r.get("tags", [])
-                            + [r.get("industry", ""), r.get("schedule", ""), r.get("idea", ""), r.get("peers", "")]
+                            + [
+                                r.get("industry", ""),
+                                r.get("schedule", ""),
+                                r.get("idea", ""),
+                                r.get("spike_reason", ""),
+                                r.get("peers", ""),
+                            ]
                         ).lower()
                         for tok in kw_tokens
                     )
@@ -1942,7 +2182,13 @@ def render():
                         tok.lower()
                         in " ".join(
                             r.get("tags", [])
-                            + [r.get("industry", ""), r.get("schedule", ""), r.get("idea", ""), r.get("peers", "")]
+                            + [
+                                r.get("industry", ""),
+                                r.get("schedule", ""),
+                                r.get("idea", ""),
+                                r.get("spike_reason", ""),
+                                r.get("peers", ""),
+                            ]
                         ).lower()
                         for tok in kw_tokens
                     )
@@ -1954,6 +2200,34 @@ def render():
                             f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
                             f"태그: `{', '.join(rel.get('tags', []))}`"
                         )
+            elif exp_type == "spike_reason":
+                st.info(f"**[{exp_state.get('source_company', '')}] 주요가격 급등락 원인 전문:**\n\n{exp_val}")
+                kw_tokens = [w for w in re.split(r"[\s,/()·\-:]+", exp_val) if len(w) >= 2][:6]
+                related = [
+                    r
+                    for r in records
+                    if r.get("name") != exp_state.get("source_company")
+                    and any(
+                        tok.lower()
+                        in " ".join(
+                            r.get("tags", [])
+                            + [
+                                r.get("industry", ""),
+                                r.get("spike_reason", ""),
+                                r.get("idea", ""),
+                                r.get("peers", ""),
+                            ]
+                        ).lower()
+                        for tok in kw_tokens
+                    )
+                ]
+                if related:
+                    st.markdown(f"**유사 급등락 요인 연관 기업 ({len(related)}개):**")
+                    for rel in related:
+                        st.markdown(
+                            f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
+                            f"급등락 원인: {rel.get('spike_reason') or '-'}"
+                        )
             elif exp_type == "peers":
                 st.info(f"**[{exp_state.get('source_company', '')}] PEERS 메모 전문:**\n\n{exp_val}")
                 kw_tokens = [w for w in re.split(r"[\s,/()·\-:]+", exp_val) if len(w) >= 2][:8]
@@ -1964,7 +2238,13 @@ def render():
                     and any(
                         tok.lower()
                         in " ".join(
-                            [r.get("name", ""), r.get("industry", ""), r.get("peers", ""), r.get("idea", "")]
+                            [
+                                r.get("name", ""),
+                                r.get("industry", ""),
+                                r.get("peers", ""),
+                                r.get("idea", ""),
+                                r.get("spike_reason", ""),
+                            ]
                             + r.get("tags", [])
                         ).lower()
                         for tok in kw_tokens
@@ -1987,6 +2267,7 @@ def render():
                         f"- **태그 설명:** {' / '.join(sel_obj.get('tag_descriptions', [])) or '-'}\n"
                         f"- **일정:** {sel_obj.get('schedule') or '-'}\n"
                         f"- **투자아이디어:** {sel_obj.get('idea') or '-'}\n"
+                        f"- **주요가격 급등락 원인:** {sel_obj.get('spike_reason') or '-'}\n"
                         f"- **PEERS:** {sel_obj.get('peers') or '-'}"
                     )
 
@@ -2024,6 +2305,8 @@ def render():
             st.warning(f"📅 **일정:**\n\n{selected_rec['schedule']}")
         if selected_rec.get("idea"):
             st.info(f"💡 **투자아이디어:**\n\n{selected_rec['idea']}")
+        if selected_rec.get("spike_reason"):
+            st.warning(f"⚡ **주요가격 급등락 원인:**\n\n{selected_rec['spike_reason']}")
         if selected_rec.get("peers"):
             st.success(f"🤝 **PEERS:**\n\n{selected_rec['peers']}")
 
