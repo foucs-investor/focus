@@ -1,21 +1,57 @@
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
 import pandas as pd
+import requests
 import streamlit as st
 
 # 사이드바 라디오 버튼에 표시될 메뉴명
 MENU_NAME = "기업별 관심 블로그"
 
-# 데이터 저장 경로 (프로젝트 루트 기준 data/company_blogs.json)
+# 데이터 저장 경로 (로컬 캐시/백업용)
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_FILE = DATA_DIR / "company_blogs.json"
 KST = ZoneInfo("Asia/Seoul")
 
+# GitHub Gist 영속 저장 설정
+NAVIGATOR_GIST_FILENAME = "must_read_blogs.json"
+GITHUB_API_BASE = "https://api.github.com"
 
-def _load_blogs() -> list[dict]:
-    """저장된 기업별 관심 블로그 목록을 불러옵니다."""
+
+def _get_secret_or_env(key: str, default: str = "") -> str:
+    """Streamlit secrets 또는 환경변수에서 설정값을 읽습니다."""
+    try:
+        if hasattr(st, "secrets") and key in st.secrets:
+            val = str(st.secrets[key]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    env_val = str(os.environ.get(key, "")).strip()
+    return env_val if env_val else default
+
+
+def _get_gist_config() -> tuple[str, str, str]:
+    """(NAVIGATOR_GITHUB_TOKEN, NAVIGATOR_GIST_ID, NAVIGATOR_GIST_FILENAME) 반환"""
+    token = _get_secret_or_env("NAVIGATOR_GITHUB_TOKEN", "")
+    gist_id = _get_secret_or_env("NAVIGATOR_GIST_ID", "")
+    filename = _get_secret_or_env("NAVIGATOR_GIST_FILENAME", NAVIGATOR_GIST_FILENAME) or NAVIGATOR_GIST_FILENAME
+    return token, gist_id, filename
+
+
+def _github_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _load_local_blogs() -> list[dict]:
+    """로컬 JSON 파일에서 목록을 불러옵니다."""
     if not DATA_FILE.exists():
         return []
     try:
@@ -23,15 +59,156 @@ def _load_blogs() -> list[dict]:
             data = json.load(f)
             return data if isinstance(data, list) else []
     except Exception as e:
-        st.error(f"데이터 파일을 불러오는 중 오류가 발생했습니다: {e}")
+        st.warning(f"로컬 백업 파일을 읽는 중 문제가 발생했습니다: {e}")
         return []
 
 
+def _save_local_blogs(blogs: list[dict]) -> None:
+    """로컬 JSON 파일에 백업 저장합니다."""
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(blogs, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _parse_blogs_json_text(raw_text: str) -> list[dict]:
+    parsed = json.loads(raw_text)
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict) and isinstance(parsed.get("blogs"), list):
+        return parsed["blogs"]
+    return []
+
+
+def _fetch_blogs_from_gist(token: str, gist_id: str, filename: str) -> tuple[bool, list[dict], str]:
+    """GitHub Gist에서 must_read_blogs.json 내용을 조회합니다."""
+    if not gist_id:
+        return False, [], "NAVIGATOR_GIST_ID가 설정되지 않았습니다."
+
+    headers = _github_headers(token) if token else {"Accept": "application/vnd.github+json"}
+    try:
+        resp = requests.get(f"{GITHUB_API_BASE}/gists/{gist_id}", headers=headers, timeout=15)
+        if resp.status_code != 200:
+            return False, [], f"Gist 조회 실패 (HTTP {resp.status_code}): {resp.text[:200]}"
+
+        payload = resp.json()
+        files = payload.get("files") or {}
+        target_file = files.get(filename)
+
+        if not target_file:
+            for f_obj in files.values():
+                if isinstance(f_obj, dict) and f_obj.get("filename") == filename:
+                    target_file = f_obj
+                    break
+
+        if not target_file:
+            return True, [], ""
+
+        content = target_file.get("content")
+        if content is None and target_file.get("raw_url"):
+            raw_resp = requests.get(target_file["raw_url"], timeout=15)
+            raw_resp.raise_for_status()
+            content = raw_resp.text
+
+        if not content or not str(content).strip():
+            return True, [], ""
+
+        return True, _parse_blogs_json_text(str(content)), ""
+    except Exception as e:
+        return False, [], f"Gist 조회 중 오류 발생: {e}"
+
+
+def _push_blogs_to_gist(
+    blogs: list[dict],
+    token: str,
+    gist_id: str,
+    filename: str,
+) -> tuple[bool, str, str]:
+    """
+    GitHub Gist에 must_read_blogs.json을 저장합니다.
+    gist_id가 없으면 새 Gist를 생성하고 새 gist_id를 반환합니다.
+    반환: (성공여부, 갱신된 gist_id, 안내/오류 메시지)
+    """
+    if not token:
+        return False, gist_id, "NAVIGATOR_GITHUB_TOKEN이 없어 로컬 저장만 수행했습니다."
+
+    serialized = json.dumps(blogs, ensure_ascii=False, indent=2)
+    headers = _github_headers(token)
+
+    try:
+        if gist_id:
+            resp = requests.patch(
+                f"{GITHUB_API_BASE}/gists/{gist_id}",
+                headers=headers,
+                json={"files": {filename: {"content": serialized}}},
+                timeout=15,
+            )
+            if resp.status_code in (200, 201):
+                return True, gist_id, ""
+            return False, gist_id, f"Gist 업데이트 실패 (HTTP {resp.status_code}): {resp.text[:200]}"
+
+        create_resp = requests.post(
+            f"{GITHUB_API_BASE}/gists",
+            headers=headers,
+            json={
+                "description": "Company Interest Blogs Storage",
+                "public": False,
+                "files": {filename: {"content": serialized}},
+            },
+            timeout=15,
+        )
+        if create_resp.status_code in (200, 201):
+            created_id = str(create_resp.json().get("id", "")).strip()
+            msg = (
+                f"새 Gist가 생성되었습니다 (`NAVIGATOR_GIST_ID = \"{created_id}\"`). "
+                f"앱 재실행 시에도 유지되도록 secrets 또는 환경변수에 등록해 주세요."
+                if created_id
+                else "새 Gist가 생성되었습니다."
+            )
+            return True, created_id, msg
+        return False, gist_id, f"Gist 생성 실패 (HTTP {create_resp.status_code}): {create_resp.text[:200]}"
+    except Exception as e:
+        return False, gist_id, f"Gist 저장 중 오류 발생: {e}"
+
+
+def _load_blogs() -> list[dict]:
+    """저장된 기업별 관심 블로그 목록을 불러옵니다 (Gist 우선, 로컬/세션 폴백)."""
+    token, gist_id, filename = _get_gist_config()
+
+    if "company_blogs_cache" not in st.session_state:
+        if gist_id:
+            ok, gist_blogs, err_msg = _fetch_blogs_from_gist(token, gist_id, filename)
+            if ok:
+                st.session_state["company_blogs_cache"] = gist_blogs
+                _save_local_blogs(gist_blogs)
+            else:
+                st.warning(f"{err_msg} — 로컬 백업 데이터를 불러옵니다.")
+                st.session_state["company_blogs_cache"] = _load_local_blogs()
+        else:
+            local_blogs = _load_local_blogs()
+            st.session_state["company_blogs_cache"] = local_blogs
+
+    return list(st.session_state.get("company_blogs_cache") or [])
+
+
 def _save_blogs(blogs: list[dict]) -> None:
-    """기업별 관심 블로그 목록을 JSON 파일에 저장합니다."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(blogs, f, ensure_ascii=False, indent=2)
+    """목록을 세션·로컬 백업 및 GitHub Gist(must_read_blogs.json)에 저장합니다."""
+    st.session_state["company_blogs_cache"] = blogs
+    _save_local_blogs(blogs)
+
+    token, gist_id, filename = _get_gist_config()
+    ok, updated_gist_id, info_msg = _push_blogs_to_gist(blogs, token, gist_id, filename)
+
+    if updated_gist_id and updated_gist_id != gist_id:
+        st.session_state["runtime_navigator_gist_id"] = updated_gist_id
+        os.environ["NAVIGATOR_GIST_ID"] = updated_gist_id
+
+    if info_msg:
+        st.info(info_msg)
+    if not ok and token:
+        st.warning("GitHub Gist 동기화에 실패했습니다. 로컬/세션에는 반영되었습니다.")
 
 
 def _normalize_url(raw_url: str) -> str:
@@ -154,7 +331,13 @@ def _render_edit_modal(blogs: list[dict], target_id: str) -> None:
 def render():
     st.markdown("## 📝 기업별 관심 블로그 관리 및 조회")
     st.caption(
-        "기업명과 관련 블로그 URL을 등록하고, 특정 기업명을 검색해 저장된 링크를 언제든 바로 열어볼 수 있습니다."
+        f"기업명과 관련 블로그 URL을 등록하고, GitHub Gist (`{NAVIGATOR_GIST_FILENAME}`)에 저장해 앱 재실행 후에도 유지합니다."
+    )
+
+    token, gist_id, filename = _get_gist_config()
+    st.caption(
+        f"저장소 상태: Gist ID `{gist_id or '미설정(저장 시 자동생성)'}` · 파일 `{filename}` · "
+        f"토큰 `{'설정됨' if token else '미설정'}`"
     )
 
     blogs = _load_blogs()
