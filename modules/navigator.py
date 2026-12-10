@@ -105,6 +105,9 @@ def _get_secret_or_env(key: str) -> str:
     try:
         if key in st.secrets and st.secrets[key]:
             return str(st.secrets[key]).strip()
+        for sec_val in st.secrets.values():
+            if hasattr(sec_val, "get") and sec_val.get(key):
+                return str(sec_val.get(key)).strip()
     except Exception:
         pass
     return str(os.environ.get(key) or "").strip()
