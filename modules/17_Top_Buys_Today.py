@@ -82,6 +82,44 @@ STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
 }
 
 
+def _is_spac_stock(name: str = "", sector: str = "", market: str = "") -> bool:
+    """스팩/스택 종목 여부 판별 (종목명·업종·시장구분에 스팩/스택/SPAC 포함 시 제외)"""
+    combined = f"{name or ''} {sector or ''} {market or ''}".strip().lower()
+    return bool(re.search(r"(스팩|스택|spac)", combined))
+
+
+def _select_top_non_spac_rows(
+    df: pd.DataFrame,
+    market_map: dict[str, str],
+    display_limit: int,
+) -> pd.DataFrame:
+    """
+    정렬된 순위 DataFrame에서 스팩/스택 종목을 제외한 뒤
+    각 투자자/구분별 출력 갯수(display_limit)만큼 순차적으로 채워 반환합니다.
+    """
+    if df is None or df.empty or display_limit <= 0:
+        return pd.DataFrame(columns=df.columns if df is not None else [])
+
+    keep_indices: list[int] = []
+    for idx, row in df.iterrows():
+        code_val = str(row[("종목 기본정보", "종목코드")] or "").strip()
+        name_val = str(row[("종목 기본정보", "종목명")] or "").strip()
+        sector_val = str(row[("종목 기본정보", "업종")] or "").strip()
+        market_val = market_map.get(code_val, "")
+
+        if _is_spac_stock(name=name_val, sector=sector_val, market=market_val):
+            continue
+
+        keep_indices.append(idx)
+        if len(keep_indices) >= display_limit:
+            break
+
+    if not keep_indices:
+        return df.iloc[0:0].copy()
+
+    return df.loc[keep_indices].reset_index(drop=True)
+
+
 def _build_investor_pdf_filename(mode: str, label: str, today_str: str) -> str:
     prefix = "투자자별 매수상위" if mode == "매수상위" else "투자자별 순매수상위"
     return f"{prefix}_{label}_{today_str}.pdf"
@@ -483,7 +521,7 @@ def _write_single_rank_sheet(
     med_divider = Side(border_style="medium", color="475569")
 
     sector_summary = _format_sector_stats_summary(df)
-    stats_text = f"[{sheet_label}] 업종별 갯수 통계 (총 {len(df):,}개 종목): {sector_summary}"
+    stats_text = f"[{sheet_label}] 업종별 갯수 통계 (스팩/스택 제외, {len(df):,}개 종목): {sector_summary}"
     ws.row_dimensions[1].height = 24
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=18)
     stats_fill = PatternFill(start_color="EFF6FF", end_color="EFF6FF", fill_type="solid")
@@ -633,7 +671,7 @@ def _export_multi_sheet_xlsx(
     display_limit: int,
 ) -> bytes:
     """
-    단일 엑셀 워크북에 시트 순서대로 생성:
+    단일 엑셀 워크북에 시트 순서대로 생성 (스팩/스택 종목 제외 후 각 시트별 출력갯수만큼 채움):
     1) 금융투자, 2) 투신, 3) 사모, 4) 연기금, 5) 외국인, 6) 합계
     """
     wb = openpyxl.Workbook()
@@ -643,7 +681,7 @@ def _export_multi_sheet_xlsx(
         ws = default_ws if idx == 0 else wb.create_sheet(title=sheet_label)
         ws.title = sheet_label
 
-        sheet_df, _ = _build_rank_dataframe(
+        sheet_df, m_map = _build_rank_dataframe(
             investor_dfs=investor_dfs,
             base_info_df=base_info_df,
             all_stocks_df=all_stocks_df,
@@ -655,7 +693,7 @@ def _export_multi_sheet_xlsx(
             ws.cell(row=1, column=1, value=f"[{sheet_label}] 집계할 데이터가 없습니다.")
             continue
 
-        sliced_sheet_df = sheet_df.head(display_limit).reset_index(drop=True)
+        sliced_sheet_df = _select_top_non_spac_rows(sheet_df, m_map, display_limit)
         _write_single_rank_sheet(ws, sliced_sheet_df, mode=mode, sheet_label=sheet_label)
 
     buf = BytesIO()
@@ -1756,8 +1794,9 @@ def _build_all_sheets_rs_and_pdfs(
     today_str: str,
 ) -> tuple[list[dict], list[str], dict[str, dict]]:
     """
-    금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계 순서로 모든 대상 종목의 RS 차트 아이템을 구성하고,
-    각 구분(금융투자~합계)별 PDF 파일을 한꺼번에 생성합니다.
+    금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계 순서로
+    스팩/스택 종목을 제외하고 각 투자자별 출력갯수(display_limit)만큼 종목을 구성하며,
+    중복 여부와 무관하게 각 구분별 차트 목록과 PDF 파일을 생성합니다.
     """
     sheet_targets: dict[str, list[tuple[str, str, str]]] = {}
     unique_stocks_map: dict[str, tuple[str, str, str]] = {}
@@ -1775,7 +1814,7 @@ def _build_all_sheets_rs_and_pdfs(
             sheet_targets[sheet_label] = []
             continue
 
-        sliced_s_df = s_df.head(display_limit).reset_index(drop=True)
+        sliced_s_df = _select_top_non_spac_rows(s_df, m_map, display_limit)
         t_list: list[tuple[str, str, str]] = []
         for _, r in sliced_s_df.iterrows():
             c_code = str(r[("종목 기본정보", "종목코드")]).strip()
@@ -1792,7 +1831,7 @@ def _build_all_sheets_rs_and_pdfs(
     failed_list: list[str] = []
 
     with st.status(
-        f"⏳ 금융투자 → 합계 전체 {timeframe} 차트 및 PDF 일괄 생성 중... (고유 {total_unique}개 종목)",
+        f"⏳ 금융투자 → 합계 전체 {timeframe} 차트 및 PDF 일괄 생성 중... (스팩/스택 제외 · 조회 대상 {total_unique}개 종목)",
         expanded=True,
     ) as status_box:
         step_txt = st.empty()
@@ -1873,7 +1912,7 @@ def _build_all_sheets_rs_and_pdfs(
         selected_rs_items = [analyzed_by_code[c] for c, _, _ in selected_stocks if c in analyzed_by_code]
 
         status_box.update(
-            label=f"✅ 금융투자 → 합계 전체 {timeframe} 차트 및 6개 PDF 생성 완료 ({len(analyzed_by_code)}/{total_unique}개 고유 종목)",
+            label=f"✅ 금융투자 → 합계 전체 {timeframe} 차트 및 6개 PDF 생성 완료 (투자자별 최대 {display_limit}개 반영)",
             state="complete",
             expanded=False,
         )
@@ -1946,8 +1985,8 @@ def render():
     st.caption(
         f"집계 기준: **{mode}** ({col_name_used}) | "
         f"화면 정렬: **{sort_investor} · {sort_metric} 오름차순(1위→)** | "
-        f"엑셀/PDF 일괄 대상: **금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계** | "
-        f"출력 갯수: **상위 {display_limit:,}개**"
+        f"**스팩/스택 종목 제외 및 다음 순번 대체** | "
+        f"각 투자자·합계별 **중복 무관 최대 {display_limit:,}개** 작성"
     )
 
     with st.expander("📁 업로드 파일 구조 안내", expanded=False):
@@ -2060,7 +2099,7 @@ def render():
         st.error("집계할 유효한 데이터가 없습니다.")
         return
 
-    sliced_result_df = full_result_df.head(display_limit).reset_index(drop=True)
+    sliced_result_df = _select_top_non_spac_rows(full_result_df, market_map, display_limit)
     xlsx_bytes = _export_multi_sheet_xlsx(
         investor_dfs=investor_dfs,
         base_info_df=base_info_df,
@@ -2074,7 +2113,7 @@ def render():
     col_info, col_btn = st.columns([6.5, 3.5])
     with col_info:
         st.metric(
-            f"표시 종목 수 (전체 {len(full_result_df):,}개 중) / 섹터별 통계(종목 수)",
+            f"{sort_investor} 출력 종목 수 (스팩/스택 제외 · 목표 {display_limit:,}개)",
             f"{len(sliced_result_df):,}개",
         )
         st.caption(f"**섹터별 통계:** {sector_stats_str}")
@@ -2195,7 +2234,7 @@ def render():
             )
         st.info(
             "상위 조건과 주기를 확인한 뒤 **'🚀 차트 및 PDF 일괄 생성'** 버튼을 누르면 "
-            "**금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계** PDF가 한꺼번에 생성됩니다."
+            "스팩/스택 종목을 제외한 **금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계** PDF가 한꺼번에 생성됩니다."
         )
         return
 
