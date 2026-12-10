@@ -2,6 +2,8 @@ from datetime import datetime, timedelta
 import html
 import io
 import json
+import os
+from pathlib import Path
 import re
 import urllib.parse
 import urllib.request
@@ -12,6 +14,7 @@ from openpyxl import load_workbook
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+import requests
 import streamlit as st
 import yfinance as yf
 
@@ -26,6 +29,12 @@ DEFAULT_CLIENT_ID = "b0IWGOne3WaxxRJD4tV_"
 DEFAULT_CLIENT_SECRET = "YOyQkfImmL"
 
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
+
+# 08_company_blogs.py 공유 저장소 설정 (must_read_blogs.json)
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+DATA_FILE = DATA_DIR / "company_blogs.json"
+NAVIGATOR_GIST_FILENAME = "must_read_blogs.json"
+GITHUB_API_BASE = "https://api.github.com"
 
 STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
     "1단계 (바닥/기초)": {
@@ -54,6 +63,250 @@ STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
         "short": "N/A",
     },
 }
+
+
+# ==============================================================================
+# 1-2. must_read_blogs.json (Gist / 로컬) 연동 및 블로그 주소 중복 체크
+# ==============================================================================
+def _get_secret_or_env(key: str, default: str = "") -> str:
+    try:
+        if hasattr(st, "secrets") and key in st.secrets:
+            val = str(st.secrets[key]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    env_val = str(os.environ.get(key, "")).strip()
+    return env_val if env_val else default
+
+
+def _get_gist_config() -> tuple[str, str, str]:
+    token = _get_secret_or_env("NAVIGATOR_GITHUB_TOKEN", "")
+    gist_id = _get_secret_or_env("NAVIGATOR_GIST_ID", "")
+    filename = (
+        _get_secret_or_env("NAVIGATOR_GIST_FILENAME", NAVIGATOR_GIST_FILENAME)
+        or NAVIGATOR_GIST_FILENAME
+    )
+    return token, gist_id, filename
+
+
+def _github_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _load_local_must_read_blogs() -> list[dict]:
+    if not DATA_FILE.exists():
+        return []
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_local_must_read_blogs(blogs: list[dict]) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(blogs, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _parse_blogs_json_text(raw_text: str) -> list[dict]:
+    parsed = json.loads(raw_text)
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict) and isinstance(parsed.get("blogs"), list):
+        return parsed["blogs"]
+    return []
+
+
+def _fetch_must_read_from_gist(
+    token: str, gist_id: str, filename: str
+) -> tuple[bool, list[dict]]:
+    if not gist_id:
+        return False, []
+    headers = (
+        _github_headers(token)
+        if token
+        else {"Accept": "application/vnd.github+json"}
+    )
+    try:
+        resp = requests.get(
+            f"{GITHUB_API_BASE}/gists/{gist_id}", headers=headers, timeout=15
+        )
+        if resp.status_code != 200:
+            return False, []
+        payload = resp.json()
+        files = payload.get("files") or {}
+        target_file = files.get(filename)
+        if not target_file:
+            for f_obj in files.values():
+                if isinstance(f_obj, dict) and f_obj.get("filename") == filename:
+                    target_file = f_obj
+                    break
+        if not target_file:
+            return True, []
+        content = target_file.get("content")
+        if content is None and target_file.get("raw_url"):
+            raw_resp = requests.get(target_file["raw_url"], timeout=15)
+            raw_resp.raise_for_status()
+            content = raw_resp.text
+        if not content or not str(content).strip():
+            return True, []
+        return True, _parse_blogs_json_text(str(content))
+    except Exception:
+        return False, []
+
+
+def _push_must_read_to_gist(
+    blogs: list[dict], token: str, gist_id: str, filename: str
+) -> tuple[bool, str, str]:
+    if not token:
+        return False, gist_id, "NAVIGATOR_GITHUB_TOKEN이 없어 로컬 백업에만 저장되었습니다."
+    serialized = json.dumps(blogs, ensure_ascii=False, indent=2)
+    headers = _github_headers(token)
+    try:
+        if gist_id:
+            resp = requests.patch(
+                f"{GITHUB_API_BASE}/gists/{gist_id}",
+                headers=headers,
+                json={"files": {filename: {"content": serialized}}},
+                timeout=15,
+            )
+            if resp.status_code in (200, 201):
+                return True, gist_id, ""
+            return False, gist_id, f"Gist 업데이트 실패 (HTTP {resp.status_code})"
+
+        create_resp = requests.post(
+            f"{GITHUB_API_BASE}/gists",
+            headers=headers,
+            json={
+                "description": "Company Interest Blogs Storage",
+                "public": False,
+                "files": {filename: {"content": serialized}},
+            },
+            timeout=15,
+        )
+        if create_resp.status_code in (200, 201):
+            created_id = str(create_resp.json().get("id", "")).strip()
+            msg = (
+                f"새 Gist가 생성되었습니다 (`NAVIGATOR_GIST_ID = \"{created_id}\"`)."
+                if created_id
+                else "새 Gist가 생성되었습니다."
+            )
+            return True, created_id, msg
+        return False, gist_id, f"Gist 생성 실패 (HTTP {create_resp.status_code})"
+    except Exception as exc:
+        return False, gist_id, f"Gist 저장 오류: {exc}"
+
+
+def _load_must_read_blogs(force_refresh: bool = False) -> list[dict]:
+    token, gist_id, filename = _get_gist_config()
+    if force_refresh or "company_blogs_cache" not in st.session_state:
+        if gist_id:
+            ok, gist_blogs = _fetch_must_read_from_gist(token, gist_id, filename)
+            if ok:
+                st.session_state["company_blogs_cache"] = gist_blogs
+                _save_local_must_read_blogs(gist_blogs)
+            else:
+                st.session_state["company_blogs_cache"] = _load_local_must_read_blogs()
+        else:
+            st.session_state["company_blogs_cache"] = _load_local_must_read_blogs()
+    return list(st.session_state.get("company_blogs_cache") or [])
+
+
+def _save_must_read_blogs(blogs: list[dict]) -> tuple[bool, str]:
+    st.session_state["company_blogs_cache"] = blogs
+    _save_local_must_read_blogs(blogs)
+    token, gist_id, filename = _get_gist_config()
+    ok, updated_id, msg = _push_must_read_to_gist(blogs, token, gist_id, filename)
+    if updated_id and updated_id != gist_id:
+        os.environ["NAVIGATOR_GIST_ID"] = updated_id
+    return ok, msg
+
+
+def _extract_blog_root_key(raw_url: str) -> str:
+    """
+    블로그 URL에서 중복 체크 기준 주소를 추출합니다.
+    예: 'https://blog.naver.com/consistentinvestor/224505178852'
+         -> 'https://blog.naver.com/consistentinvestor/'
+    """
+    u = str(raw_url or "").strip()
+    if not u:
+        return ""
+    if not u.startswith(("http://", "https://")):
+        u = f"https://{u}"
+    parsed = urllib.parse.urlparse(u)
+    scheme = (parsed.scheme or "https").lower()
+    host = parsed.netloc.lower()
+    path_parts = [p for p in parsed.path.split("/") if p]
+
+    if "blog.naver.com" in host and path_parts:
+        return f"{scheme}://{host}/{path_parts[0].lower()}/"
+    if "tistory.com" in host:
+        return f"{scheme}://{host}/"
+    if host and path_parts:
+        return f"{scheme}://{host}/{path_parts[0].lower()}/"
+    if host:
+        return f"{scheme}://{host}/"
+    return u.lower()
+
+
+def _save_recommended_blogs(
+    company_name: str, selected_rows: list[dict]
+) -> tuple[list[str], list[str], str]:
+    """
+    체크된 블로그 행들을 기존 must_read_blogs.json과 비교해
+    중복 주소(블로그 홈 기준)는 건너뛰고 신규 항목만 저장합니다.
+    반환: (저장된_목록, 이미_등록된_목록, 추가안내메시지)
+    """
+    existing_blogs = _load_must_read_blogs(force_refresh=True)
+    existing_roots: set[str] = {
+        _extract_blog_root_key(str(b.get("url") or ""))
+        for b in existing_blogs
+        if str(b.get("url") or "").strip()
+    }
+
+    added_items: list[str] = []
+    duplicate_items: list[str] = []
+    now_dt = datetime.now(KST)
+    clean_company = (company_name or "").strip() or "미분류"
+
+    for idx, row in enumerate(selected_rows):
+        raw_url = str(row.get("블로그링크") or "").strip()
+        if not raw_url:
+            continue
+        root_key = _extract_blog_root_key(raw_url)
+        title_str = str(row.get("제목") or clean_company).strip()
+
+        if root_key in existing_roots:
+            duplicate_items.append(f"{root_key} ({title_str})")
+            continue
+
+        existing_roots.add(root_key)
+        entry = {
+            "id": f"{now_dt.strftime('%Y%m%d%H%M%S%f')}_{idx}",
+            "company": clean_company,
+            "url": raw_url,
+            "title": title_str,
+            "memo": "자료찾기_FROM_NAVER 추천링크",
+            "created_at": now_dt.strftime("%Y-%m-%d %H:%M"),
+        }
+        existing_blogs.insert(0, entry)
+        added_items.append(f"{clean_company} - {title_str} ({root_key})")
+
+    extra_msg = ""
+    if added_items:
+        _, extra_msg = _save_must_read_blogs(existing_blogs)
+
+    return added_items, duplicate_items, extra_msg
 
 
 # ==============================================================================
@@ -471,7 +724,6 @@ def _compute_vol_ratio_4w(vol_s: pd.Series) -> pd.Series:
     각 봉 거래량의 직전 4주(20거래일 기준, 없으면 직전 4봉) 평균 거래량 대비 배수를 계산합니다.
     """
     v_clean = pd.to_numeric(vol_s, errors="coerce").fillna(0.0)
-    # 일봉 기준 직전 4주(20거래일) 평균; 데이터 길이가 짧을 경우 직전 4봉 평균 활용
     win_20 = v_clean.shift(1).rolling(window=20, min_periods=5).mean()
     win_4 = v_clean.shift(1).rolling(window=4, min_periods=1).mean()
     avg_prior = win_20.combine_first(win_4)
@@ -558,10 +810,6 @@ def _find_most_recent_breakout(
     mrs_s: pd.Series,
     vol_mult: float = 2.0,
 ) -> dict:
-    """
-    13_RS.py 기준으로 이동평균선 상향 돌파 + 최근 4주 평균 대비 거래량 vol_mult(기본 2.0)배 이상인
-    가장 최근 돌파 시점과 해당 시점의 거래량 배수 및 Mansfield RS 값을 반환합니다.
-    """
     n = len(price_s)
     curr_ratio_last = float(vol_ratio_s.iloc[-1]) if n > 0 and not vol_ratio_s.empty else 0.0
     curr_mrs_last = float(mrs_s.iloc[-1]) if n > 0 and not mrs_s.empty else 0.0
@@ -574,6 +822,7 @@ def _find_most_recent_breakout(
             "latest_breakout_price": None,
             "breakout_vol_ratio": float(curr_ratio_last),
             "breakout_rs": float(curr_mrs_last),
+            "breakout_summary_text": "",
             "curr_vol_ratio_4w": float(curr_ratio_last),
             "curr_rs": float(curr_mrs_last),
         }
@@ -657,10 +906,6 @@ def create_excel_with_hyperlinks(df, sheet_name="블로그글"):
 
 # ==============================================================================
 # 6. 차트 생성
-#    1단: 주가 차트(주가·이동평균선·주가 단계·돌파)
-#    2단: 거래량(최근 4주 평균 대비 배수 포함)
-#    3단: Mansfield RS
-#    4단: 블로그 검색량
 # ==============================================================================
 def build_price_and_blog_chart(
     result_df: pd.DataFrame,
@@ -677,7 +922,6 @@ def build_price_and_blog_chart(
     all_dates_idx = pd.date_range(start=price_start_dt.normalize(), end=price_end_dt.normalize(), freq="D")
     base_df = pd.DataFrame({"Date": all_dates_idx.strftime("%Y-%m-%d")})
 
-    # 블로그 일별 검색량 집계
     blog_counts = (
         result_df.groupby("날짜")
         .size()
@@ -743,7 +987,6 @@ def build_price_and_blog_chart(
             )
             s_vol_ratio_4w = _compute_vol_ratio_4w(s_vol)
 
-            # 전체 이력 기반 Mansfield RS 계산 후 최근 1년 구간 정렬
             full_dt_idx = pd.to_datetime(df_stock["Date"])
             full_close_s = pd.Series(df_stock["Close"].to_numpy(dtype=float), index=full_dt_idx)
             full_mrs_s = _compute_mansfield_rs(full_close_s, bench_series)
@@ -760,7 +1003,6 @@ def build_price_and_blog_chart(
             stage_series = pd.Series(stages, index=s_dt_idx, dtype=str)
             stage_blocks = _build_stage_blocks(s_dt_idx, stages)
 
-            # 1단: 주가 단계 구간 음영 및 단계 라벨
             for blk in stage_blocks:
                 st_lbl = blk["stage"]
                 style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE["데이터 부족"])
@@ -788,7 +1030,6 @@ def build_price_and_blog_chart(
                         font=dict(size=9, color=style["line"]),
                     )
 
-            # 1단: 주가 라인 (단계별 색상)
             seen_stages: set[str] = set()
             for blk in stage_blocks:
                 s_i = blk["start_idx"]
@@ -821,7 +1062,6 @@ def build_price_and_blog_chart(
                     col=1,
                 )
 
-            # 1단: 이동평균선 표시
             for col_name, line_lbl, line_col, dash_pat in [
                 ("MA150", "150일선", "#f97316", "dash"),
                 ("MA50", "50일선", "#38bdf8", "dot"),
@@ -842,7 +1082,6 @@ def build_price_and_blog_chart(
                         col=1,
                     )
 
-            # 최근 돌파 시점 탐지 (13_RS.py 규칙: 이동평균선 상향 돌파 + 거래량 2.0배 이상)
             for ma_col, ma_lbl in [("MA150", "150일선"), ("MA50", "50일선"), ("MA200", "200일선")]:
                 if ma_col in stock_win.columns and stock_win[ma_col].notna().any():
                     s_cand_ma = pd.Series(stock_win[ma_col].to_numpy(dtype=float), index=s_dt_idx)
@@ -919,7 +1158,6 @@ def build_price_and_blog_chart(
                     font=dict(size=10, color="#0f172a"),
                 )
 
-            # 2단: 거래량 (최근 4주 평균 대비 배수 포함)
             close_arr = s_close.to_numpy(dtype=float)
             prev_close_arr = np.roll(close_arr, 1)
             prev_close_arr[0] = close_arr[0] if len(close_arr) > 0 else 0.0
@@ -943,7 +1181,6 @@ def build_price_and_blog_chart(
                 col=1,
             )
 
-            # 3단: Mansfield RS 분리 표시
             mrs_arr = s_mrs.to_numpy(dtype=float)
             mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
             if mrs_finite.size > 0:
@@ -970,7 +1207,6 @@ def build_price_and_blog_chart(
                 col=1,
             )
 
-    # 4단: 블로그 검색량
     fig.add_trace(
         go.Bar(
             x=blog_merged["dt"],
@@ -1080,6 +1316,164 @@ def build_price_and_blog_chart(
     )
 
     return fig, brk_info
+
+
+def _render_search_results_section(search_state: dict) -> None:
+    """검색 결과 목록(추천링크 체크박스 포함) 및 주가/블로그 차트를 렌더링합니다."""
+    clean_kw: str = search_state["clean_kw"]
+    result_df: pd.DataFrame = search_state["result_df"]
+    df_stock: pd.DataFrame = search_state["df_stock"]
+    bench_series: pd.Series = search_state["bench_series"]
+    bench_label: str = search_state["bench_label"]
+    ticker: str | None = search_state["ticker"]
+    resolved_name: str = search_state["resolved_name"]
+    code_6: str = search_state["code_6"]
+    cutoff_dt: datetime = search_state["cutoff_dt"]
+    now_kst: datetime = search_state["now_kst"]
+    start_str: str = search_state["start_str"]
+    end_str: str = search_state["end_str"]
+    filter_info: str = search_state["filter_info"]
+
+    st.success(
+        f"🎉 총 **{len(result_df)}건**의 블로그 글을 수집했습니다!{filter_info}"
+    )
+
+    if "naver_rec_feedback" in st.session_state:
+        fb = st.session_state.pop("naver_rec_feedback")
+        for msg in fb.get("added", []):
+            st.success(f"✅ `must_read_blogs.json` 저장 완료: {msg}")
+        for dup in fb.get("duplicates", []):
+            st.warning(f"⚠️ 이미 등록된 블로그 주소입니다(등록 생략): {dup}")
+        if fb.get("extra_msg"):
+            st.info(fb["extra_msg"])
+
+    google_url, fnguide_url = build_external_links(clean_kw, resolved_name, code_6)
+
+    act_col1, act_col2, act_col3 = st.columns([1.4, 1.0, 1.0])
+    excel_bytes = create_excel_with_hyperlinks(result_df)
+    today_str = now_kst.strftime("%Y%m%d")
+    safe_kw = re.sub(r'[\/\\:*?"<>|]', "_", clean_kw)
+    download_filename = f"{safe_kw}_블로그글_{today_str}.xlsx"
+
+    with act_col1:
+        st.download_button(
+            label="📥 클릭 가능한 엑셀 파일 다운로드 (.xlsx)",
+            data=excel_bytes,
+            file_name=download_filename,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            use_container_width=True,
+        )
+    with act_col2:
+        st.link_button(
+            label="🌐 Google 뉴스 (1주)",
+            url=google_url,
+            use_container_width=True,
+        )
+    with act_col3:
+        st.link_button(
+            label="📑 FnGuide 기업정보",
+            url=fnguide_url,
+            use_container_width=True,
+        )
+
+    st.markdown("---")
+
+    left_col, right_col = st.columns([1.12, 1.08], gap="medium")
+
+    with left_col:
+        st.subheader(f"📋 수집 결과 목록 ({len(result_df)}건)")
+        st.caption(
+            f"조회 기간: {start_str} ~ {end_str} · `추천링크` 체크 후 저장하면 "
+            f"`must_read_blogs.json`에 기업명(`{resolved_name or clean_kw}`)과 블로그 주소가 저장됩니다."
+        )
+
+        editor_df = result_df.copy()
+        editor_df.insert(3, "추천링크", False)
+        editor_key = f"naver_result_editor_{search_state['search_id']}"
+
+        edited_df = st.data_editor(
+            editor_df,
+            height=520,
+            hide_index=True,
+            use_container_width=True,
+            disabled=["날짜", "제목", "블로그링크"],
+            column_config={
+                "날짜": st.column_config.TextColumn("날짜", width="small"),
+                "제목": st.column_config.TextColumn("제목", width="large"),
+                "블로그링크": st.column_config.LinkColumn(
+                    "블로그링크", display_text="링크 이동"
+                ),
+                "추천링크": st.column_config.CheckboxColumn(
+                    "추천링크",
+                    help="체크한 항목을 must_read_blogs.json에 저장합니다.",
+                    default=False,
+                    width="small",
+                ),
+            },
+            key=editor_key,
+        )
+
+        if st.button(
+            "💾 체크한 추천링크 저장 (must_read_blogs.json)",
+            type="primary",
+            use_container_width=True,
+            key=f"save_rec_blogs_btn_{search_state['search_id']}",
+        ):
+            checked_rows = edited_df[edited_df["추천링크"] == True].to_dict(
+                orient="records"
+            )
+            if not checked_rows:
+                st.info("추천링크로 저장할 항목을 먼저 체크해 주세요.")
+            else:
+                target_company = (resolved_name or clean_kw).strip()
+                added, duplicates, extra_msg = _save_recommended_blogs(
+                    company_name=target_company,
+                    selected_rows=checked_rows,
+                )
+                st.session_state["naver_rec_feedback"] = {
+                    "added": added,
+                    "duplicates": duplicates,
+                    "extra_msg": extra_msg,
+                }
+                st.rerun()
+
+    with right_col:
+        st.subheader("📊 주가 차트 · 거래량 · Mansfield RS · 블로그 검색량")
+        fig, brk_info = build_price_and_blog_chart(
+            result_df=result_df,
+            df_stock=df_stock,
+            bench_series=bench_series,
+            bench_label=bench_label,
+            keyword=clean_kw,
+            ticker=ticker,
+            start_date=cutoff_dt,
+            end_date=now_kst,
+        )
+
+        if df_stock.empty:
+            st.warning(
+                f"'{clean_kw}'의 주가 시세를 가져오지 못해 블로그 검색량만 표시합니다. "
+                "상단 '종목코드 직접 지정'에 6자리 종목코드(예: 259960)를 입력해 다시 검색해 보세요."
+            )
+        else:
+            one_yr_start_str = (now_kst - timedelta(days=365)).strftime(
+                "%Y-%m-%d"
+            )
+            code_badge = f" · 코드 `{code_6}`" if code_6 else ""
+            vol_4w_str = f"4주평균비 {brk_info.get('curr_vol_ratio_4w', 0.0):.2f}배"
+            rs_now_str = f"RS {brk_info.get('curr_rs', 0.0):+.2f}%"
+            brk_summary = (
+                f" | {brk_info['breakout_summary_text']}"
+                if brk_info.get("has_recent_breakout") and brk_info.get("breakout_summary_text")
+                else " | 최근돌파: -"
+            )
+            st.caption(
+                f"{resolved_name} ({ticker}){code_badge} · {one_yr_start_str}~{end_str} | "
+                f"{vol_4w_str} · {rs_now_str}{brk_summary}"
+            )
+
+        st.plotly_chart(fig, use_container_width=True)
 
 
 # ==============================================================================
@@ -1354,94 +1748,22 @@ def render():
             filter_notes.append("블로그별 최신 1건")
         filter_info = f" ({' · '.join(filter_notes)})"
 
-        st.success(
-            f"🎉 총 **{len(result_df)}건**의 블로그 글을 수집했습니다!{filter_info}"
-        )
+        st.session_state["naver_search_state"] = {
+            "search_id": datetime.now(KST).strftime("%Y%m%d%H%M%S%f"),
+            "clean_kw": clean_kw,
+            "result_df": result_df.reset_index(drop=True),
+            "df_stock": df_stock,
+            "bench_series": bench_series,
+            "bench_label": bench_label,
+            "ticker": ticker,
+            "resolved_name": resolved_name,
+            "code_6": code_6,
+            "cutoff_dt": cutoff_dt,
+            "now_kst": now_kst,
+            "start_str": start_str,
+            "end_str": end_str,
+            "filter_info": filter_info,
+        }
 
-        google_url, fnguide_url = build_external_links(clean_kw, resolved_name, code_6)
-
-        act_col1, act_col2, act_col3 = st.columns([1.4, 1.0, 1.0])
-        excel_bytes = create_excel_with_hyperlinks(result_df)
-        today_str = now_kst.strftime("%Y%m%d")
-        safe_kw = re.sub(r'[\/\\:*?"<>|]', "_", clean_kw)
-        download_filename = f"{safe_kw}_블로그글_{today_str}.xlsx"
-
-        with act_col1:
-            st.download_button(
-                label="📥 클릭 가능한 엑셀 파일 다운로드 (.xlsx)",
-                data=excel_bytes,
-                file_name=download_filename,
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary",
-                use_container_width=True,
-            )
-        with act_col2:
-            st.link_button(
-                label="🌐 Google 뉴스 (1주)",
-                url=google_url,
-                use_container_width=True,
-            )
-        with act_col3:
-            st.link_button(
-                label="📑 FnGuide 기업정보",
-                url=fnguide_url,
-                use_container_width=True,
-            )
-
-        st.markdown("---")
-
-        left_col, right_col = st.columns([1.05, 1.15], gap="medium")
-
-        with left_col:
-            st.subheader(f"📋 수집 결과 목록 ({len(result_df)}건)")
-            st.caption(f"조회 기간: {start_str} ~ {end_str}")
-            st.dataframe(
-                result_df,
-                height=560,
-                column_config={
-                    "날짜": st.column_config.TextColumn("날짜", width="small"),
-                    "제목": st.column_config.TextColumn("제목", width="large"),
-                    "블로그링크": st.column_config.LinkColumn(
-                        "블로그링크", display_text="링크 이동"
-                    ),
-                },
-                hide_index=True,
-                use_container_width=True,
-            )
-
-        with right_col:
-            st.subheader("📊 주가 차트 · 거래량 · Mansfield RS · 블로그 검색량")
-            fig, brk_info = build_price_and_blog_chart(
-                result_df=result_df,
-                df_stock=df_stock,
-                bench_series=bench_series,
-                bench_label=bench_label,
-                keyword=clean_kw,
-                ticker=ticker,
-                start_date=cutoff_dt,
-                end_date=now_kst,
-            )
-
-            if df_stock.empty:
-                st.warning(
-                    f"'{clean_kw}'의 주가 시세를 가져오지 못해 블로그 검색량만 표시합니다. "
-                    "상단 '종목코드 직접 지정'에 6자리 종목코드(예: 259960)를 입력해 다시 검색해 보세요."
-                )
-            else:
-                one_yr_start_str = (now_kst - timedelta(days=365)).strftime(
-                    "%Y-%m-%d"
-                )
-                code_badge = f" · 코드 `{code_6}`" if code_6 else ""
-                vol_4w_str = f"4주평균비 {brk_info.get('curr_vol_ratio_4w', 0.0):.2f}배"
-                rs_now_str = f"RS {brk_info.get('curr_rs', 0.0):+.2f}%"
-                brk_summary = (
-                    f" | {brk_info['breakout_summary_text']}"
-                    if brk_info.get("has_recent_breakout") and brk_info.get("breakout_summary_text")
-                    else " | 최근돌파: -"
-                )
-                st.caption(
-                    f"{resolved_name} ({ticker}){code_badge} · {one_yr_start_str}~{end_str} | "
-                    f"{vol_4w_str} · {rs_now_str}{brk_summary}"
-                )
-
-            st.plotly_chart(fig, use_container_width=True)
+    if "naver_search_state" in st.session_state:
+        _render_search_results_section(st.session_state["naver_search_state"])
