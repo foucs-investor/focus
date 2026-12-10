@@ -4,14 +4,15 @@ from datetime import datetime, timedelta
 import hashlib
 from io import BytesIO
 from pathlib import Path
+import re
 import subprocess
 import sys
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 import matplotlib.dates as mdates
-import matplotlib.font_manager as fm
 from matplotlib.backends.backend_pdf import PdfPages
+import matplotlib.font_manager as fm
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -1104,6 +1105,144 @@ def _shrink_artist_to_axis_width(
         fig.canvas.draw()
 
 
+def _inject_pdf_uri_annotations(
+    pdf_bytes: bytes,
+    page_links: dict[int, list[tuple[float, float, float, float, str]]],
+) -> bytes:
+    """
+    matplotlib PdfPages가 한글 폰트(Path 렌더링)로 인해 누락한 url 링크를
+    생성된 PDF 바이트의 각 페이지 /Annots 에 표준 PDF URI Link Annotation으로 직접 삽입합니다.
+    page_links: {0-based page_idx: [(x0_pt, y0_pt, x1_pt, y1_pt, uri), ...]}
+    """
+    if not page_links or not any(page_links.values()):
+        return pdf_bytes
+
+    try:
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.annotations import Link
+
+        reader = PdfReader(BytesIO(pdf_bytes))
+        writer = PdfWriter()
+        for p_idx, page in enumerate(reader.pages):
+            writer.add_page(page)
+            for x0, y0, x1, y1, uri in page_links.get(p_idx, []):
+                link_annot = Link(rect=(x0, y0, x1, y1), url=uri)
+                writer.add_annotation(page_number=p_idx, annotation=link_annot)
+
+        out_buf = BytesIO()
+        writer.write(out_buf)
+        out_buf.seek(0)
+        return out_buf.getvalue()
+    except Exception:
+        try:
+            raw = bytearray(pdf_bytes)
+            startxref_match = re.search(rb"startxref\s+(\d+)\s+%%EOF", raw)
+            if not startxref_match:
+                return pdf_bytes
+
+            prev_xref_offset = int(startxref_match.group(1))
+            trailer_match = re.search(rb"trailer\s*<<(.*?)>>", raw[prev_xref_offset:], re.S)
+            if not trailer_match:
+                return pdf_bytes
+
+            trailer_dict = trailer_match.group(1)
+            size_match = re.search(rb"/Size\s+(\d+)", trailer_dict)
+            root_match = re.search(rb"/Root\s+(\d+\s+\d+\s+R)", trailer_dict)
+            if not size_match or not root_match:
+                return pdf_bytes
+
+            next_obj_num = int(size_match.group(1))
+            root_ref = root_match.group(1)
+
+            page_objs: list[tuple[int, int, int, int, bytes]] = []
+            for m in re.finditer(rb"(\d+)\s+(\d+)\s+obj\b(.*?)endobj", raw, re.S):
+                obj_num = int(m.group(1))
+                gen_num = int(m.group(2))
+                body = m.group(3)
+                if re.search(rb"/Type\s*/Page\b(?!s)", body):
+                    page_objs.append((obj_num, gen_num, m.start(), m.end(), body))
+
+            if not page_objs:
+                return pdf_bytes
+
+            new_objects: list[tuple[int, bytes]] = []
+            updated_pages: list[tuple[int, int, bytes]] = []
+
+            for p_idx, (p_num, p_gen, _, _, p_body) in enumerate(page_objs):
+                links = page_links.get(p_idx, [])
+                if not links:
+                    continue
+
+                annot_refs: list[bytes] = []
+                for x0, y0, x1, y1, uri in links:
+                    annot_num = next_obj_num
+                    next_obj_num += 1
+                    safe_uri = uri.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+                    annot_body = (
+                        f"<< /Type /Annot /Subtype /Link "
+                        f"/Rect [{x0:.2f} {y0:.2f} {x1:.2f} {y1:.2f}] "
+                        f"/Border [0 0 0] "
+                        f"/A << /Type /Action /S /URI /URI ({safe_uri}) >> >>"
+                    ).encode("ascii")
+                    new_objects.append((annot_num, annot_body))
+                    annot_refs.append(f"{annot_num} 0 R".encode("ascii"))
+
+                refs_joined = b" ".join(annot_refs)
+                if b"/Annots" in p_body:
+                    new_p_body = re.sub(
+                        rb"/Annots\s*\[(.*?)\]",
+                        lambda am: b"/Annots [" + am.group(1) + b" " + refs_joined + b"]",
+                        p_body,
+                        count=1,
+                        flags=re.S,
+                    )
+                else:
+                    last_gt = p_body.rfind(b">>")
+                    if last_gt != -1:
+                        new_p_body = p_body[:last_gt] + b" /Annots [" + refs_joined + b"] " + p_body[last_gt:]
+                    else:
+                        new_p_body = p_body
+                updated_pages.append((p_num, p_gen, new_p_body))
+
+            if not new_objects:
+                return pdf_bytes
+
+            append_buf = bytearray()
+            xref_entries: list[tuple[int, int]] = []
+
+            for p_num, p_gen, new_p_body in updated_pages:
+                offset = len(raw) + len(append_buf)
+                xref_entries.append((p_num, offset))
+                append_buf.extend(f"{p_num} {p_gen} obj".encode("ascii") + new_p_body + b"endobj\n")
+
+            for obj_num, obj_body in new_objects:
+                offset = len(raw) + len(append_buf)
+                xref_entries.append((obj_num, offset))
+                append_buf.extend(f"{obj_num} 0 obj\n".encode("ascii") + obj_body + b"\nendobj\n")
+
+            xref_entries.sort(key=lambda t: t[0])
+            new_xref_offset = len(raw) + len(append_buf)
+
+            append_buf.extend(b"xref\n")
+            for obj_num, offset in xref_entries:
+                append_buf.extend(f"{obj_num} 1\n{offset:010d} 00000 n \n".encode("ascii"))
+
+            append_buf.extend(
+                b"trailer\n<< /Size "
+                + str(next_obj_num).encode("ascii")
+                + b" /Root "
+                + root_ref
+                + b" /Prev "
+                + str(prev_xref_offset).encode("ascii")
+                + b" >>\nstartxref\n"
+                + str(new_xref_offset).encode("ascii")
+                + b"\n%%EOF\n"
+            )
+            return bytes(raw + append_buf)
+        except Exception:
+            return pdf_bytes
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, report_title: str) -> bytes:
     font_path = _find_korean_font_path_13rs()
@@ -1117,6 +1256,7 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
 
     plt.rcParams["axes.unicode_minus"] = False
     buf = BytesIO()
+    page_links_map: dict[int, list[tuple[float, float, float, float, str]]] = {}
 
     with PdfPages(buf) as pdf:
         per_page = 2
@@ -1127,6 +1267,7 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
             fig = plt.figure(figsize=(11.69, 7.1))
             fig.patch.set_facecolor("#ffffff")
             outer_gs = fig.add_gridspec(1, 2, wspace=0.22, left=0.06, right=0.98, top=0.82, bottom=0.11)
+            page_links_map[page_idx] = []
 
             title_text = f"{report_title}  |  기준일: {run_date_str}  ({page_idx + 1}/{total_pages})"
             if kr_prop:
@@ -1229,7 +1370,6 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
                     color="#0284c7",
                     va="bottom",
                     ha="left",
-                    url=fnguide_url,
                 )
                 if kr_prop and fn_obj:
                     fn_obj.set_fontproperties(kr_prop)
@@ -1252,10 +1392,21 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
                     color="#b45309",
                     va="bottom",
                     ha="left",
-                    url=google_url,
                 )
                 if kr_prop and gg_obj:
                     gg_obj.set_fontproperties(kr_prop)
+
+                fig.canvas.draw()
+                renderer = fig.canvas.get_renderer()
+                dpi = float(fig.dpi)
+                for txt_artist, target_url in [(fn_obj, fnguide_url), (gg_obj, google_url)]:
+                    if txt_artist is not None and target_url:
+                        bbox_px = txt_artist.get_window_extent(renderer=renderer)
+                        x0_pt = float(bbox_px.x0) * 72.0 / dpi - 2.0
+                        y0_pt = float(bbox_px.y0) * 72.0 / dpi - 2.0
+                        x1_pt = float(bbox_px.x1) * 72.0 / dpi + 2.0
+                        y1_pt = float(bbox_px.y1) * 72.0 / dpi + 2.0
+                        page_links_map[page_idx].append((x0_pt, y0_pt, x1_pt, y1_pt, target_url))
 
                 if kr_prop:
                     title_obj = ax_top.set_title(sub_title, fontsize=7.4, fontweight="bold", pad=5, loc="left", fontproperties=kr_prop)
@@ -1342,7 +1493,8 @@ def _generate_pdf_bytes_13rs(items_serializable: list[dict], run_date_str: str, 
             plt.close(fig)
 
     buf.seek(0)
-    return buf.getvalue()
+    raw_pdf_bytes = buf.getvalue()
+    return _inject_pdf_uri_annotations(raw_pdf_bytes, page_links_map)
 
 
 def _serialize_items_for_pdf(stock_items: list[dict], timeframe: str = "일봉") -> list[dict]:
