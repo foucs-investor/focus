@@ -82,6 +82,11 @@ STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
 }
 
 
+def _build_investor_pdf_filename(mode: str, label: str, today_str: str) -> str:
+    prefix = "투자자별 매수상위" if mode == "매수상위" else "투자자별 순매수상위"
+    return f"{prefix}_{label}_{today_str}.pdf"
+
+
 def _parse_display_limit(raw_text: str, default: int = 50) -> int:
     """텍스트 박스에 입력된 문자열을 양의 정수로 변환 (유효하지 않으면 기본값 50 반환)"""
     cleaned = "".join(ch for ch in str(raw_text or "").strip() if ch.isdigit())
@@ -477,7 +482,6 @@ def _write_single_rank_sheet(
     thin_side = Side(border_style="thin", color="CBD5E1")
     med_divider = Side(border_style="medium", color="475569")
 
-    # 1행: 시트별 업종별 갯수 통계
     sector_summary = _format_sector_stats_summary(df)
     stats_text = f"[{sheet_label}] 업종별 갯수 통계 (총 {len(df):,}개 종목): {sector_summary}"
     ws.row_dimensions[1].height = 24
@@ -502,7 +506,6 @@ def _write_single_rank_sheet(
             bottom=med_divider,
         )
 
-    # 2행: 그룹 병합 헤더
     group_specs = [
         (1, 6, f"종목 기본정보 ({sheet_label})", "164E63"),
         (7, 12, mcap_rank_group, "0F766E"),
@@ -537,7 +540,6 @@ def _write_single_rank_sheet(
         *orig_sub_headers[3:],
     ]
 
-    # 3행: 세부 헤더
     ws.row_dimensions[3].height = 22
     for c_idx, h_text in enumerate(sub_headers, start=1):
         cell = ws.cell(row=3, column=c_idx, value=h_text)
@@ -1056,6 +1058,39 @@ def _prepare_company_item(
     }
 
 
+def _to_pdf_serializable_items(rs_items: list[dict]) -> list[dict]:
+    return [
+        {
+            "timeframe": it["timeframe"],
+            "ma_label": it["ma_label"],
+            "code": it["code"],
+            "name": it["name"],
+            "market": it["market"],
+            "benchmark": it["benchmark"],
+            "fnguide_url": it["fnguide_url"],
+            "google_url": it["google_url"],
+            "stage": it["stage"],
+            "stage_order": it["stage_order"],
+            "curr_price": it["curr_price"],
+            "curr_ma": it["curr_ma"],
+            "curr_rs": it["curr_rs"],
+            "dist_pct": it["dist_pct"],
+            "is_breakout": it["is_breakout"],
+            "latest_breakout_date_str": it.get("latest_breakout_date_str"),
+            "latest_breakout_price": it.get("latest_breakout_price"),
+            "vol_ratio_4p": it["vol_ratio_4p"],
+            "dates": [d.strftime("%Y-%m-%d") for d in it["series_close"].index],
+            "closes": it["series_close"].tolist(),
+            "vols": it["series_vol"].tolist(),
+            "vol_ma4": [float(v) if pd.notna(v) else 0.0 for v in it["series_vol_ma4"].tolist()],
+            "ma": it["series_ma"].tolist(),
+            "stages": it["stage_series"].tolist(),
+            "rs": [float(v) if pd.notna(v) else 0.0 for v in it["rs"].tolist()],
+        }
+        for it in rs_items
+    ]
+
+
 def _render_company_header(item: dict) -> None:
     safe_name = item["name"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_code = item["code"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -1437,7 +1472,6 @@ def _write_pdf_page_with_links(
 ) -> None:
     """
     페이지를 PDF에 저장한 뒤, 직전 페이지의 /Annots 배열에 외부 URL(/URI) 링크 주석을 추가.
-    matplotlib backend_pdf 내부 구조를 안전하게 활용하며 실패 시 일반 저장만 수행.
     """
     pdf.savefig(fig, dpi=150)
 
@@ -1709,48 +1743,58 @@ def _generate_pdf_bytes(
     return buf.getvalue()
 
 
-def _build_pdf_with_progress(
-    items_serializable: list[dict],
+def _build_all_sheets_rs_and_pdfs(
+    investor_dfs: dict[str, pd.DataFrame],
+    base_info_df: pd.DataFrame | None,
+    all_stocks_df: pd.DataFrame | None,
+    mode: str,
+    sort_metric: str,
+    display_limit: int,
+    selected_sort_investor: str,
+    timeframe: str,
     run_date_str: str,
-    timeframe: str,
-    report_header_title: str,
-    pdf_filename: str,
-) -> bytes:
-    """버튼 클릭 시 PDF 생성 진행상황을 표시하고 바이트 반환"""
-    total_pdf_pages = max(1, (len(items_serializable) + 1) // 2)
-    with st.status(f"🖨️ PDF 리포트 생성 중... (총 {total_pdf_pages}페이지)", expanded=True) as pdf_status:
-        pdf_step_txt = st.empty()
-        pdf_prog_bar = st.progress(0.0)
-        pdf_step_txt.markdown(f"📄 **PDF 렌더링 중:** `1 ~ {total_pdf_pages}페이지` 일괄 생성 중...")
-        pdf_prog_bar.progress(0.4)
-        pdf_bytes = _generate_pdf_bytes(
-            items_serializable,
-            run_date_str=run_date_str,
-            timeframe=timeframe,
-            report_header_title=report_header_title,
+    today_str: str,
+) -> tuple[list[dict], list[str], dict[str, dict]]:
+    """
+    금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계 순서로 모든 대상 종목의 RS 차트 아이템을 구성하고,
+    각 구분(금융투자~합계)별 PDF 파일을 한꺼번에 생성합니다.
+    """
+    sheet_targets: dict[str, list[tuple[str, str, str]]] = {}
+    unique_stocks_map: dict[str, tuple[str, str, str]] = {}
+
+    for sheet_label in SHEET_ORDER_ALL:
+        s_df, m_map = _build_rank_dataframe(
+            investor_dfs=investor_dfs,
+            base_info_df=base_info_df,
+            all_stocks_df=all_stocks_df,
+            mode=mode,
+            sort_investor=sheet_label,
+            sort_metric=sort_metric,
         )
-        pdf_prog_bar.progress(1.0)
-        pdf_status.update(
-            label=f"✅ PDF 리포트 생성 완료 (`{pdf_filename}` · {total_pdf_pages}페이지)",
-            state="complete",
-            expanded=False,
-        )
-    return pdf_bytes
+        if s_df.empty:
+            sheet_targets[sheet_label] = []
+            continue
 
+        sliced_s_df = s_df.head(display_limit).reset_index(drop=True)
+        t_list: list[tuple[str, str, str]] = []
+        for _, r in sliced_s_df.iterrows():
+            c_code = str(r[("종목 기본정보", "종목코드")]).strip()
+            c_name = str(r[("종목 기본정보", "종목명")]).strip()
+            c_mkt = m_map.get(c_code, "KRX")
+            t_list.append((c_code, c_name, c_mkt))
+            if c_code and c_code not in unique_stocks_map:
+                unique_stocks_map[c_code] = (c_code, c_name, c_mkt)
+        sheet_targets[sheet_label] = t_list
 
-def _build_rs_chart_items(
-    target_stocks: list[tuple[str, str, str]],
-    timeframe: str,
-) -> tuple[list[dict], list[str]]:
-    """화면 결과 테이블에 표시된 기업 목록을 13_RS.py 기준으로 조회 및 분석하며 실시간 진행상황을 표시"""
-    if not target_stocks:
-        return [], []
-
-    total_n = len(target_stocks)
-    results_by_idx: dict[int, dict] = {}
+    unique_stocks_list = list(unique_stocks_map.values())
+    total_unique = len(unique_stocks_list)
+    analyzed_by_code: dict[str, dict] = {}
     failed_list: list[str] = []
 
-    with st.status(f"⏳ 13_RS 기준 {timeframe} 차트 분석 진행 중... (총 {total_n}개 종목)", expanded=True) as status_box:
+    with st.status(
+        f"⏳ 금융투자 → 합계 전체 {timeframe} 차트 및 PDF 일괄 생성 중... (고유 {total_unique}개 종목)",
+        expanded=True,
+    ) as status_box:
         step_txt = st.empty()
         prog_bar = st.progress(0.0)
 
@@ -1759,48 +1803,82 @@ def _build_rs_chart_items(
         kosdaq_daily = _fetch_index_history("KQ11", "^KQ11")
         prog_bar.progress(0.05)
 
-        step_txt.markdown(f"2/3 단계: **종목별 주가·이평선·Mansfield RS 계산 중...** (`0 / {total_n}`)")
+        step_txt.markdown(f"2/3 단계: **종목별 주가·이평선·Mansfield RS 계산 중...** (`0 / {total_unique}`)")
 
-        def _worker(idx: int, code: str, name: str, market: str):
+        def _worker(code: str, name: str, market: str):
             ohlcv_df = _fetch_stock_ohlcv_history(code, market)
             item = _prepare_company_item(code, name, market, ohlcv_df, kospi_daily, kosdaq_daily, timeframe)
-            return idx, name, code, item
+            return code, name, item
 
-        max_workers = min(8, max(2, total_n))
+        max_workers = min(8, max(2, max(1, total_unique)))
         done_cnt = 0
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(_worker, idx, code, name, market)
-                for idx, (code, name, market) in enumerate(target_stocks)
-            ]
-            for fut in as_completed(futures):
-                done_cnt += 1
-                curr_name = ""
-                curr_code = ""
-                try:
-                    idx, curr_name, curr_code, item = fut.result()
-                    if item is not None:
-                        results_by_idx[idx] = item
-                    else:
-                        failed_list.append(f"{curr_name}({curr_code})")
-                except Exception:
-                    failed_list.append("조회오류")
+        if total_unique > 0:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    executor.submit(_worker, code, name, market)
+                    for code, name, market in unique_stocks_list
+                ]
+                for fut in as_completed(futures):
+                    done_cnt += 1
+                    curr_name = ""
+                    curr_code = ""
+                    try:
+                        curr_code, curr_name, item = fut.result()
+                        if item is not None:
+                            analyzed_by_code[curr_code] = item
+                        else:
+                            failed_list.append(f"{curr_name}({curr_code})")
+                    except Exception:
+                        failed_list.append("조회오류")
 
-                ratio = min(1.0, done_cnt / max(1, total_n))
-                prog_bar.progress(0.05 + ratio * 0.95)
-                label_tail = f" — 최근 완료: **{curr_name}**(`{curr_code}`)" if curr_name else ""
-                step_txt.markdown(
-                    f"2/3 단계: **종목별 RS & 4단계 분석 중...** (`{done_cnt} / {total_n}` 완료, {ratio * 100:.0f}%){label_tail}"
+                    ratio = min(1.0, done_cnt / max(1, total_unique))
+                    prog_bar.progress(0.05 + ratio * 0.55)
+                    label_tail = f" — 최근 완료: **{curr_name}**(`{curr_code}`)" if curr_name else ""
+                    step_txt.markdown(
+                        f"2/3 단계: **종목별 RS & 4단계 분석 중...** (`{done_cnt} / {total_unique}` 완료, {ratio * 100:.0f}%){label_tail}"
+                    )
+
+        pdf_bundles_by_sheet: dict[str, dict] = {}
+        mode_prefix = "투자자별 매수상위" if mode == "매수상위" else "투자자별 순매수상위"
+        num_sheets = len(SHEET_ORDER_ALL)
+
+        for s_idx, sheet_label in enumerate(SHEET_ORDER_ALL):
+            s_stocks = sheet_targets.get(sheet_label, [])
+            s_items = [analyzed_by_code[c] for c, _, _ in s_stocks if c in analyzed_by_code]
+            s_pdf_name = _build_investor_pdf_filename(mode, sheet_label, today_str)
+            s_header = f"{mode_prefix} ({sheet_label} 기준)"
+
+            step_txt.markdown(
+                f"3/3 단계: **PDF 생성 중 ({s_idx + 1}/{num_sheets})** — `{sheet_label}` (`{s_pdf_name}`, {len(s_items)}개 종목)"
+            )
+            s_serializable = _to_pdf_serializable_items(s_items)
+            s_pdf_bytes = (
+                _generate_pdf_bytes(
+                    s_serializable,
+                    run_date_str=run_date_str,
+                    timeframe=timeframe,
+                    report_header_title=s_header,
                 )
+                if s_serializable
+                else b""
+            )
+            pdf_bundles_by_sheet[sheet_label] = {
+                "pdf_bytes": s_pdf_bytes,
+                "pdf_filename": s_pdf_name,
+                "item_count": len(s_items),
+            }
+            prog_bar.progress(0.60 + ((s_idx + 1) / num_sheets) * 0.40)
 
-        ordered_items = [results_by_idx[i] for i in sorted(results_by_idx.keys())]
+        selected_stocks = sheet_targets.get(selected_sort_investor, [])
+        selected_rs_items = [analyzed_by_code[c] for c, _, _ in selected_stocks if c in analyzed_by_code]
+
         status_box.update(
-            label=f"✅ 13_RS 기준 {timeframe} 차트 분석 완료 ({len(ordered_items)}/{total_n}개 종목)",
+            label=f"✅ 금융투자 → 합계 전체 {timeframe} 차트 및 6개 PDF 생성 완료 ({len(analyzed_by_code)}/{total_unique}개 고유 종목)",
             state="complete",
             expanded=False,
         )
 
-    return ordered_items, failed_list
+    return selected_rs_items, failed_list, pdf_bundles_by_sheet
 
 
 def render():
@@ -1863,16 +1941,12 @@ def render():
         if mode == "매수상위"
         else f"투자자별 순매수상위_{today_str}.xlsx"
     )
-    pdf_filename = (
-        f"투자자별 매수상위_{sort_investor}_{today_str}.pdf"
-        if mode == "매수상위"
-        else f"투자자별 순매수상위_{sort_investor}_{today_str}.pdf"
-    )
+    selected_pdf_filename = _build_investor_pdf_filename(mode, sort_investor, today_str)
 
     st.caption(
         f"집계 기준: **{mode}** ({col_name_used}) | "
         f"화면 정렬: **{sort_investor} · {sort_metric} 오름차순(1위→)** | "
-        f"엑셀 시트: **금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계** | "
+        f"엑셀/PDF 일괄 대상: **금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계** | "
         f"출력 갯수: **상위 {display_limit:,}개**"
     )
 
@@ -2043,7 +2117,7 @@ def render():
     )
 
     # ==========================================================================
-    # 하단: 버튼 클릭 시에만 작동하는 13_RS.py 기준 차트 및 PDF 생성/다운로드
+    # 하단: 버튼 클릭 시 금융투자 → 합계 전체 PDF 일괄 생성 및 차트 표시
     # ==========================================================================
     st.markdown("---")
     st.markdown(f"### 📈 화면 결과 기업 상대강도(Mansfield RS) & 4단계 차트 ({len(sliced_result_df):,}개 종목)")
@@ -2055,11 +2129,14 @@ def render():
         c_mkt = market_map.get(c_code, "KRX")
         target_stocks.append((c_code, c_name, c_mkt))
 
+    files_sig = tuple(sorted((k, len(v)) for k, v in stored_files.items()))
     current_sig = (
         mode,
         sort_investor,
         sort_metric,
+        display_limit,
         run_date_str,
+        files_sig,
         tuple(target_stocks),
     )
 
@@ -2075,66 +2152,30 @@ def render():
     with col_gen_btn:
         st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
         generate_clicked = st.button(
-            "🚀 차트 및 PDF 생성",
+            "🚀 차트 및 PDF 일괄 생성",
             use_container_width=True,
             type="primary",
             key="generate_top_buys_rs_bundle_btn",
         )
 
     if generate_clicked:
-        rs_items, failed_rs = _build_rs_chart_items(target_stocks, timeframe=chart_timeframe)
-        report_header_title = (
-            f"투자자별 매수상위 ({sort_investor} 기준)"
-            if mode == "매수상위"
-            else f"투자자별 순매수상위 ({sort_investor} 기준)"
-        )
-        serializable_for_pdf = [
-            {
-                "timeframe": it["timeframe"],
-                "ma_label": it["ma_label"],
-                "code": it["code"],
-                "name": it["name"],
-                "market": it["market"],
-                "benchmark": it["benchmark"],
-                "fnguide_url": it["fnguide_url"],
-                "google_url": it["google_url"],
-                "stage": it["stage"],
-                "stage_order": it["stage_order"],
-                "curr_price": it["curr_price"],
-                "curr_ma": it["curr_ma"],
-                "curr_rs": it["curr_rs"],
-                "dist_pct": it["dist_pct"],
-                "is_breakout": it["is_breakout"],
-                "latest_breakout_date_str": it.get("latest_breakout_date_str"),
-                "latest_breakout_price": it.get("latest_breakout_price"),
-                "vol_ratio_4p": it["vol_ratio_4p"],
-                "dates": [d.strftime("%Y-%m-%d") for d in it["series_close"].index],
-                "closes": it["series_close"].tolist(),
-                "vols": it["series_vol"].tolist(),
-                "vol_ma4": [float(v) if pd.notna(v) else 0.0 for v in it["series_vol_ma4"].tolist()],
-                "ma": it["series_ma"].tolist(),
-                "stages": it["stage_series"].tolist(),
-                "rs": [float(v) if pd.notna(v) else 0.0 for v in it["rs"].tolist()],
-            }
-            for it in rs_items
-        ]
-        pdf_bytes = (
-            _build_pdf_with_progress(
-                items_serializable=serializable_for_pdf,
-                run_date_str=run_date_str,
-                timeframe=chart_timeframe,
-                report_header_title=report_header_title,
-                pdf_filename=pdf_filename,
-            )
-            if serializable_for_pdf
-            else b""
+        rs_items, failed_rs, pdf_bundles_by_sheet = _build_all_sheets_rs_and_pdfs(
+            investor_dfs=investor_dfs,
+            base_info_df=base_info_df,
+            all_stocks_df=all_stocks_df,
+            mode=mode,
+            sort_metric=sort_metric,
+            display_limit=display_limit,
+            selected_sort_investor=sort_investor,
+            timeframe=chart_timeframe,
+            run_date_str=run_date_str,
+            today_str=today_str,
         )
         st.session_state["top_buys_generated_bundle"] = {
             "sig": (*current_sig, chart_timeframe),
             "rs_items": rs_items,
             "failed_rs": failed_rs,
-            "pdf_bytes": pdf_bytes,
-            "pdf_filename": pdf_filename,
+            "pdf_bundles_by_sheet": pdf_bundles_by_sheet,
         }
 
     bundle = st.session_state.get("top_buys_generated_bundle")
@@ -2147,18 +2188,55 @@ def render():
         with col_pdf_box:
             st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
             st.button(
-                f"📥 PDF 다운로드 ({pdf_filename})",
+                f"📥 PDF 다운로드 ({selected_pdf_filename})",
                 disabled=True,
                 use_container_width=True,
                 key="download_top_buys_rs_pdf_disabled",
             )
-        st.info("상위 조건과 주기를 확인한 뒤 **'🚀 차트 및 PDF 생성'** 버튼을 누르면 차트 분석과 PDF가 생성됩니다.")
+        st.info(
+            "상위 조건과 주기를 확인한 뒤 **'🚀 차트 및 PDF 일괄 생성'** 버튼을 누르면 "
+            "**금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계** PDF가 한꺼번에 생성됩니다."
+        )
         return
 
     rs_items: list[dict] = bundle.get("rs_items", [])
     failed_rs: list[str] = bundle.get("failed_rs", [])
-    pdf_bytes: bytes = bundle.get("pdf_bytes", b"")
-    saved_pdf_filename: str = bundle.get("pdf_filename", pdf_filename)
+    pdf_bundles_by_sheet: dict[str, dict] = bundle.get("pdf_bundles_by_sheet", {})
+    active_sheet_pdf = pdf_bundles_by_sheet.get(sort_investor, {})
+    saved_pdf_bytes: bytes = active_sheet_pdf.get("pdf_bytes", b"")
+    saved_pdf_filename: str = active_sheet_pdf.get("pdf_filename", selected_pdf_filename)
+
+    with col_pdf_box:
+        st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
+        st.download_button(
+            label=f"📥 현재({sort_investor}) PDF ({saved_pdf_filename})",
+            data=saved_pdf_bytes,
+            file_name=saved_pdf_filename,
+            mime="application/pdf",
+            use_container_width=True,
+            type="primary",
+            disabled=not bool(saved_pdf_bytes),
+            key=f"download_top_buys_rs_pdf_{mode}_{sort_investor}_{chart_timeframe}",
+        )
+
+    if pdf_bundles_by_sheet:
+        st.markdown("#### 📑 일괄 생성된 PDF 다운로드 (금융투자 → 투신 → 사모 → 연기금 → 외국인 → 합계)")
+        dl_cols = st.columns(3)
+        for s_idx, sheet_label in enumerate(SHEET_ORDER_ALL):
+            p_info = pdf_bundles_by_sheet.get(sheet_label, {})
+            p_bytes = p_info.get("pdf_bytes", b"")
+            p_fname = p_info.get("pdf_filename", _build_investor_pdf_filename(mode, sheet_label, today_str))
+            p_cnt = p_info.get("item_count", 0)
+            with dl_cols[s_idx % 3]:
+                st.download_button(
+                    label=f"📥 {sheet_label} ({p_cnt}종목) · {p_fname}",
+                    data=p_bytes,
+                    file_name=p_fname,
+                    mime="application/pdf",
+                    use_container_width=True,
+                    disabled=not bool(p_bytes),
+                    key=f"batch_pdf_dl_{mode}_{sheet_label}_{chart_timeframe}",
+                )
 
     if failed_rs:
         st.warning(
@@ -2169,18 +2247,6 @@ def render():
     if not rs_items:
         st.info("차트를 표시할 수 있는 유효한 주가 데이터가 없습니다.")
         return
-
-    with col_pdf_box:
-        st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
-        st.download_button(
-            label=f"📥 PDF 다운로드 ({saved_pdf_filename} · {len(rs_items):,}개 기업)",
-            data=pdf_bytes,
-            file_name=saved_pdf_filename,
-            mime="application/pdf",
-            use_container_width=True,
-            type="primary",
-            key=f"download_top_buys_rs_pdf_{mode}_{sort_investor}_{chart_timeframe}",
-        )
 
     for i in range(0, len(rs_items), 2):
         cols = st.columns(2)
