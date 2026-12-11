@@ -4,6 +4,7 @@ import urllib.parse
 from datetime import datetime
 import matplotlib.font_manager as fm
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
@@ -12,6 +13,7 @@ import yfinance as yf
 
 try:
   import plotly.graph_objects as go
+  from plotly.subplots import make_subplots
 
   HAS_PLOTLY = True
 except ImportError:
@@ -237,7 +239,7 @@ def get_company_info(ticker):
 
 
 def fetch_price_data(symbol: str, start_date: str, end_date: str):
-  """FinanceDataReader 실패 시 yfinance로 자동 이중화 수집하는 안전 함수"""
+  """FinanceDataReader 실패 시 yfinance로 자동 이중화 수집하는 안전 함수 (Close, Volume 반환)"""
   clean_code = str(symbol or '').strip().upper()
   is_index = clean_code in {'KS11', 'KQ11', '^KS11', '^KQ11'}
 
@@ -246,14 +248,23 @@ def fetch_price_data(symbol: str, start_date: str, end_date: str):
   elif clean_code == '^KQ11':
     clean_code = 'KQ11'
 
+  # 1차 시도: FinanceDataReader
   try:
     df = fdr.DataReader(clean_code, start_date, end_date)
     if isinstance(df, pd.DataFrame) and not df.empty and 'Close' in df.columns:
       df.index = pd.to_datetime(df.index)
-      return df[['Close']].dropna()
+      out = pd.DataFrame({'Close': pd.to_numeric(df['Close'], errors='coerce')})
+      if 'Volume' in df.columns:
+        out['Volume'] = pd.to_numeric(df['Volume'], errors='coerce').fillna(0.0)
+      else:
+        out['Volume'] = 0.0
+      out = out.dropna(subset=['Close'])
+      if not out.empty:
+        return out
   except Exception:
     pass
 
+  # 2차 시도: yfinance 우회 수집
   yf_candidates = []
   if is_index:
     yf_candidates = ['^KS11'] if clean_code == 'KS11' else ['^KQ11']
@@ -272,14 +283,70 @@ def fetch_price_data(symbol: str, start_date: str, end_date: str):
         df.columns = df.columns.get_level_values(0)
 
       if 'Close' in df.columns:
-        df = df[['Close']].dropna()
         df.index = pd.to_datetime(df.index)
-        if not df.empty:
-          return df
+        out = pd.DataFrame({'Close': pd.to_numeric(df['Close'], errors='coerce')})
+        if 'Volume' in df.columns:
+          out['Volume'] = pd.to_numeric(df['Volume'], errors='coerce').fillna(0.0)
+        else:
+          out['Volume'] = 0.0
+        out = out.dropna(subset=['Close'])
+        if not out.empty:
+          return out
     except Exception:
       continue
 
-  return pd.DataFrame()
+  return pd.DataFrame(columns=['Close', 'Volume'])
+
+
+def _compute_vol_ratio_vs_4w(vol_series: pd.Series, target_date: pd.Timestamp) -> float:
+  """해당일 거래량이 직전 4주 평균 거래량 대비 몇 배인지 계산 (일봉 기준 직전 20거래일)"""
+  if vol_series is None or vol_series.empty or target_date not in vol_series.index:
+    return 0.0
+  s = pd.to_numeric(vol_series, errors='coerce').fillna(0.0)
+  pos = s.index.get_loc(target_date)
+  if isinstance(pos, slice):
+    pos = pos.stop - 1
+  if isinstance(pos, (np.ndarray, list)):
+    pos = int(pos[-1])
+  if pos <= 0:
+    return 0.0
+  curr_vol = float(s.iloc[pos])
+  # 최근 4주(영업일 기준 약 20거래일, 데이터 부족 시 가용 직전 구간 전체)
+  lookback = min(20, pos)
+  prior_slice = s.iloc[pos - lookback : pos]
+  avg_prior = float(prior_slice.mean()) if not prior_slice.empty else 0.0
+  if avg_prior <= 0:
+    return 0.0
+  return curr_vol / avg_prior
+
+
+def _detect_breakouts_13rs(price_s: pd.Series, vol_s: pd.Series, ma_win: int = 150, ma_min: int = 30, vol_mult: float = 2.0):
+  """13_RS.py 참고: 이평선 상향 돌파 + 직전 4주(20일) 평균 거래량 대비 vol_mult배 이상 돌파 지점 탐지"""
+  ma_s = price_s.rolling(window=ma_win, min_periods=ma_min).mean()
+  brk_dates = []
+  brk_prices = []
+  brk_ratios = []
+
+  for pos in range(1, len(price_s)):
+    c_prev = float(price_s.iloc[pos - 1])
+    c_curr = float(price_s.iloc[pos])
+    m_prev = float(ma_s.iloc[pos - 1]) if pd.notna(ma_s.iloc[pos - 1]) else np.nan
+    m_curr = float(ma_s.iloc[pos]) if pd.notna(ma_s.iloc[pos]) else np.nan
+
+    if not (np.isfinite(m_prev) and np.isfinite(m_curr)):
+      continue
+    crossed_up = (c_prev <= m_prev) and (c_curr >= m_curr)
+    if not crossed_up:
+      continue
+
+    dt_curr = pd.Timestamp(price_s.index[pos])
+    ratio = _compute_vol_ratio_vs_4w(vol_s, dt_curr)
+    if ratio >= vol_mult:
+      brk_dates.append(dt_curr)
+      brk_prices.append(c_curr)
+      brk_ratios.append(ratio)
+
+  return ma_s, pd.DatetimeIndex(brk_dates), brk_prices, brk_ratios
 
 
 # ==============================================================================
@@ -292,13 +359,13 @@ def create_excel_report(table_data, ticker, company_name):
     ws = wb.active
     ws.title = '급등락 뉴스'
 
-    headers = ['날짜', '증감율', '네이버 뉴스']
+    headers = ['날짜', '증감율', '네이버 뉴스', '거래량(4주평균비)']
     for col, header in enumerate(headers, 1):
       cell = ws.cell(row=1, column=col, value=header)
       cell.font = Font(bold=True)
 
     for r_idx, row_data in enumerate(table_data, 2):
-      date_str, change, url = row_data
+      date_str, change, url, vol_ratio_str = row_data
       change_text = (
           f'상승 {change:.2f}%' if change > 0 else f'하락 {abs(change):.2f}%'
       )
@@ -310,17 +377,23 @@ def create_excel_report(table_data, ticker, company_name):
       link_cell.hyperlink = url
       link_cell.font = Font(color='0000FF', underline='single')
 
+      ws.cell(row=r_idx, column=4, value=vol_ratio_str)
+
     ws.column_dimensions['A'].width = 15
-    ws.column_dimensions['B'].width = 15
+    ws.column_dimensions['B'].width = 16
     ws.column_dimensions['C'].width = 25
+    ws.column_dimensions['D'].width = 20
 
     wb.save(output)
     output.seek(0)
   else:
-    df_export = pd.DataFrame(table_data, columns=['날짜', '증감율', 'URL'])
-    df_export['증감율'] = df_export['증감율'].apply(
+    df_export = pd.DataFrame(
+        table_data, columns=['날짜', '변동률_raw', 'URL', '거래량(4주평균비)']
+    )
+    df_export['증감율'] = df_export['변동률_raw'].apply(
         lambda x: f'상승 {x:.2f}%' if x > 0 else f'하락 {abs(x):.2f}%'
     )
+    df_export = df_export[['날짜', '증감율', 'URL', '거래량(4주평균비)']]
     with pd.ExcelWriter(output) as writer:
       df_export.to_excel(writer, index=False, sheet_name='급등락 뉴스')
     output.seek(0)
@@ -340,7 +413,17 @@ def _render_clickable_spike_chart(
     threshold: float,
     kw_to_use: str,
 ):
-  """급등/급락 포인트를 클릭하면 해당일 네이버 뉴스 링크가 바로 작동하는 차트 렌더링"""
+  """급등/급락 포인트를 클릭하면 해당일 네이버 뉴스 링크가 매번 선명하게 갱신·표시되는 차트"""
+  close_s = pd.to_numeric(stock_data['Close'], errors='coerce').dropna()
+  vol_s = (
+      pd.to_numeric(stock_data['Volume'], errors='coerce').reindex(close_s.index).fillna(0.0)
+      if 'Volume' in stock_data.columns
+      else pd.Series(0.0, index=close_s.index)
+  )
+  ma_s, brk_dates, brk_prices, brk_ratios = _detect_breakouts_13rs(
+      close_s, vol_s, ma_win=150, ma_min=30, vol_mult=2.0
+  )
+
   if not HAS_PLOTLY:
     fig, ax1 = plt.subplots(figsize=(10, 4.5))
     if not index_data.empty:
@@ -349,11 +432,15 @@ def _render_clickable_spike_chart(
       ax1.set_ylabel(f'{index_name} 종가', color='black')
     ax2 = ax1.twinx() if not index_data.empty else ax1
     ax2.plot(stock_data.index, stock_data['Close'], label=company_name, color='#1f77b4', linewidth=1.2)
+    if not ma_s.dropna().empty:
+      ax2.plot(ma_s.index, ma_s, label='150일선', color='#f97316', linestyle='--', linewidth=1.2)
     ax2.set_ylabel(f'{company_name} 종가', color='#1f77b4')
     if len(up_days) > 0:
       ax2.scatter(up_days, stock_data.loc[up_days]['Close'], color='red', s=45, label=f'급등 (≥+{threshold}%)', zorder=5)
     if len(down_days) > 0:
       ax2.scatter(down_days, stock_data.loc[down_days]['Close'], color='blue', s=45, label=f'급락 (≤-{threshold}%)', zorder=5)
+    if len(brk_dates) > 0:
+      ax2.scatter(brk_dates, brk_prices, marker='^', color='#facc15', edgecolors='#0f172a', s=80, label='돌파 (150MA+거래량≥2배)', zorder=6)
     plt.title(f'{company_name} ({ticker}) vs {index_name} ({start_year} ~ {end_year})', fontsize=12)
     if not index_data.empty:
       lines1, labels1 = ax1.get_legend_handles_labels()
@@ -365,8 +452,6 @@ def _render_clickable_spike_chart(
     st.pyplot(fig)
     return
 
-  from plotly.subplots import make_subplots
-
   has_idx = isinstance(index_data, pd.DataFrame) and not index_data.empty and 'Close' in index_data.columns
   fig = make_subplots(specs=[[{'secondary_y': has_idx}]])
 
@@ -377,7 +462,7 @@ def _render_clickable_spike_chart(
             y=index_data['Close'],
             name=index_name,
             mode='lines',
-            line=dict(color='rgba(100, 116, 139, 0.75)', width=1.6),
+            line=dict(color='rgba(148, 163, 184, 0.75)', width=1.6),
             hovertemplate=f'{index_name}: %{{y:,.0f}}<br>날짜: %{{x|%Y-%m-%d}}<extra></extra>',
         ),
         secondary_y=False,
@@ -385,33 +470,74 @@ def _render_clickable_spike_chart(
 
   fig.add_trace(
       go.Scatter(
-          x=stock_data.index,
-          y=stock_data['Close'],
+          x=close_s.index,
+          y=close_s,
           name=company_name,
           mode='lines',
-          line=dict(color='#2563eb', width=2.0),
+          line=dict(color='#38bdf8', width=2.0),
           hovertemplate=f'{company_name} 종가: %{{y:,.0f}}원<br>날짜: %{{x|%Y-%m-%d}}<extra></extra>',
       ),
       secondary_y=has_idx,
   )
 
+  if not ma_s.dropna().empty:
+    fig.add_trace(
+        go.Scatter(
+            x=ma_s.index,
+            y=ma_s,
+            name='150일선 (13_RS 기준)',
+            mode='lines',
+            line=dict(color='#f97316', width=1.6, dash='dash'),
+            hovertemplate='날짜: %{x|%Y-%m-%d}<br>150일선: %{y:,.0f}원<extra></extra>',
+        ),
+        secondary_y=has_idx,
+    )
+
+  if len(brk_dates) > 0:
+    brk_strs = [d.strftime('%Y-%m-%d') for d in brk_dates]
+    brk_ratio_txts = [f'{r:.1f}배' for r in brk_ratios]
+    fig.add_trace(
+        go.Scatter(
+            x=brk_dates,
+            y=brk_prices,
+            name='돌파 (150MA 돌파 & 거래량≥2.0배)',
+            mode='markers',
+            marker=dict(
+                symbol='triangle-up',
+                size=13,
+                color='#facc15',
+                line=dict(color='#0f172a', width=1.3),
+            ),
+            customdata=list(zip(brk_strs, brk_ratio_txts)),
+            hovertemplate=(
+                '<b>⚡ 돌파 (13_RS 기준)</b><br>'
+                '날짜: %{customdata[0]}<br>'
+                '종가: %{y:,.0f}원<br>'
+                '거래량(4주평균비): %{customdata[1]}<extra></extra>'
+            ),
+        ),
+        secondary_y=has_idx,
+    )
+
   if len(up_days) > 0:
     up_df = stock_data.loc[up_days]
     up_dates_str = [d.strftime('%Y-%m-%d') for d in up_days]
     up_rets = [float(r * 100) for r in up_df['Return']]
+    up_ratios = [f'{_compute_vol_ratio_vs_4w(vol_s, d):.1f}배' for d in up_days]
     up_urls = [create_naver_news_url(kw_to_use, d) for d in up_days]
     fig.add_trace(
         go.Scatter(
             x=up_days,
             y=up_df['Close'],
-            name=f'급등 (≥+{threshold}%) — 클릭 시 뉴스 열기',
+            name=f'급등 (≥+{threshold}%) — 클릭 시 뉴스 이동',
             mode='markers',
-            marker=dict(color='#ef4444', size=10, line=dict(color='#ffffff', width=1.2)),
-            customdata=list(zip(up_dates_str, up_rets, up_urls)),
+            marker=dict(color='#ef4444', size=11, line=dict(color='#ffffff', width=1.4)),
+            customdata=list(zip(up_dates_str, up_rets, up_urls, up_ratios)),
             hovertemplate=(
                 '<b>🔺 급등일 (클릭하여 뉴스 이동)</b><br>'
                 '날짜: %{customdata[0]}<br>'
-                '종가: %{y:,.0f}원 (%{customdata[1]:+.2f}%)<extra></extra>'
+                '종가: %{y:,.0f}원 (%{customdata[1]:+.2f}%)<br>'
+                '거래량(4주평균비): %{customdata[3]}<extra></extra>'
             ),
         ),
         secondary_y=has_idx,
@@ -421,38 +547,60 @@ def _render_clickable_spike_chart(
     down_df = stock_data.loc[down_days]
     down_dates_str = [d.strftime('%Y-%m-%d') for d in down_days]
     down_rets = [float(r * 100) for r in down_df['Return']]
+    down_ratios = [f'{_compute_vol_ratio_vs_4w(vol_s, d):.1f}배' for d in down_days]
     down_urls = [create_naver_news_url(kw_to_use, d) for d in down_days]
     fig.add_trace(
         go.Scatter(
             x=down_days,
             y=down_df['Close'],
-            name=f'급락 (≤-{threshold}%) — 클릭 시 뉴스 열기',
+            name=f'급락 (≤-{threshold}%) — 클릭 시 뉴스 이동',
             mode='markers',
-            marker=dict(color='#3b82f6', size=10, line=dict(color='#ffffff', width=1.2)),
-            customdata=list(zip(down_dates_str, down_rets, down_urls)),
+            marker=dict(color='#3b82f6', size=11, line=dict(color='#ffffff', width=1.4)),
+            customdata=list(zip(down_dates_str, down_rets, down_urls, down_ratios)),
             hovertemplate=(
                 '<b>🔹 급락일 (클릭하여 뉴스 이동)</b><br>'
                 '날짜: %{customdata[0]}<br>'
-                '종가: %{y:,.0f}원 (%{customdata[1]:+.2f}%)<extra></extra>'
+                '종가: %{y:,.0f}원 (%{customdata[1]:+.2f}%)<br>'
+                '거래량(4주평균비): %{customdata[3]}<extra></extra>'
             ),
         ),
         secondary_y=has_idx,
     )
 
-  fig.update_layout(
-      title=f'{company_name} ({ticker}) vs {index_name} ({start_year} ~ {end_year})',
-      height=460,
-      hovermode='closest',
-      legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='left', x=0),
-      margin=dict(l=40, r=40, t=65, b=40),
+  brk_summary = (
+      f' | 최근 돌파일: {brk_dates[-1].strftime("%Y-%m-%d")} ({brk_ratios[-1]:.1f}배)'
+      if len(brk_dates) > 0
+      else ' | 기간 내 돌파 미발생'
   )
-  if has_idx:
-    fig.update_yaxes(title_text=f'{index_name} 종가', secondary_y=False)
-    fig.update_yaxes(title_text=f'{company_name} 종가 (원)', secondary_y=True)
-  else:
-    fig.update_yaxes(title_text=f'{company_name} 종가 (원)', secondary_y=False)
 
-  st.caption('💡 차트의 빨간색(급등) 또는 파란색(급락) 점을 클릭하면 해당 날짜의 네이버 뉴스 링크가 아래에 바로 활성화됩니다.')
+  fig.update_layout(
+      title=dict(
+          text=f'<b>{company_name} ({ticker})</b> vs {index_name} ({start_year} ~ {end_year}){brk_summary}',
+          font=dict(color='#f8fafc', size=14),
+      ),
+      paper_bgcolor='#0f172a',
+      plot_bgcolor='#0f172a',
+      font=dict(color='#e2e8f0'),
+      height=470,
+      hovermode='closest',
+      legend=dict(
+          orientation='h',
+          yanchor='bottom',
+          y=1.02,
+          xanchor='left',
+          x=0,
+          font=dict(color='#f8fafc', size=11),
+      ),
+      margin=dict(l=45, r=45, t=72, b=40),
+  )
+  fig.update_xaxes(showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#cbd5e1'))
+  if has_idx:
+    fig.update_yaxes(title_text=f'{index_name} 종가', secondary_y=False, showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#cbd5e1'))
+    fig.update_yaxes(title_text=f'{company_name} 종가 (원)', secondary_y=True, showgrid=False, tickfont=dict(color='#38bdf8'))
+  else:
+    fig.update_yaxes(title_text=f'{company_name} 종가 (원)', secondary_y=False, showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#38bdf8'))
+
+  st.caption('💡 차트의 빨간색(급등) 또는 파란색(급락) 점을 클릭할 때마다 아래 선택 카드가 갱신되며, 노란색 삼각형(▲)은 13_RS 기준 돌파 지점입니다.')
 
   chart_key = f'spike_chart_{ticker}_{start_year}_{end_year}_{threshold}'
   try:
@@ -478,30 +626,101 @@ def _render_clickable_spike_chart(
     pt_x = pt.get('x') if isinstance(pt, dict) else getattr(pt, 'x', None)
     pt_custom = pt.get('customdata') if isinstance(pt, dict) else getattr(pt, 'customdata', None)
 
-    if isinstance(pt_custom, (list, tuple)) and len(pt_custom) >= 3:
+    if isinstance(pt_custom, (list, tuple)) and len(pt_custom) >= 4:
+      d_str, ret_val, news_url, vol_r_str = (
+          pt_custom[0],
+          float(pt_custom[1]),
+          str(pt_custom[2]),
+          str(pt_custom[3]),
+      )
+    elif isinstance(pt_custom, (list, tuple)) and len(pt_custom) >= 3:
       d_str, ret_val, news_url = pt_custom[0], float(pt_custom[1]), str(pt_custom[2])
+      ts_tmp = pd.to_datetime(d_str)
+      vol_r_str = f'{_compute_vol_ratio_vs_4w(vol_s, ts_tmp):.1f}배'
     elif pt_x:
       ts = pd.to_datetime(pt_x)
       d_str = ts.strftime('%Y-%m-%d')
-      ret_val = float(stock_data.loc[ts]['Return'] * 100) if ts in stock_data.index and pd.notna(stock_data.loc[ts]['Return']) else 0.0
+      ret_val = (
+          float(stock_data.loc[ts]['Return'] * 100)
+          if ts in stock_data.index and pd.notna(stock_data.loc[ts]['Return'])
+          else 0.0
+      )
+      vol_r_str = f'{_compute_vol_ratio_vs_4w(vol_s, ts):.1f}배'
       news_url = create_naver_news_url(kw_to_use, ts)
     else:
       return
 
-    badge = '🔺 급등' if ret_val >= 0 else '🔹 급락'
-    st.success(
-        f'**{badge} 선택일: {d_str}** ({ret_val:+.2f}%) — '
-        f'[📰 {d_str} 네이버 뉴스 바로 열기 ↗]({news_url})'
+    click_seq = int(st.session_state.get('spike_click_seq', 0)) + 1
+    st.session_state['spike_click_seq'] = click_seq
+    st.session_state['last_clicked_spike'] = {
+        'seq': click_seq,
+        'date': d_str,
+        'ret': ret_val,
+        'vol_ratio': vol_r_str,
+        'url': news_url,
+    }
+
+  last_spike = st.session_state.get('last_clicked_spike')
+  if isinstance(last_spike, dict) and last_spike.get('date'):
+    d_str = last_spike['date']
+    ret_val = float(last_spike.get('ret', 0.0))
+    vol_r_str = str(last_spike.get('vol_ratio', '0.0배'))
+    news_url = str(last_spike.get('url', ''))
+    seq_num = int(last_spike.get('seq', 1))
+
+    is_up = ret_val >= 0
+    badge_txt = '🔺 급등일 선택' if is_up else '🔹 급락일 선택'
+    accent_color = '#f87171' if is_up else '#60a5fa'
+    border_color = '#ef4444' if is_up else '#3b82f6'
+
+    st.markdown(
+        f"""
+        <div style="
+            background-color:#111827;
+            border:2px solid {border_color};
+            border-radius:10px;
+            padding:12px 16px;
+            margin-top:6px;
+            margin-bottom:8px;
+            display:flex;
+            justify-content:space-between;
+            align-items:center;
+            flex-wrap:wrap;
+            gap:10px;
+        ">
+            <div style="color:#f9fafb;font-size:14px;line-height:1.5;">
+                <span style="color:{accent_color};font-weight:800;">[{badge_txt} #{seq_num}]</span>
+                <b>{d_str}</b> &nbsp;|&nbsp;
+                변동률: <b style="color:{accent_color};">{ret_val:+.2f}%</b> &nbsp;|&nbsp;
+                거래량(4주평균비): <b style="color:#facc15;">{vol_r_str}</b>
+            </div>
+            <a href="{news_url}" target="_blank" rel="noopener noreferrer" style="
+                background-color:#2563eb;
+                color:#ffffff;
+                padding:6px 14px;
+                border-radius:7px;
+                font-size:13px;
+                font-weight:700;
+                text-decoration:none;
+                border:1px solid #93c5fd;
+            ">📰 {d_str} 네이버 뉴스 열기 ↗</a>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
+
     safe_url = news_url.replace("'", "%27")
     st.components.v1.html(
         f"""
         <script>
           (function() {{
             const targetUrl = '{safe_url}';
-            if (window.__lastOpenedSpikeUrl !== targetUrl) {{
-              window.__lastOpenedSpikeUrl = targetUrl;
-              window.open(targetUrl, '_blank', 'noopener,noreferrer');
+            const seqToken = '{seq_num}_{d_str}';
+            if (window.__lastOpenedSpikeToken !== seqToken) {{
+              window.__lastOpenedSpikeToken = seqToken;
+              try {{
+                window.open(targetUrl, '_blank', 'noopener,noreferrer');
+              }} catch (e) {{}}
             }}
           }})();
         </script>
@@ -519,7 +738,7 @@ def render():
   st.title('📈 개별 종목 vs 시장지수 가격 분석 & 급등락 뉴스')
   st.markdown(
       '개별 종목과 지수(KOSPI/KOSDAQ)의 수익률을 비교하고, 설정한 기준 이상으로'
-      ' **급등락한 날짜의 네이버 뉴스**를 빠르게 조회합니다.'
+      ' **급등락한 날짜의 네이버 뉴스**와 **4주 평균 대비 거래량 배수**를 조회합니다.'
   )
 
   st.subheader('📌 분석 조건 설정')
@@ -567,6 +786,7 @@ def render():
 
   if st.button('🚀 가격 분석 실행', type='primary', use_container_width=True):
     st.session_state['price_analysis_active'] = True
+    st.session_state['last_clicked_spike'] = None
     st.session_state['price_analysis_params'] = {
         'company_input': company_input,
         'start_year': int(start_year),
@@ -634,12 +854,17 @@ def render():
 
   stock_data = stock_data.copy()
   stock_data['Return'] = stock_data['Close'].pct_change()
+  vol_series = (
+      pd.to_numeric(stock_data['Volume'], errors='coerce').fillna(0.0)
+      if 'Volume' in stock_data.columns
+      else pd.Series(0.0, index=stock_data.index)
+  )
 
   up_days = stock_data[stock_data['Return'] >= threshold / 100].index
   down_days = stock_data[stock_data['Return'] <= -threshold / 100].index
 
   st.markdown('---')
-  st.subheader('📊 주가 & 지수 추이 및 급등락 포인트')
+  st.subheader('📊 주가 & 지수 추이 · 돌파(13_RS) · 급등락 포인트')
 
   kw_to_use = search_keyword if search_keyword else company_name
   _render_clickable_spike_chart(
@@ -659,9 +884,16 @@ def render():
   table_data = []
   for date in list(up_days) + list(down_days):
     try:
-      daily_change = stock_data.loc[date]['Return'] * 100
-      url = create_naver_news_url(kw_to_use, date)
-      table_data.append([date.strftime('%Y-%m-%d'), daily_change, url])
+      daily_change = float(stock_data.loc[date]['Return']) * 100
+      url = create_naver_news_url(kw_to_use, pd.Timestamp(date))
+      vol_ratio_val = _compute_vol_ratio_vs_4w(vol_series, pd.Timestamp(date))
+      vol_ratio_str = f'{vol_ratio_val:.1f}배'
+      table_data.append([
+          pd.Timestamp(date).strftime('%Y-%m-%d'),
+          daily_change,
+          url,
+          vol_ratio_str,
+      ])
     except Exception:
       continue
 
@@ -677,7 +909,9 @@ def render():
     )
     return
 
-  df = pd.DataFrame(table_data, columns=['날짜', '변동률_raw', '네이버 뉴스'])
+  df = pd.DataFrame(
+      table_data, columns=['날짜', '변동률_raw', '네이버 뉴스', '거래량(4주평균비)']
+  )
   df = df.sort_values(by='날짜', ascending=False)
   df['증감율'] = df['변동률_raw'].apply(
       lambda x: f'🔺 상승 {x:.2f}%' if x > 0 else f'🔹 하락 {abs(x):.2f}%'
@@ -698,7 +932,7 @@ def render():
 
   st.write('')
 
-  show_df = df[['날짜', '증감율', '네이버 뉴스']].copy()
+  show_df = df[['날짜', '증감율', '네이버 뉴스', '거래량(4주평균비)']].copy()
   st.dataframe(
       show_df,
       column_config={
@@ -706,6 +940,9 @@ def render():
           '증감율': st.column_config.TextColumn('증감율', width='medium'),
           '네이버 뉴스': st.column_config.LinkColumn(
               '네이버 뉴스', display_text='해당일 뉴스 보기'
+          ),
+          '거래량(4주평균비)': st.column_config.TextColumn(
+              '거래량(4주평균비)', width='small'
           ),
       },
       hide_index=True,
