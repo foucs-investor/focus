@@ -7,7 +7,7 @@ import streamlit as st
 # ==============================================================================
 # 1. 메뉴명 정의 (자동 로더 인식용)
 # ==============================================================================
-MENU_NAME = '공시에서 물어보기'
+MENU_NAME = '공시에게 물어보기'
 MCP_SERVER_URL = 'https://mcp.finquest.space/public/mcp'
 
 
@@ -130,6 +130,15 @@ class FinQuestMCPClient:
     return {'messages': msgs}
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def _fetch_mcp_tools_cached(endpoint_url: str) -> tuple[list[dict], str | None]:
+  """페이지 진입 시에도 빠르게 사용할 수 있도록 MCP 도구 목록을 캐시 조회"""
+  client = FinQuestMCPClient(endpoint_url=endpoint_url or MCP_SERVER_URL)
+  client.initialize()
+  tools = client.list_tools()
+  return tools, client.session_id
+
+
 def _clean_search_query(question: str, company_hint: str = '') -> str:
   """검색 도구에 전달할 핵심 질의 문장을 정제"""
   q = (question or '').strip()
@@ -146,13 +155,13 @@ def _extract_keyword_query(question: str, company_hint: str = '') -> str:
   """문장형 한국어 질문에서 검색 인덱스에 걸리기 쉬운 핵심 명사 키워드만 추출"""
   q = _clean_search_query(question, company_hint)
   q = re.sub(r'[?!.,~]+', ' ', q)
-  stopwords = [
+  stopwords = {
       '어떻게', '바뀌었어', '바뀌었는지', '변했는지', '변화', '알려줘', '알려주세요',
       '설명해줘', '설명해주세요', '무엇인가요', '뭐야', '왜', '이유가', '이유를',
       '원인이', '원인을', '동안', '최근', '분기', '회사', '공시', '문장으로',
       '보고서에', '쓴', '출처', '항목과', '같이', '인용합니다', '비중이', '비중은',
       '찾아줘', '찾아주세요', '뽑아줘', '선별해줘', '이면서', '넘게', '늘어난',
-  ]
+  }
   tokens = []
   for tok in q.split():
     cleaned = re.sub(r'(이|가|은|는|을|를|의|에|에서|로|으로|와|과|도|만)$', '', tok)
@@ -210,9 +219,221 @@ def _extract_text_from_tool_result(result: dict) -> str:
       parts.append(json.dumps(result['messages'], ensure_ascii=False, indent=2))
 
   joined = '\n\n'.join(parts).strip()
-  if _is_empty_mcp_text(joined):
-    return joined if joined else '(없음)'
-  return joined
+  return joined if joined else '(없음)'
+
+
+def _get_allowed_enum(tool: dict, prop_name: str) -> list[str]:
+  """도구 입력 스키마에서 특정 프로퍼티의 허용 enum 목록을 추출"""
+  schema = tool.get('inputSchema') or {}
+  props = schema.get('properties') or {}
+  prop_def = props.get(prop_name) or {}
+  enum_vals = prop_def.get('enum')
+  if isinstance(enum_vals, list) and enum_vals:
+    return [str(v) for v in enum_vals]
+  return []
+
+
+def _parse_screening_thresholds(question: str) -> dict:
+  """질문에서 PER 상한과 영업이익 성장률 하한(%) 등 조건을 추출"""
+  q = (question or '').lower()
+  per_max = None
+  op_growth_min = None
+
+  m_per = re.search(r'per\s*(?:10|([0-9]+(?:\.[0-9]+)?))\s*배?\s*(?:이하|미만|아래)', q)
+  if m_per:
+    per_max = float(m_per.group(1) or 10.0)
+  elif 'per' in q and ('이하' in q or '미만' in q):
+    m_num = re.search(r'([0-9]+(?:\.[0-9]+)?)\s*배', q)
+    if m_num:
+      per_max = float(m_num.group(1))
+
+  m_op = re.search(
+      r'(?:영업이익|op)[^\n]{0,25}?([0-9]+(?:\.[0-9]+)?)\s*%\s*(?:이상|초과|넘게|늘어난|증가)',
+      q,
+  )
+  if m_op:
+    op_growth_min = float(m_op.group(1))
+
+  return {'per_max': per_max, 'op_growth_min': op_growth_min}
+
+
+def _extract_records_from_text(text: str) -> list[dict]:
+  """도구 응답 텍스트(JSON 또는 마크다운 표)에서 종목 레코드 리스트를 최대한 추출"""
+  records = []
+  raw = (text or '').strip()
+  if not raw or _is_empty_mcp_text(raw):
+    return records
+
+  # 1) JSON 파싱 시도
+  try:
+    parsed = json.loads(raw)
+    if isinstance(parsed, list):
+      return [r for r in parsed if isinstance(r, dict)]
+    if isinstance(parsed, dict):
+      for key in ('items', 'data', 'results', 'rows', 'stocks', 'companies', 'rankings'):
+        val = parsed.get(key)
+        if isinstance(val, list) and val and isinstance(val[0], dict):
+          return val
+  except Exception:
+    pass
+
+  # 2) 마크다운 테이블 파싱 시도
+  lines = [ln.strip() for ln in raw.splitlines() if ln.strip().startswith('|')]
+  if len(lines) >= 3:
+    headers = [h.strip() for h in lines[0].strip('|').split('|')]
+    for ln in lines[2:]:
+      if set(ln.replace('|', '').strip()) <= {'-', ':', ' '}:
+        continue
+      cells = [c.strip() for c in ln.strip('|').split('|')]
+      if len(cells) == len(headers):
+        records.append(dict(zip(headers, cells)))
+  return records
+
+
+def _to_float_safe(val) -> float | None:
+  if val is None:
+    return None
+  s = str(val).replace(',', '').replace('%', '').replace('배', '').strip()
+  if not s or s in {'-', 'N/A', 'nan', 'None', 'null'}:
+    return None
+  m = re.search(r'-?[0-9]+(?:\.[0-9]+)?', s)
+  if not m:
+    return None
+  try:
+    return float(m.group(0))
+  except Exception:
+    return None
+
+
+def _run_per_op_growth_screen(
+    client: FinQuestMCPClient,
+    tools: list[dict],
+    question: str,
+) -> tuple[str, dict, dict]:
+  """PER 조건 + 영업이익 증가율 조건을 만족하는 종목을 rank 도구 기반으로 조회·필터링"""
+  thresholds = _parse_screening_thresholds(question)
+  per_max = thresholds['per_max'] if thresholds['per_max'] is not None else 10.0
+  op_growth_min = thresholds['op_growth_min'] if thresholds['op_growth_min'] is not None else 30.0
+
+  rank_tool = next((t for t in tools if str(t.get('name')).lower() == 'rank'), None)
+  if not rank_tool:
+    return (
+        '⚠️ 이 MCP 서버에 `rank` 도구가 없습니다. 상단 도구 목록에서 랭킹/재무 도구를 확인해 주세요.',
+        {},
+        {},
+    )
+
+  allowed_by = set(_get_allowed_enum(rank_tool, 'by'))
+  per_by = 'per' if (not allowed_by or 'per' in allowed_by) else next(iter(allowed_by), 'per')
+  op_by = (
+      'op_growth'
+      if (not allowed_by or 'op_growth' in allowed_by)
+      else ('op' if 'op' in allowed_by else per_by)
+  )
+
+  schema = rank_tool.get('inputSchema') or {}
+  props = schema.get('properties') or {}
+  limit_key = next((k for k in props if k in {'limit', 'top_n', 'top', 'size', 'count'}), None)
+
+  per_args = {'by': per_by}
+  op_args = {'by': op_by}
+  if limit_key:
+    limit_type = (props.get(limit_key) or {}).get('type', 'integer')
+    lim_val = 50 if limit_type == 'integer' else '50'
+    per_args[limit_key] = lim_val
+    op_args[limit_key] = lim_val
+
+  # order/sort/asc 파라미터가 스키마에 있으면 PER는 오름차순(낮은 PER 우선), 영업이익 성장률은 내림차순 요청
+  for k, pdef in props.items():
+    if k in {'order', 'sort', 'direction'}:
+      enum_vals = pdef.get('enum') or []
+      asc_cand = next((v for v in enum_vals if 'asc' in str(v).lower()), None)
+      desc_cand = next((v for v in enum_vals if 'desc' in str(v).lower()), None)
+      if asc_cand is not None:
+        per_args[k] = asc_cand
+      if desc_cand is not None:
+        op_args[k] = desc_cand
+
+  raw_per = client.call_tool('rank', per_args)
+  txt_per = _extract_text_from_tool_result(raw_per)
+
+  raw_op = client.call_tool('rank', op_args)
+  txt_op = _extract_text_from_tool_result(raw_op)
+
+  recs_per = _extract_records_from_text(txt_per)
+  recs_op = _extract_records_from_text(txt_op)
+
+  # 두 결과에서 종목명/종목코드를 기준으로 병합 및 조건 필터링
+  merged_by_key: dict[str, dict] = {}
+
+  def _key_of(rec: dict) -> str:
+    for ck in ('code', 'stock_code', 'ticker', '종목코드', 'name', 'company', '종목명', '기업명'):
+      if rec.get(ck):
+        return str(rec[ck]).strip()
+    return json.dumps(rec, ensure_ascii=False, sort_keys=True)
+
+  def _name_of(rec: dict) -> str:
+    for nk in ('name', 'company', '종목명', '기업명', 'code', 'stock_code', 'ticker', '종목코드'):
+      if rec.get(nk):
+        return str(rec[nk]).strip()
+    return '미상'
+
+  for r in recs_per:
+    k = _key_of(r)
+    entry = merged_by_key.setdefault(k, {'종목': _name_of(r), 'raw': {}})
+    entry['raw'].update(r)
+    for vk in ('per', 'PER', 'value', 'score', per_by):
+      if vk in r:
+        v = _to_float_safe(r[vk])
+        if v is not None:
+          entry['per'] = v
+          break
+
+  for r in recs_op:
+    k = _key_of(r)
+    entry = merged_by_key.setdefault(k, {'종목': _name_of(r), 'raw': {}})
+    entry['raw'].update(r)
+    for vk in ('op_growth', 'op', 'OP_GROWTH', 'growth', 'value', 'score', op_by):
+      if vk in r:
+        v = _to_float_safe(r[vk])
+        if v is not None:
+          entry['op_val'] = v
+          break
+
+  matched_rows = []
+  for item in merged_by_key.values():
+    p_val = item.get('per')
+    g_val = item.get('op_val')
+    per_ok = (p_val is not None) and (0 < p_val <= per_max)
+    op_ok = (g_val is not None) and (g_val >= op_growth_min)
+    if per_ok and op_ok:
+      matched_rows.append({
+          '종목': item['종목'],
+          f'PER (≤{per_max:g}배)': round(p_val, 2),
+          f'영업이익 성장/지표 (≥{op_growth_min:g}%)': round(g_val, 2),
+      })
+
+  summary_parts = [
+      f'**필터 기준:** `PER ≤ {per_max:g}배` AND `영업이익 증가율 ≥ {op_growth_min:g}%` '
+      f'(호출 인자: `by="{per_by}"`, `by="{op_by}"`)'
+  ]
+
+  if matched_rows:
+    df_m = pd.DataFrame(matched_rows)
+    summary_parts.append(f'### ✅ 조건 충족 종목 ({len(matched_rows)}개)\n' + df_m.to_markdown(index=False))
+  else:
+    summary_parts.append(
+        f'### ℹ️ 조건(`PER ≤ {per_max:g}배` & `영업이익 증가율 ≥ {op_growth_min:g}%`) 동시 충족 종목이 '
+        '상위 조회 범위 내에 없습니다. 아래 `rank` 조회 원문을 확인해 주세요.'
+    )
+
+  summary_parts.append(f'### [1] `rank(by="{per_by}")` 결과\n{txt_per}')
+  summary_parts.append(f'### [2] `rank(by="{op_by}")` 결과\n{txt_op}')
+
+  return '\n\n---\n\n'.join(summary_parts), {'per_call': per_args, 'op_call': op_args}, {
+      'per_result': raw_per,
+      'op_result': raw_op,
+  }
 
 
 def _is_screening_question(question: str) -> bool:
@@ -239,17 +460,16 @@ def _rank_tools_for_question(tools: list[dict], question: str) -> list[dict]:
     desc = str(t.get('description') or '').lower()
     score = 0
 
-    # business_search는 사업보고서 표 전용이므로 일반/스크리닝/문장 질의에서 감점
     if name == 'business_search':
       score -= 10
 
     if is_screening:
-      if any(k in name for k in ('screen', 'filter', 'rank', 'top', 'list', 'market', 'valuation', 'fin', 'metric')):
-        score += 10
+      if name == 'rank':
+        score += 12
+      if any(k in name for k in ('screen', 'filter', 'top', 'list', 'market', 'valuation', 'fin', 'metric')):
+        score += 8
       if any(k in f'{name} {desc}' for k in ('per', '영업이익', '재무', '종목', '스크리닝', '실적')):
-        score += 6
-      if name == 'search':
-        score += 2
+        score += 5
     else:
       if any(k in name for k in ('ask', 'query', 'question', 'chat', 'answer')):
         score += 5
@@ -293,6 +513,19 @@ def _guess_arguments_from_question(
   for prop_name, prop_def in props.items():
     p_low = prop_name.lower()
     p_type = prop_def.get('type', 'string')
+    enum_vals = prop_def.get('enum')
+
+    if prop_name == 'by' and isinstance(enum_vals, list) and enum_vals:
+      q_low = (question or '').lower()
+      if 'per' in q_low and 'per' in enum_vals:
+        args[prop_name] = 'per'
+      elif '영업이익' in q_low and 'op_growth' in enum_vals:
+        args[prop_name] = 'op_growth'
+      elif '영업이익' in q_low and 'op' in enum_vals:
+        args[prop_name] = 'op'
+      else:
+        args[prop_name] = str(enum_vals[0])
+      continue
 
     if any(k in p_low for k in ('query', 'question', 'prompt', 'message', 'text', 'keyword', 'topic', 'filter')):
       args[prop_name] = q_val
@@ -301,7 +534,9 @@ def _guess_arguments_from_question(
     elif any(k in p_low for k in ('company', 'corp', 'name', 'entity')) and c_clean:
       args[prop_name] = c_clean
     elif prop_name in required:
-      if p_type == 'integer':
+      if isinstance(enum_vals, list) and enum_vals:
+        args[prop_name] = str(enum_vals[0])
+      elif p_type == 'integer':
         args[prop_name] = 20
       elif p_type == 'number':
         args[prop_name] = 10.0
@@ -341,26 +576,28 @@ def render():
   with col_top2:
     st.write('')
     st.write('')
-    connect_clicked = st.button('🔌 MCP 도구 불러오기', use_container_width=True)
+    connect_clicked = st.button('🔄 MCP 도구 새로고침', use_container_width=True)
 
-  if connect_clicked or not st.session_state['finquest_tools']:
-    with st.spinner('FinQuest MCP 서버에서 사용 가능한 도구를 불러오는 중...'):
-      try:
-        client = FinQuestMCPClient(endpoint_url=endpoint_url or MCP_SERVER_URL)
-        client.initialize()
-        tools = client.list_tools()
-        st.session_state['finquest_tools'] = tools
-        st.session_state['finquest_session_id'] = client.session_id
-        if connect_clicked:
-          st.success(f'연결 성공! 총 {len(tools)}개의 공시/리서치 도구를 불러왔습니다.')
-      except Exception as e:
-        if connect_clicked:
-          st.error(f'MCP 서버 연결 또는 도구 목록 조회 실패: {e}')
+  active_url = endpoint_url or MCP_SERVER_URL
+
+  # 진입 시 또는 새로고침 클릭 시 자동으로 도구 목록 로드
+  if connect_clicked or not st.session_state.get('finquest_tools'):
+    if connect_clicked:
+      _fetch_mcp_tools_cached.clear()
+    try:
+      tools_loaded, sid = _fetch_mcp_tools_cached(active_url)
+      st.session_state['finquest_tools'] = tools_loaded
+      st.session_state['finquest_session_id'] = sid
+      if connect_clicked:
+        st.success(f'연결 완료! 총 {len(tools_loaded)}개의 도구를 불러왔습니다.')
+    except Exception as e:
+      if connect_clicked or not st.session_state.get('finquest_tools'):
+        st.warning(f'MCP 서버 자동 연결 대기 중: {e}')
 
   tools = st.session_state.get('finquest_tools') or []
 
   if tools:
-    with st.expander(f'🛠️ 연결된 MCP 도구 목록 및 스키마 ({len(tools)}개)', expanded=False):
+    with st.expander(f'🛠️ 자동 연결된 MCP 도구 목록 및 스키마 ({len(tools)}개)', expanded=False):
       tool_rows = []
       for t in tools:
         schema = t.get('inputSchema') or {}
@@ -400,79 +637,63 @@ def render():
     if st.button('🚀 공시에 질문하기', type='primary', use_container_width=True):
       if not question:
         st.warning('질문을 먼저 입력해주세요.')
-      elif not tools:
-        st.error('불러온 MCP 도구가 없습니다. 상단의 [MCP 도구 불러오기]를 먼저 눌러주세요.')
       else:
-        ranked_tools = _rank_tools_for_question(tools, question)
-        is_screening = _is_screening_question(question)
-        max_attempts = 4 if is_screening else 2
-
         with st.spinner('FinQuest MCP 도구로 공시 및 재무 데이터를 조회 중...'):
           try:
-            client = FinQuestMCPClient(endpoint_url=endpoint_url or MCP_SERVER_URL)
+            if not tools:
+              tools, sid = _fetch_mcp_tools_cached(active_url)
+              st.session_state['finquest_tools'] = tools
+              st.session_state['finquest_session_id'] = sid
+
+            client = FinQuestMCPClient(endpoint_url=active_url)
             client.session_id = st.session_state.get('finquest_session_id')
             client.initialize()
 
-            used_tool_names = []
-            collected_blocks = []
-            last_args = {}
-            last_raw = {}
-
-            for cand_tool in ranked_tools[:max_attempts]:
-              t_name = cand_tool.get('name')
-              if not t_name:
-                continue
-              args_try = _guess_arguments_from_question(
-                  cand_tool, question, company_hint, use_keyword_mode=True
+            if _is_screening_question(question):
+              answer_text, used_args, raw_res = _run_per_op_growth_screen(
+                  client, tools, question
               )
-              last_args = args_try
-              raw_res = client.call_tool(t_name, args_try)
-              last_raw = raw_res
-              txt = _extract_text_from_tool_result(raw_res)
-              used_tool_names.append(t_name)
+              tool_label = 'rank (PER + 영업이익 성장률)'
+            else:
+              ranked_tools = _rank_tools_for_question(tools, question)
+              used_tool_names = []
+              collected_blocks = []
+              used_args = {}
+              raw_res = {}
 
-              if not _is_empty_mcp_text(txt):
-                collected_blocks.append(f'### [{t_name}]\n{txt}')
-                # 단일 종목/문장 질의이고 결과가 충분하면 중단
-                if not is_screening:
+              for cand_tool in ranked_tools[:2]:
+                t_name = cand_tool.get('name')
+                if not t_name:
+                  continue
+                args_try = _guess_arguments_from_question(
+                    cand_tool, question, company_hint, use_keyword_mode=True
+                )
+                used_args = args_try
+                res_try = client.call_tool(t_name, args_try)
+                raw_res = res_try
+                txt = _extract_text_from_tool_result(res_try)
+                used_tool_names.append(t_name)
+
+                if not _is_empty_mcp_text(txt):
+                  collected_blocks.append(f'### [{t_name}]\n{txt}')
                   break
 
-            # 조건형 스크리닝인데 결과가 없으면 '영업이익 30% PER 10배' 등 짧은 키워드로 재시도
-            if not collected_blocks and is_screening:
-              short_kw = _extract_keyword_query(question, '')
-              for cand_tool in ranked_tools[:3]:
-                t_name = cand_tool.get('name')
-                args_short = _guess_arguments_from_question(
-                    cand_tool, short_kw, '', use_keyword_mode=True
-                )
-                if args_short != last_args:
-                  raw_short = client.call_tool(t_name, args_short)
-                  txt_short = _extract_text_from_tool_result(raw_short)
-                  if not _is_empty_mcp_text(txt_short):
-                    last_args = args_short
-                    last_raw = raw_short
-                    collected_blocks.append(f'### [{t_name} · 키워드: {short_kw}]\n{txt_short}')
-                    break
-
-            if collected_blocks:
-              answer_text = '\n\n---\n\n'.join(collected_blocks)
-            else:
               answer_text = (
-                  '⚠️ 현재 FinQuest MCP 서버에서 해당 조건에 매칭되는 결과가 반환되지 않았습니다.\n'
-                  '- 이 MCP 서버는 **전 종목 조건 스크리닝(PER·영업이익률 일괄 필터)**보다 **개별 종목·공시·재무 조회** 위주로 동작할 수 있습니다.\n'
-                  '- 상단의 **[연결된 MCP 도구 목록 및 스키마]**를 열어 사용 가능한 도구 이름과 파라미터를 확인한 뒤, '
-                  '**[도구 직접 선택 & 인자 입력]** 탭에서 직접 호출해 보세요.'
+                  '\n\n---\n\n'.join(collected_blocks)
+                  if collected_blocks
+                  else '⚠️ 검색 결과가 `(없음)`으로 반환되었습니다. 종목명이나 키워드를 조정해 다시 시도해 보세요.'
               )
+              tool_label = ', '.join(used_tool_names) if used_tool_names else '없음'
 
             st.session_state['finquest_qa_history'].insert(
                 0,
                 {
                     'question': question,
                     'company': company_hint,
-                    'tool': ', '.join(used_tool_names) if used_tool_names else '없음',
-                    'args': last_args,
+                    'tool': tool_label,
+                    'args': used_args,
                     'answer': answer_text,
-                    'raw_result': last_raw,
+                    'raw_result': raw_res,
                 },
             )
           except Exception as e:
@@ -508,7 +729,7 @@ def render():
         else:
           with st.spinner(f"'{chosen_name}' 실행 중..."):
             try:
-              client = FinQuestMCPClient(endpoint_url=endpoint_url or MCP_SERVER_URL)
+              client = FinQuestMCPClient(endpoint_url=active_url)
               client.session_id = st.session_state.get('finquest_session_id')
               client.initialize()
               raw_res = client.call_tool(chosen_name, parsed_args)
@@ -527,7 +748,7 @@ def render():
             except Exception as e:
               st.error(f'도구 실행 오류: {e}')
     else:
-      st.info('먼저 MCP 도구 목록을 불러와 주세요.')
+      st.info('MCP 도구 목록을 자동으로 불러오는 중입니다.')
 
   history = st.session_state.get('finquest_qa_history') or []
   if history:
