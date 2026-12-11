@@ -102,6 +102,12 @@ FALLBACK_KR_STOCKS: list[dict[str, str]] = [
 # 외부 영구 저장소 (GitHub Gist / Repo) & 로컬 JSON 로드/세이브
 # ==============================================================================
 def _get_secret_or_env(key: str) -> str:
+    runtime_key = f"_runtime_{key}"
+    try:
+        if runtime_key in st.session_state and st.session_state[runtime_key]:
+            return str(st.session_state[runtime_key]).strip()
+    except Exception:
+        pass
     try:
         if key in st.secrets and st.secrets[key]:
             return str(st.secrets[key]).strip()
@@ -147,17 +153,23 @@ def _load_from_github(cfg: dict[str, str]) -> list[dict] | None:
     if cfg.get("gist_id"):
         try:
             url = f"https://api.github.com/gists/{cfg['gist_id']}"
-            resp = requests.get(url, headers=_gh_headers(token), timeout=8)
+            resp = requests.get(url, headers=_gh_headers(token), timeout=10)
             resp.raise_for_status()
             files = resp.json().get("files") or {}
             fname = cfg.get("gist_filename") or "navigator_tags.json"
             target_file = files.get(fname) or next(iter(files.values()), None)
             if isinstance(target_file, dict):
                 content = target_file.get("content")
+                if (content is None or target_file.get("truncated")) and target_file.get("raw_url"):
+                    raw_resp = requests.get(target_file["raw_url"], timeout=10)
+                    raw_resp.raise_for_status()
+                    content = raw_resp.text
                 if isinstance(content, str) and content.strip():
                     parsed = json.loads(content)
                     if isinstance(parsed, list):
                         return parsed
+                elif isinstance(content, str) and not content.strip():
+                    return []
         except Exception:
             return None
 
@@ -169,7 +181,7 @@ def _load_from_github(cfg: dict[str, str]) -> list[dict] | None:
                 url,
                 headers=_gh_headers(token),
                 params={"ref": cfg.get("branch", "main")},
-                timeout=8,
+                timeout=10,
             )
             if resp.status_code == 404:
                 return []
@@ -186,10 +198,10 @@ def _load_from_github(cfg: dict[str, str]) -> list[dict] | None:
     return None
 
 
-def _save_to_github(cfg: dict[str, str], payload_json: str) -> tuple[bool, str]:
+def _save_to_github(cfg: dict[str, str], payload_json: str) -> tuple[bool, str, str]:
     token = cfg.get("token", "")
     if not token:
-        return False, "외부 저장소 미설정 (재시작 시 로컬 파일이 초기화될 수 있습니다)"
+        return False, "", "외부 저장소 미설정 (재시작 시 로컬 파일이 초기화될 수 있습니다)"
 
     # 1) GitHub Gist 저장
     if cfg.get("gist_id"):
@@ -200,12 +212,12 @@ def _save_to_github(cfg: dict[str, str], payload_json: str) -> tuple[bool, str]:
                 url,
                 headers=_gh_headers(token),
                 json={"files": {fname: {"content": payload_json}}},
-                timeout=8,
+                timeout=10,
             )
             resp.raise_for_status()
-            return True, "GitHub Gist 영구 저장 완료"
+            return True, cfg["gist_id"], "GitHub Gist 영구 저장 완료"
         except Exception as e:
-            return False, f"Gist 저장 실패: {e}"
+            return False, cfg.get("gist_id", ""), f"Gist 저장 실패: {e}"
 
     # 2) GitHub Repository 파일 저장
     if cfg.get("repo"):
@@ -217,7 +229,7 @@ def _save_to_github(cfg: dict[str, str], payload_json: str) -> tuple[bool, str]:
                 url,
                 headers=_gh_headers(token),
                 params={"ref": branch},
-                timeout=8,
+                timeout=10,
             )
             if get_resp.status_code == 200:
                 sha = get_resp.json().get("sha")
@@ -230,13 +242,13 @@ def _save_to_github(cfg: dict[str, str], payload_json: str) -> tuple[bool, str]:
             if sha:
                 body["sha"] = sha
 
-            put_resp = requests.put(url, headers=_gh_headers(token), json=body, timeout=8)
+            put_resp = requests.put(url, headers=_gh_headers(token), json=body, timeout=10)
             put_resp.raise_for_status()
-            return True, "GitHub 저장소 영구 저장 완료"
+            return True, "", "GitHub 저장소 영구 저장 완료"
         except Exception as e:
-            return False, f"GitHub 저장소 저장 실패: {e}"
+            return False, "", f"GitHub 저장소 저장 실패: {e}"
 
-    return False, "외부 저장소 미설정 (재시작 시 로컬 파일이 초기화될 수 있습니다)"
+    return False, "", "외부 저장소 미설정 (재시작 시 로컬 파일이 초기화될 수 있습니다)"
 
 
 def _ensure_storage_dir() -> None:
@@ -327,7 +339,10 @@ def _save_records(records: list[dict]) -> str:
         pass
 
     cfg = _get_cloud_storage_config()
-    _, msg = _save_to_github(cfg, payload)
+    _, updated_gid, msg = _save_to_github(cfg, payload)
+    if updated_gid and updated_gid != cfg.get("gist_id"):
+        st.session_state["_runtime_NAVIGATOR_GIST_ID"] = updated_gid
+        os.environ["NAVIGATOR_GIST_ID"] = updated_gid
     return msg
 
 
@@ -1522,7 +1537,6 @@ def render():
             "우측 상단 버튼으로 **엑셀 파일(.xlsx)**을 백업해 두세요."
         )
 
-    # st.rerun() 이후에도 저장/삭제 완료 메시지 표시
     flash_msg = st.session_state.pop("nav_flash_msg", None)
     if flash_msg:
         st.success(flash_msg)
@@ -2293,7 +2307,7 @@ def render():
             chart_tf = st.radio(
                 "차트 주기",
                 options=["일봉", "주봉"],
-                index=1,  # 기본값: 주봉
+                index=1,
                 horizontal=True,
                 key="nav_right_chart_timeframe",
             )
