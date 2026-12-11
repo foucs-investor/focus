@@ -331,24 +331,34 @@ def _compute_vol_ratio_vs_4w(vol_series: pd.Series, target_date: pd.Timestamp) -
   return curr_vol / avg_prior
 
 
-def _compute_rs_series(close_s: pd.Series, index_data: pd.DataFrame) -> pd.Series:
-  """시장지수 대비 상대강도(RS, 시작일=100 기준 상대강도 지수) 산출"""
+def _compute_mansfield_rs_series(
+    close_s: pd.Series,
+    index_data: pd.DataFrame,
+    window: int = 252,
+    min_periods: int = 40,
+) -> pd.Series:
+  """맨스필드 RS(Mansfield Relative Strength) 산출:
+  RP_t = Close_stock_t / Close_index_t
+  Mansfield_RS_t = (RP_t / SMA_252(RP_t) - 1) * 100
+  """
   s_close = pd.to_numeric(close_s, errors='coerce').dropna()
   if s_close.empty:
     return pd.Series(dtype=float)
 
-  s_rel = s_close / float(s_close.iloc[0])
   if isinstance(index_data, pd.DataFrame) and not index_data.empty and 'Close' in index_data.columns:
     idx_s = pd.to_numeric(index_data['Close'], errors='coerce').dropna()
-    idx_aligned = idx_s.reindex(s_close.index).ffill().bfill()
-    idx_aligned = idx_aligned.replace(0, np.nan)
-    if idx_aligned.notna().any():
-      idx_first = float(idx_aligned.dropna().iloc[0])
-      idx_rel = idx_aligned / idx_first
-      rs_vals = (s_rel / idx_rel) * 100.0
-      return rs_vals.ffill().bfill()
+    idx_aligned = idx_s.reindex(s_close.index).ffill().bfill().replace(0, np.nan)
+    rp = (s_close / idx_aligned).dropna()
+  else:
+    rp = s_close.copy()
 
-  return (s_rel * 100.0).ffill().bfill()
+  if rp.empty:
+    return pd.Series(dtype=float)
+
+  rp_sma = rp.rolling(window=window, min_periods=min(min_periods, len(rp))).mean()
+  rp_sma = rp_sma.replace(0, np.nan)
+  mansfield_rs = ((rp / rp_sma) - 1.0) * 100.0
+  return mansfield_rs.reindex(s_close.index).dropna()
 
 
 def _detect_breakouts_200ma(
@@ -450,7 +460,7 @@ def _render_clickable_spike_chart(
     threshold: float,
     kw_to_use: str,
 ):
-  """200MA 돌파 + 최근 돌파일(전 구간 수직선·별도 범례) + 급등/급락 클릭 링크 + 거래량 + RS 차트"""
+  """200MA 돌파 + 최근 돌파일(전 구간 수직선·별도 범례) + 급등/급락 클릭 링크 + 거래량 + 맨스필드 RS 차트"""
   close_s = pd.to_numeric(stock_data['Close'], errors='coerce').dropna()
   vol_s = (
       pd.to_numeric(stock_data['Volume'], errors='coerce').reindex(close_s.index).fillna(0.0)
@@ -458,8 +468,7 @@ def _render_clickable_spike_chart(
       else pd.Series(0.0, index=close_s.index)
   )
   vol_ma20 = vol_s.rolling(window=20, min_periods=1).mean()
-  rs_s = _compute_rs_series(close_s, index_data)
-  rs_ma50 = rs_s.rolling(window=50, min_periods=10).mean()
+  mrs_s = _compute_mansfield_rs_series(close_s, index_data, window=252, min_periods=40)
 
   ma_s, brk_dates, brk_prices, brk_ratios = _detect_breakouts_200ma(
       close_s, vol_s, ma_win=200, ma_min=40, vol_mult=2.0
@@ -470,9 +479,9 @@ def _render_clickable_spike_chart(
   recent_brk_str = recent_brk_dt.strftime('%Y-%m-%d') if recent_brk_dt is not None else ''
   recent_brk_px = float(brk_prices[-1]) if has_recent_brk else None
   recent_brk_ratio = float(brk_ratios[-1]) if has_recent_brk else 0.0
-  recent_brk_rs = (
-      float(rs_s.loc[recent_brk_dt])
-      if (has_recent_brk and recent_brk_dt is not None and recent_brk_dt in rs_s.index)
+  recent_brk_mrs = (
+      float(mrs_s.loc[recent_brk_dt])
+      if (has_recent_brk and recent_brk_dt is not None and recent_brk_dt in mrs_s.index)
       else None
   )
 
@@ -486,7 +495,7 @@ def _render_clickable_spike_chart(
   bar_colors_mpl = ['#ef4444' if u else '#3b82f6' for u in is_up_bar]
 
   if not HAS_PLOTLY:
-    fig, (ax1, ax_vol, ax_rs) = plt.subplots(
+    fig, (ax1, ax_vol, ax_mrs) = plt.subplots(
         3,
         1,
         figsize=(10, 7.6),
@@ -509,7 +518,7 @@ def _render_clickable_spike_chart(
       ax2.scatter(prev_brk_dates, prev_brk_prices, marker='^', color='#fde047', edgecolors='#0f172a', s=75, label='돌파 (200MA+거래량≥2배)', zorder=6)
     if has_recent_brk and recent_brk_dt is not None and recent_brk_px is not None:
       ax2.scatter([recent_brk_dt], [recent_brk_px], marker='*', color='#f59e0b', edgecolors='#ffffff', s=180, label=f'최근 돌파일 ({recent_brk_str})', zorder=7)
-      for ax_sub in (ax1, ax_vol, ax_rs):
+      for ax_sub in (ax1, ax_vol, ax_mrs):
         ax_sub.axvline(recent_brk_dt, color='#f59e0b', linestyle='--', linewidth=1.4)
     ax1.set_title(f'{company_name} ({ticker}) vs {index_name} ({start_year} ~ {end_year})', fontsize=12)
     if not index_data.empty:
@@ -524,15 +533,14 @@ def _render_clickable_spike_chart(
     ax_vol.set_ylabel('거래량')
     ax_vol.legend(loc='upper left')
 
-    if not rs_s.empty:
-      ax_rs.plot(rs_s.index, rs_s.values, color='#a855f7', linewidth=1.5, label=f'RS (vs {index_name})')
-      if not rs_ma50.dropna().empty:
-        ax_rs.plot(rs_ma50.index, rs_ma50.values, color='#38bdf8', linestyle='--', linewidth=1.1, label='RS 50일선')
-      if has_recent_brk and recent_brk_dt is not None and recent_brk_rs is not None:
-        ax_rs.scatter([recent_brk_dt], [recent_brk_rs], marker='*', color='#f59e0b', edgecolors='#ffffff', s=140, zorder=7)
-    ax_rs.set_ylabel('RS')
-    ax_rs.set_xlabel('날짜')
-    ax_rs.legend(loc='upper left')
+    if not mrs_s.empty:
+      ax_mrs.axhline(0.0, color='#94a3b8', linestyle=':', linewidth=1.0)
+      ax_mrs.plot(mrs_s.index, mrs_s.values, color='#a855f7', linewidth=1.5, label=f'맨스필드 RS (vs {index_name})')
+      if has_recent_brk and recent_brk_dt is not None and recent_brk_mrs is not None:
+        ax_mrs.scatter([recent_brk_dt], [recent_brk_mrs], marker='*', color='#f59e0b', edgecolors='#ffffff', s=140, zorder=7)
+    ax_mrs.set_ylabel('맨스필드 RS')
+    ax_mrs.set_xlabel('날짜')
+    ax_mrs.legend(loc='upper left')
 
     plt.tight_layout()
     st.pyplot(fig)
@@ -653,7 +661,7 @@ def _render_clickable_spike_chart(
         secondary_y=has_idx,
     )
 
-    # 1행(가격), 2행(거래량), 3행(RS) 세 차트 모두에 최근 돌파일 수직선 관통 표기
+    # 1행(가격), 2행(거래량), 3행(맨스필드 RS) 세 차트 모두에 최근 돌파일 수직선 관통 표기
     for y_dom in ('y domain', 'y3 domain', 'y4 domain'):
       fig.add_shape(
           type='line',
@@ -761,39 +769,32 @@ def _render_clickable_spike_chart(
       col=1,
   )
 
-  # 3행: RS (상대강도 지수)
-  if not rs_s.empty:
+  # 3행: 맨스필드 RS (52주 RP 평균 대비 % 편차, 0 기준선)
+  if not mrs_s.empty:
+    fig.add_hline(
+        y=0.0,
+        row=3,
+        col=1,
+        line=dict(color='#94a3b8', width=1.1, dash='dot'),
+    )
     fig.add_trace(
         go.Scatter(
-            x=rs_s.index,
-            y=rs_s.values,
-            name=f'RS (vs {index_name})',
+            x=mrs_s.index,
+            y=mrs_s.values,
+            name=f'맨스필드 RS (vs {index_name})',
             mode='lines',
             line=dict(color='#c084fc', width=1.8),
-            hovertemplate='날짜: %{x|%Y-%m-%d}<br>RS: %{y:.2f}<extra></extra>',
+            hovertemplate='날짜: %{x|%Y-%m-%d}<br>맨스필드 RS: %{y:+.2f}%<extra></extra>',
         ),
         row=3,
         col=1,
     )
-    if not rs_ma50.dropna().empty:
-      fig.add_trace(
-          go.Scatter(
-              x=rs_ma50.index,
-              y=rs_ma50.values,
-              name='RS 50일선',
-              mode='lines',
-              line=dict(color='#38bdf8', width=1.2, dash='dot'),
-              hovertemplate='날짜: %{x|%Y-%m-%d}<br>RS 50일선: %{y:.2f}<extra></extra>',
-          ),
-          row=3,
-          col=1,
-      )
-    if has_recent_brk and recent_brk_dt is not None and recent_brk_rs is not None:
+    if has_recent_brk and recent_brk_dt is not None and recent_brk_mrs is not None:
       fig.add_trace(
           go.Scatter(
               x=[recent_brk_dt.to_pydatetime()],
-              y=[recent_brk_rs],
-              name=f'최근 돌파일 RS ({recent_brk_str})',
+              y=[recent_brk_mrs],
+              name=f'최근 돌파일 맨스필드 RS ({recent_brk_str})',
               mode='markers',
               showlegend=False,
               marker=dict(
@@ -803,9 +804,9 @@ def _render_clickable_spike_chart(
                   line=dict(color='#fef08a', width=1.3),
               ),
               hovertemplate=(
-                  '<b>🌟 최근 돌파일 RS</b><br>'
+                  '<b>🌟 최근 돌파일 맨스필드 RS</b><br>'
                   f'날짜: {recent_brk_str}<br>'
-                  'RS: %{y:.2f}<extra></extra>'
+                  '맨스필드 RS: %{y:+.2f}%<extra></extra>'
               ),
           ),
           row=3,
@@ -879,7 +880,7 @@ def _render_clickable_spike_chart(
       tickfont=dict(color='#cbd5e1'),
   )
   fig.update_yaxes(
-      title_text='RS',
+      title_text='맨스필드 RS (%)',
       row=3,
       col=1,
       showgrid=True,
@@ -889,7 +890,7 @@ def _render_clickable_spike_chart(
 
   st.caption(
       '💡 차트의 빨간색(급등) 또는 파란색(급락) 점을 클릭할 때마다 아래 선택 카드가 갱신되며, '
-      '노란색 점선 세로선과 별표(★)는 <b>최근 돌파일</b>을 가격·거래량·RS 차트에 함께 표기합니다.'
+      '노란색 점선 세로선과 별표(★)는 <b>최근 돌파일</b>을 가격·거래량·맨스필드 RS 차트에 함께 표기합니다.'
   )
 
   chart_key = f'spike_chart_{ticker}_{start_year}_{end_year}_{threshold}'
@@ -1170,7 +1171,7 @@ def render():
   down_days = stock_data[stock_data['Return'] <= -threshold / 100].index
 
   st.markdown('---')
-  st.subheader('📊 주가 & 지수 추이 · 돌파(200MA) · 급등락 · 거래량 · RS')
+  st.subheader('📊 주가 & 지수 추이 · 돌파(200MA) · 급등락 · 거래량 · 맨스필드 RS')
 
   _render_clickable_spike_chart(
       stock_data=stock_data,
