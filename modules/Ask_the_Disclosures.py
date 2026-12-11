@@ -10,6 +10,7 @@ import streamlit as st
 MENU_NAME = '공시에서 물어보기'
 FINQUEST_MCP_URL = 'https://mcp.finquest.space/public/mcp'
 DEFAULT_KOREA_STOCK_MCP_URL = 'http://localhost:8000/mcp'
+DEFAULT_DART_API_KEY = '730030e29ac752da5c92b237dca76536e6819664'
 
 
 # ==============================================================================
@@ -46,9 +47,16 @@ def _parse_mcp_response(resp: requests.Response):
 
 
 class MCPHttpClient:
-  def __init__(self, endpoint_url: str, server_label: str = 'MCP', timeout: int = 30):
+  def __init__(
+      self,
+      endpoint_url: str,
+      server_label: str = 'MCP',
+      api_key: str = '',
+      timeout: int = 30,
+  ):
     self.endpoint_url = (endpoint_url or '').strip()
     self.server_label = server_label
+    self.api_key = (api_key or '').strip()
     self.timeout = timeout
     self.session_id = None
 
@@ -59,6 +67,9 @@ class MCPHttpClient:
     }
     if self.session_id:
       headers['mcp-session-id'] = self.session_id
+    if self.api_key:
+      headers['X-API-Key'] = self.api_key
+      headers['Authorization'] = f'Bearer {self.api_key}'
     return headers
 
   def _post_rpc(self, method: str, params: dict | None = None, req_id: int | None = 1):
@@ -94,7 +105,7 @@ class MCPHttpClient:
         params={
             'protocolVersion': '2024-11-05',
             'capabilities': {},
-            'clientInfo': {'name': 'streamlit-focus-app', 'version': '1.1.0'},
+            'clientInfo': {'name': 'streamlit-focus-app', 'version': '1.2.0'},
         },
         req_id=1,
     )
@@ -136,23 +147,29 @@ class MCPHttpClient:
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _fetch_all_mcp_tools_cached(finquest_url: str, korea_stock_url: str):
+def _fetch_all_mcp_tools_cached(
+    finquest_url: str,
+    korea_stock_url: str,
+    dart_api_key: str,
+):
   """FinQuest MCP 및 korea-stock-mcp 도구 목록을 자동 조회"""
   all_tools = []
   sessions = {}
   errors = {}
 
   server_specs = [
-      ('FinQuest', finquest_url),
-      ('korea-stock-mcp', korea_stock_url),
+      ('FinQuest', finquest_url, ''),
+      ('korea-stock-mcp', korea_stock_url, dart_api_key),
   ]
 
-  for label, url in server_specs:
+  for label, url, key in server_specs:
     clean_url = (url or '').strip()
     if not clean_url:
       continue
     try:
-      client = MCPHttpClient(endpoint_url=clean_url, server_label=label)
+      client = MCPHttpClient(
+          endpoint_url=clean_url, server_label=label, api_key=key
+      )
       client.initialize()
       tools = client.list_tools()
       sessions[label] = client.session_id
@@ -160,6 +177,7 @@ def _fetch_all_mcp_tools_cached(finquest_url: str, korea_stock_url: str):
         enriched = dict(t)
         enriched['_server'] = label
         enriched['_url'] = clean_url
+        enriched['_api_key'] = key
         all_tools.append(enriched)
     except Exception as e:
       errors[label] = str(e)
@@ -542,8 +560,9 @@ def _guess_arguments_from_question(
     question: str,
     company_hint: str = '',
     use_keyword_mode: bool = False,
+    api_key: str = '',
 ) -> dict:
-  """도구 입력 스키마(properties)를 보고 사용자 질문/종목 힌트로부터 기본 인자를 채움"""
+  """도구 입력 스키마(properties)를 보고 사용자 질문/종목 힌트/API 키로부터 기본 인자를 채움"""
   schema = tool.get('inputSchema') or {}
   props = schema.get('properties') or {}
   required = set(schema.get('required') or [])
@@ -565,11 +584,17 @@ def _guess_arguments_from_question(
 
   code_match = re.search(r'\b(\d{6})\b', f'{c_clean} {question or ""}')
   stock_code = code_match.group(1) if code_match else ''
+  effective_key = (api_key or tool.get('_api_key') or '').strip()
 
   for prop_name, prop_def in props.items():
     p_low = prop_name.lower()
     p_type = prop_def.get('type', 'string')
     enum_vals = prop_def.get('enum')
+
+    if any(k in p_low for k in ('api_key', 'apikey', 'dart_key', 'dart_api_key', 'auth_key')):
+      if effective_key:
+        args[prop_name] = effective_key
+      continue
 
     if prop_name == 'by' and isinstance(enum_vals, list) and enum_vals:
       q_low = (question or '').lower()
@@ -626,7 +651,7 @@ def render():
   if 'finquest_qa_history' not in st.session_state:
     st.session_state['finquest_qa_history'] = []
 
-  col_u1, col_u2, col_btn = st.columns([1.8, 1.8, 1.0])
+  col_u1, col_u2, col_key, col_btn = st.columns([1.6, 1.6, 1.1, 0.9])
   with col_u1:
     finquest_url = st.text_input(
         'FinQuest MCP URL',
@@ -639,6 +664,12 @@ def render():
         value=DEFAULT_KOREA_STOCK_MCP_URL,
         key='korea_stock_endpoint_url',
     ).strip()
+  with col_key:
+    dart_api_key = st.text_input(
+        '전자공시 API Key',
+        value=DEFAULT_DART_API_KEY,
+        key='korea_stock_dart_api_key',
+    ).strip()
   with col_btn:
     st.write('')
     st.write('')
@@ -646,12 +677,13 @@ def render():
 
   active_finquest_url = finquest_url or FINQUEST_MCP_URL
   active_stock_url = korea_stock_url or DEFAULT_KOREA_STOCK_MCP_URL
+  active_dart_key = dart_api_key if dart_api_key else DEFAULT_DART_API_KEY
 
   if refresh_clicked or not st.session_state.get('mcp_tools_all'):
     if refresh_clicked:
       _fetch_all_mcp_tools_cached.clear()
     tools_loaded, sessions_loaded, errors_loaded = _fetch_all_mcp_tools_cached(
-        active_finquest_url, active_stock_url
+        active_finquest_url, active_stock_url, active_dart_key
     )
     st.session_state['mcp_tools_all'] = tools_loaded
     st.session_state['mcp_sessions_map'] = sessions_loaded
@@ -712,7 +744,7 @@ def render():
           try:
             if not tools:
               tools, sessions_loaded, errors_loaded = _fetch_all_mcp_tools_cached(
-                  active_finquest_url, active_stock_url
+                  active_finquest_url, active_stock_url, active_dart_key
               )
               st.session_state['mcp_tools_all'] = tools
               st.session_state['mcp_sessions_map'] = sessions_loaded
@@ -741,14 +773,21 @@ def render():
                 srv_url = cand_tool.get('_url') or (
                     active_stock_url if srv_name == 'korea-stock-mcp' else active_finquest_url
                 )
+                srv_key = active_dart_key if srv_name == 'korea-stock-mcp' else ''
                 if not t_name or not srv_url:
                   continue
 
                 args_try = _guess_arguments_from_question(
-                    cand_tool, question, company_hint, use_keyword_mode=True
+                    cand_tool,
+                    question,
+                    company_hint,
+                    use_keyword_mode=True,
+                    api_key=srv_key,
                 )
                 used_args = args_try
-                client = MCPHttpClient(endpoint_url=srv_url, server_label=srv_name)
+                client = MCPHttpClient(
+                    endpoint_url=srv_url, server_label=srv_name, api_key=srv_key
+                )
                 client.session_id = (st.session_state.get('mcp_sessions_map') or {}).get(srv_name)
                 client.initialize()
                 res_try = client.call_tool(t_name, args_try)
@@ -795,6 +834,7 @@ def render():
       chosen_url = chosen_tool.get('_url') or (
           active_stock_url if chosen_srv == 'korea-stock-mcp' else active_finquest_url
       )
+      chosen_key = active_dart_key if chosen_srv == 'korea-stock-mcp' else ''
 
       st.caption(f"서버: `{chosen_srv}` | 설명: {chosen_tool.get('description') or '설명 없음'}")
 
@@ -803,6 +843,7 @@ def render():
           st.session_state.get('finquest_question_input', ''),
           st.session_state.get('finquest_company_hint', ''),
           use_keyword_mode=False,
+          api_key=chosen_key,
       )
       args_json_str = st.text_area(
           '도구 입력 인자 (JSON)',
@@ -821,7 +862,9 @@ def render():
         else:
           with st.spinner(f"'{chosen_display}' 실행 중..."):
             try:
-              client = MCPHttpClient(endpoint_url=chosen_url, server_label=chosen_srv)
+              client = MCPHttpClient(
+                  endpoint_url=chosen_url, server_label=chosen_srv, api_key=chosen_key
+              )
               client.session_id = (st.session_state.get('mcp_sessions_map') or {}).get(chosen_srv)
               client.initialize()
               raw_res = client.call_tool(chosen_name, parsed_args)
