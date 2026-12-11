@@ -311,7 +311,6 @@ def _compute_vol_ratio_vs_4w(vol_series: pd.Series, target_date: pd.Timestamp) -
   if pos <= 0:
     return 0.0
   curr_vol = float(s.iloc[pos])
-  # 최근 4주(영업일 기준 약 20거래일, 데이터 부족 시 가용 직전 구간 전체)
   lookback = min(20, pos)
   prior_slice = s.iloc[pos - lookback : pos]
   avg_prior = float(prior_slice.mean()) if not prior_slice.empty else 0.0
@@ -320,8 +319,14 @@ def _compute_vol_ratio_vs_4w(vol_series: pd.Series, target_date: pd.Timestamp) -
   return curr_vol / avg_prior
 
 
-def _detect_breakouts_13rs(price_s: pd.Series, vol_s: pd.Series, ma_win: int = 150, ma_min: int = 30, vol_mult: float = 2.0):
-  """13_RS.py 참고: 이평선 상향 돌파 + 직전 4주(20일) 평균 거래량 대비 vol_mult배 이상 돌파 지점 탐지"""
+def _detect_breakouts_200ma(
+    price_s: pd.Series,
+    vol_s: pd.Series,
+    ma_win: int = 200,
+    ma_min: int = 40,
+    vol_mult: float = 2.0,
+):
+  """200MA 상향 돌파 + 직전 4주(20일) 평균 거래량 대비 vol_mult배 이상 돌파 지점 탐지"""
   ma_s = price_s.rolling(window=ma_win, min_periods=ma_min).mean()
   brk_dates = []
   brk_prices = []
@@ -413,48 +418,70 @@ def _render_clickable_spike_chart(
     threshold: float,
     kw_to_use: str,
 ):
-  """급등/급락 포인트를 클릭하면 해당일 네이버 뉴스 링크가 매번 선명하게 갱신·표시되는 차트"""
+  """200MA 돌파 + 급등/급락 클릭 링크 + 하단 거래량 차트 렌더링"""
   close_s = pd.to_numeric(stock_data['Close'], errors='coerce').dropna()
   vol_s = (
       pd.to_numeric(stock_data['Volume'], errors='coerce').reindex(close_s.index).fillna(0.0)
       if 'Volume' in stock_data.columns
       else pd.Series(0.0, index=close_s.index)
   )
-  ma_s, brk_dates, brk_prices, brk_ratios = _detect_breakouts_13rs(
-      close_s, vol_s, ma_win=150, ma_min=30, vol_mult=2.0
+  vol_ma20 = vol_s.rolling(window=20, min_periods=1).mean()
+  ma_s, brk_dates, brk_prices, brk_ratios = _detect_breakouts_200ma(
+      close_s, vol_s, ma_win=200, ma_min=40, vol_mult=2.0
   )
 
+  # 거래량 막대 색상 (전일 종가 대비 상승 빨강, 하락 파랑)
+  prev_close = close_s.shift(1)
+  is_up_bar = close_s >= prev_close.fillna(close_s)
+  bar_colors_plotly = ['rgba(239, 68, 68, 0.78)' if u else 'rgba(59, 130, 246, 0.78)' for u in is_up_bar]
+  bar_colors_mpl = ['#ef4444' if u else '#3b82f6' for u in is_up_bar]
+
   if not HAS_PLOTLY:
-    fig, ax1 = plt.subplots(figsize=(10, 4.5))
+    fig, (ax1, ax_vol) = plt.subplots(
+        2, 1, figsize=(10, 6.0), sharex=True, gridspec_kw={'height_ratios': [3, 1]}
+    )
     if not index_data.empty:
       ax1.plot(index_data.index, index_data['Close'], label=index_name, color='black', alpha=0.6)
-      ax1.set_xlabel('날짜')
       ax1.set_ylabel(f'{index_name} 종가', color='black')
     ax2 = ax1.twinx() if not index_data.empty else ax1
-    ax2.plot(stock_data.index, stock_data['Close'], label=company_name, color='#1f77b4', linewidth=1.2)
+    ax2.plot(close_s.index, close_s, label=company_name, color='#1f77b4', linewidth=1.2)
     if not ma_s.dropna().empty:
-      ax2.plot(ma_s.index, ma_s, label='150일선', color='#f97316', linestyle='--', linewidth=1.2)
+      ax2.plot(ma_s.index, ma_s, label='200일선 (200MA)', color='#f97316', linestyle='--', linewidth=1.3)
     ax2.set_ylabel(f'{company_name} 종가', color='#1f77b4')
     if len(up_days) > 0:
       ax2.scatter(up_days, stock_data.loc[up_days]['Close'], color='red', s=45, label=f'급등 (≥+{threshold}%)', zorder=5)
     if len(down_days) > 0:
       ax2.scatter(down_days, stock_data.loc[down_days]['Close'], color='blue', s=45, label=f'급락 (≤-{threshold}%)', zorder=5)
     if len(brk_dates) > 0:
-      ax2.scatter(brk_dates, brk_prices, marker='^', color='#facc15', edgecolors='#0f172a', s=80, label='돌파 (150MA+거래량≥2배)', zorder=6)
-    plt.title(f'{company_name} ({ticker}) vs {index_name} ({start_year} ~ {end_year})', fontsize=12)
+      ax2.scatter(brk_dates, brk_prices, marker='^', color='#facc15', edgecolors='#0f172a', s=85, label='돌파 (200MA+거래량≥2배)', zorder=6)
+    ax1.set_title(f'{company_name} ({ticker}) vs {index_name} ({start_year} ~ {end_year})', fontsize=12)
     if not index_data.empty:
       lines1, labels1 = ax1.get_legend_handles_labels()
       lines2, labels2 = ax2.get_legend_handles_labels()
       ax1.legend(lines1 + lines2, labels1 + labels2, loc='upper left')
     else:
       ax2.legend(loc='upper left')
+
+    ax_vol.bar(vol_s.index, vol_s.values, color=bar_colors_mpl, alpha=0.75, width=1.0, label='거래량')
+    ax_vol.plot(vol_ma20.index, vol_ma20.values, color='#f59e0b', linewidth=1.2, label='4주(20일) 평균')
+    ax_vol.set_ylabel('거래량')
+    ax_vol.set_xlabel('날짜')
+    ax_vol.legend(loc='upper left')
     plt.tight_layout()
     st.pyplot(fig)
     return
 
   has_idx = isinstance(index_data, pd.DataFrame) and not index_data.empty and 'Close' in index_data.columns
-  fig = make_subplots(specs=[[{'secondary_y': has_idx}]])
+  fig = make_subplots(
+      rows=2,
+      cols=1,
+      shared_xaxes=True,
+      vertical_spacing=0.05,
+      row_heights=[0.72, 0.28],
+      specs=[[{'secondary_y': has_idx}], [{'secondary_y': False}]],
+  )
 
+  # 1행: 지수 + 종목 주가 + 200MA + 돌파 + 급등/급락
   if has_idx:
     fig.add_trace(
         go.Scatter(
@@ -465,6 +492,8 @@ def _render_clickable_spike_chart(
             line=dict(color='rgba(148, 163, 184, 0.75)', width=1.6),
             hovertemplate=f'{index_name}: %{{y:,.0f}}<br>날짜: %{{x|%Y-%m-%d}}<extra></extra>',
         ),
+        row=1,
+        col=1,
         secondary_y=False,
     )
 
@@ -477,6 +506,8 @@ def _render_clickable_spike_chart(
           line=dict(color='#38bdf8', width=2.0),
           hovertemplate=f'{company_name} 종가: %{{y:,.0f}}원<br>날짜: %{{x|%Y-%m-%d}}<extra></extra>',
       ),
+      row=1,
+      col=1,
       secondary_y=has_idx,
   )
 
@@ -485,11 +516,13 @@ def _render_clickable_spike_chart(
         go.Scatter(
             x=ma_s.index,
             y=ma_s,
-            name='150일선 (13_RS 기준)',
+            name='200일선 (200MA)',
             mode='lines',
-            line=dict(color='#f97316', width=1.6, dash='dash'),
-            hovertemplate='날짜: %{x|%Y-%m-%d}<br>150일선: %{y:,.0f}원<extra></extra>',
+            line=dict(color='#f97316', width=1.7, dash='dash'),
+            hovertemplate='날짜: %{x|%Y-%m-%d}<br>200일선(200MA): %{y:,.0f}원<extra></extra>',
         ),
+        row=1,
+        col=1,
         secondary_y=has_idx,
     )
 
@@ -500,7 +533,7 @@ def _render_clickable_spike_chart(
         go.Scatter(
             x=brk_dates,
             y=brk_prices,
-            name='돌파 (150MA 돌파 & 거래량≥2.0배)',
+            name='돌파 (200MA 돌파 & 거래량≥2.0배)',
             mode='markers',
             marker=dict(
                 symbol='triangle-up',
@@ -510,12 +543,14 @@ def _render_clickable_spike_chart(
             ),
             customdata=list(zip(brk_strs, brk_ratio_txts)),
             hovertemplate=(
-                '<b>⚡ 돌파 (13_RS 기준)</b><br>'
+                '<b>⚡ 200MA 돌파</b><br>'
                 '날짜: %{customdata[0]}<br>'
                 '종가: %{y:,.0f}원<br>'
                 '거래량(4주평균비): %{customdata[1]}<extra></extra>'
             ),
         ),
+        row=1,
+        col=1,
         secondary_y=has_idx,
     )
 
@@ -540,6 +575,8 @@ def _render_clickable_spike_chart(
                 '거래량(4주평균비): %{customdata[3]}<extra></extra>'
             ),
         ),
+        row=1,
+        col=1,
         secondary_y=has_idx,
     )
 
@@ -564,13 +601,40 @@ def _render_clickable_spike_chart(
                 '거래량(4주평균비): %{customdata[3]}<extra></extra>'
             ),
         ),
+        row=1,
+        col=1,
         secondary_y=has_idx,
     )
 
+  # 2행: 거래량 막대 + 4주(20일) 평균 거래량선
+  fig.add_trace(
+      go.Bar(
+          x=vol_s.index,
+          y=vol_s.values,
+          name='거래량',
+          marker_color=bar_colors_plotly,
+          hovertemplate='날짜: %{x|%Y-%m-%d}<br>거래량: %{y:,.0f}주<extra></extra>',
+      ),
+      row=2,
+      col=1,
+  )
+  fig.add_trace(
+      go.Scatter(
+          x=vol_ma20.index,
+          y=vol_ma20.values,
+          name='4주(20일) 평균 거래량',
+          mode='lines',
+          line=dict(color='#facc15', width=1.4),
+          hovertemplate='날짜: %{x|%Y-%m-%d}<br>4주(20일) 평균: %{y:,.0f}주<extra></extra>',
+      ),
+      row=2,
+      col=1,
+  )
+
   brk_summary = (
-      f' | 최근 돌파일: {brk_dates[-1].strftime("%Y-%m-%d")} ({brk_ratios[-1]:.1f}배)'
+      f' | 최근 200MA 돌파일: {brk_dates[-1].strftime("%Y-%m-%d")} ({brk_ratios[-1]:.1f}배)'
       if len(brk_dates) > 0
-      else ' | 기간 내 돌파 미발생'
+      else ' | 기간 내 200MA 돌파 미발생'
   )
 
   fig.update_layout(
@@ -581,8 +645,9 @@ def _render_clickable_spike_chart(
       paper_bgcolor='#0f172a',
       plot_bgcolor='#0f172a',
       font=dict(color='#e2e8f0'),
-      height=470,
+      height=600,
       hovermode='closest',
+      bargap=0.15,
       legend=dict(
           orientation='h',
           yanchor='bottom',
@@ -591,16 +656,48 @@ def _render_clickable_spike_chart(
           x=0,
           font=dict(color='#f8fafc', size=11),
       ),
-      margin=dict(l=45, r=45, t=72, b=40),
+      margin=dict(l=45, r=45, t=78, b=40),
   )
-  fig.update_xaxes(showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#cbd5e1'))
+  fig.update_xaxes(showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#cbd5e1'), row=1, col=1)
+  fig.update_xaxes(showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#cbd5e1'), row=2, col=1)
   if has_idx:
-    fig.update_yaxes(title_text=f'{index_name} 종가', secondary_y=False, showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#cbd5e1'))
-    fig.update_yaxes(title_text=f'{company_name} 종가 (원)', secondary_y=True, showgrid=False, tickfont=dict(color='#38bdf8'))
+    fig.update_yaxes(
+        title_text=f'{index_name} 종가',
+        row=1,
+        col=1,
+        secondary_y=False,
+        showgrid=True,
+        gridcolor='#1e293b',
+        tickfont=dict(color='#cbd5e1'),
+    )
+    fig.update_yaxes(
+        title_text=f'{company_name} 종가 (원)',
+        row=1,
+        col=1,
+        secondary_y=True,
+        showgrid=False,
+        tickfont=dict(color='#38bdf8'),
+    )
   else:
-    fig.update_yaxes(title_text=f'{company_name} 종가 (원)', secondary_y=False, showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#38bdf8'))
+    fig.update_yaxes(
+        title_text=f'{company_name} 종가 (원)',
+        row=1,
+        col=1,
+        secondary_y=False,
+        showgrid=True,
+        gridcolor='#1e293b',
+        tickfont=dict(color='#38bdf8'),
+    )
+  fig.update_yaxes(
+      title_text='거래량',
+      row=2,
+      col=1,
+      showgrid=True,
+      gridcolor='#1e293b',
+      tickfont=dict(color='#cbd5e1'),
+  )
 
-  st.caption('💡 차트의 빨간색(급등) 또는 파란색(급락) 점을 클릭할 때마다 아래 선택 카드가 갱신되며, 노란색 삼각형(▲)은 13_RS 기준 돌파 지점입니다.')
+  st.caption('💡 차트의 빨간색(급등) 또는 파란색(급락) 점을 클릭할 때마다 아래 선택 카드가 갱신되며, 노란색 삼각형(▲)은 200MA 돌파 지점입니다.')
 
   chart_key = f'spike_chart_{ticker}_{start_year}_{end_year}_{threshold}'
   try:
@@ -864,7 +961,7 @@ def render():
   down_days = stock_data[stock_data['Return'] <= -threshold / 100].index
 
   st.markdown('---')
-  st.subheader('📊 주가 & 지수 추이 · 돌파(13_RS) · 급등락 포인트')
+  st.subheader('📊 주가 & 지수 추이 · 돌파(200MA) · 급등락 & 거래량')
 
   kw_to_use = search_keyword if search_keyword else company_name
   _render_clickable_spike_chart(
