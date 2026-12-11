@@ -331,6 +331,26 @@ def _compute_vol_ratio_vs_4w(vol_series: pd.Series, target_date: pd.Timestamp) -
   return curr_vol / avg_prior
 
 
+def _compute_rs_series(close_s: pd.Series, index_data: pd.DataFrame) -> pd.Series:
+  """시장지수 대비 상대강도(RS, 시작일=100 기준 상대강도 지수) 산출"""
+  s_close = pd.to_numeric(close_s, errors='coerce').dropna()
+  if s_close.empty:
+    return pd.Series(dtype=float)
+
+  s_rel = s_close / float(s_close.iloc[0])
+  if isinstance(index_data, pd.DataFrame) and not index_data.empty and 'Close' in index_data.columns:
+    idx_s = pd.to_numeric(index_data['Close'], errors='coerce').dropna()
+    idx_aligned = idx_s.reindex(s_close.index).ffill().bfill()
+    idx_aligned = idx_aligned.replace(0, np.nan)
+    if idx_aligned.notna().any():
+      idx_first = float(idx_aligned.dropna().iloc[0])
+      idx_rel = idx_aligned / idx_first
+      rs_vals = (s_rel / idx_rel) * 100.0
+      return rs_vals.ffill().bfill()
+
+  return (s_rel * 100.0).ffill().bfill()
+
+
 def _detect_breakouts_200ma(
     price_s: pd.Series,
     vol_s: pd.Series,
@@ -430,7 +450,7 @@ def _render_clickable_spike_chart(
     threshold: float,
     kw_to_use: str,
 ):
-  """200MA 돌파 + 최근 돌파일 별도 범례 표기 + 급등/급락 클릭 링크 + 하단 거래량 차트"""
+  """200MA 돌파 + 최근 돌파일(전 구간 수직선·별도 범례) + 급등/급락 클릭 링크 + 거래량 + RS 차트"""
   close_s = pd.to_numeric(stock_data['Close'], errors='coerce').dropna()
   vol_s = (
       pd.to_numeric(stock_data['Volume'], errors='coerce').reindex(close_s.index).fillna(0.0)
@@ -438,6 +458,9 @@ def _render_clickable_spike_chart(
       else pd.Series(0.0, index=close_s.index)
   )
   vol_ma20 = vol_s.rolling(window=20, min_periods=1).mean()
+  rs_s = _compute_rs_series(close_s, index_data)
+  rs_ma50 = rs_s.rolling(window=50, min_periods=10).mean()
+
   ma_s, brk_dates, brk_prices, brk_ratios = _detect_breakouts_200ma(
       close_s, vol_s, ma_win=200, ma_min=40, vol_mult=2.0
   )
@@ -447,6 +470,11 @@ def _render_clickable_spike_chart(
   recent_brk_str = recent_brk_dt.strftime('%Y-%m-%d') if recent_brk_dt is not None else ''
   recent_brk_px = float(brk_prices[-1]) if has_recent_brk else None
   recent_brk_ratio = float(brk_ratios[-1]) if has_recent_brk else 0.0
+  recent_brk_rs = (
+      float(rs_s.loc[recent_brk_dt])
+      if (has_recent_brk and recent_brk_dt is not None and recent_brk_dt in rs_s.index)
+      else None
+  )
 
   prev_brk_dates = brk_dates[:-1] if len(brk_dates) > 1 else pd.DatetimeIndex([])
   prev_brk_prices = brk_prices[:-1] if len(brk_prices) > 1 else []
@@ -458,8 +486,12 @@ def _render_clickable_spike_chart(
   bar_colors_mpl = ['#ef4444' if u else '#3b82f6' for u in is_up_bar]
 
   if not HAS_PLOTLY:
-    fig, (ax1, ax_vol) = plt.subplots(
-        2, 1, figsize=(10, 6.0), sharex=True, gridspec_kw={'height_ratios': [3, 1]}
+    fig, (ax1, ax_vol, ax_rs) = plt.subplots(
+        3,
+        1,
+        figsize=(10, 7.6),
+        sharex=True,
+        gridspec_kw={'height_ratios': [3.0, 1.1, 1.3]},
     )
     if not index_data.empty:
       ax1.plot(index_data.index, index_data['Close'], label=index_name, color='black', alpha=0.6)
@@ -477,8 +509,8 @@ def _render_clickable_spike_chart(
       ax2.scatter(prev_brk_dates, prev_brk_prices, marker='^', color='#fde047', edgecolors='#0f172a', s=75, label='돌파 (200MA+거래량≥2배)', zorder=6)
     if has_recent_brk and recent_brk_dt is not None and recent_brk_px is not None:
       ax2.scatter([recent_brk_dt], [recent_brk_px], marker='*', color='#f59e0b', edgecolors='#ffffff', s=180, label=f'최근 돌파일 ({recent_brk_str})', zorder=7)
-      ax1.axvline(recent_brk_dt, color='#f59e0b', linestyle=':', linewidth=1.3)
-      ax_vol.axvline(recent_brk_dt, color='#f59e0b', linestyle=':', linewidth=1.3)
+      for ax_sub in (ax1, ax_vol, ax_rs):
+        ax_sub.axvline(recent_brk_dt, color='#f59e0b', linestyle='--', linewidth=1.4)
     ax1.set_title(f'{company_name} ({ticker}) vs {index_name} ({start_year} ~ {end_year})', fontsize=12)
     if not index_data.empty:
       lines1, labels1 = ax1.get_legend_handles_labels()
@@ -490,20 +522,34 @@ def _render_clickable_spike_chart(
     ax_vol.bar(vol_s.index, vol_s.values, color=bar_colors_mpl, alpha=0.75, width=1.0, label='거래량')
     ax_vol.plot(vol_ma20.index, vol_ma20.values, color='#f59e0b', linewidth=1.2, label='4주(20일) 평균')
     ax_vol.set_ylabel('거래량')
-    ax_vol.set_xlabel('날짜')
     ax_vol.legend(loc='upper left')
+
+    if not rs_s.empty:
+      ax_rs.plot(rs_s.index, rs_s.values, color='#a855f7', linewidth=1.5, label=f'RS (vs {index_name})')
+      if not rs_ma50.dropna().empty:
+        ax_rs.plot(rs_ma50.index, rs_ma50.values, color='#38bdf8', linestyle='--', linewidth=1.1, label='RS 50일선')
+      if has_recent_brk and recent_brk_dt is not None and recent_brk_rs is not None:
+        ax_rs.scatter([recent_brk_dt], [recent_brk_rs], marker='*', color='#f59e0b', edgecolors='#ffffff', s=140, zorder=7)
+    ax_rs.set_ylabel('RS')
+    ax_rs.set_xlabel('날짜')
+    ax_rs.legend(loc='upper left')
+
     plt.tight_layout()
     st.pyplot(fig)
     return
 
   has_idx = isinstance(index_data, pd.DataFrame) and not index_data.empty and 'Close' in index_data.columns
   fig = make_subplots(
-      rows=2,
+      rows=3,
       cols=1,
       shared_xaxes=True,
-      vertical_spacing=0.05,
-      row_heights=[0.72, 0.28],
-      specs=[[{'secondary_y': has_idx}], [{'secondary_y': False}]],
+      vertical_spacing=0.045,
+      row_heights=[0.54, 0.21, 0.25],
+      specs=[
+          [{'secondary_y': has_idx}],
+          [{'secondary_y': False}],
+          [{'secondary_y': False}],
+      ],
   )
 
   # 1행: 지수 + 종목 주가 + 200MA + 돌파 + 최근 돌파일(별도 범례) + 급등/급락
@@ -606,30 +652,22 @@ def _render_clickable_spike_chart(
         col=1,
         secondary_y=has_idx,
     )
-    fig.add_shape(
-        type='line',
-        x0=recent_x_py,
-        x1=recent_x_py,
-        y0=0,
-        y1=1,
-        xref='x',
-        yref='y domain',
-        line=dict(color='#f59e0b', width=1.4, dash='dot'),
-        opacity=0.85,
-        layer='above',
-    )
-    fig.add_shape(
-        type='line',
-        x0=recent_x_py,
-        x1=recent_x_py,
-        y0=0,
-        y1=1,
-        xref='x2',
-        yref='y2 domain',
-        line=dict(color='#f59e0b', width=1.4, dash='dot'),
-        opacity=0.85,
-        layer='above',
-    )
+
+    # 1행(가격), 2행(거래량), 3행(RS) 세 차트 모두에 최근 돌파일 수직선 관통 표기
+    for y_dom in ('y domain', 'y3 domain', 'y4 domain'):
+      fig.add_shape(
+          type='line',
+          x0=recent_x_py,
+          x1=recent_x_py,
+          y0=0,
+          y1=1,
+          xref='x',
+          yref=y_dom,
+          line=dict(color='#f59e0b', width=1.6, dash='dash'),
+          opacity=0.92,
+          layer='above',
+      )
+
     fig.add_annotation(
         x=0.015,
         y=0.96,
@@ -723,6 +761,57 @@ def _render_clickable_spike_chart(
       col=1,
   )
 
+  # 3행: RS (상대강도 지수)
+  if not rs_s.empty:
+    fig.add_trace(
+        go.Scatter(
+            x=rs_s.index,
+            y=rs_s.values,
+            name=f'RS (vs {index_name})',
+            mode='lines',
+            line=dict(color='#c084fc', width=1.8),
+            hovertemplate='날짜: %{x|%Y-%m-%d}<br>RS: %{y:.2f}<extra></extra>',
+        ),
+        row=3,
+        col=1,
+    )
+    if not rs_ma50.dropna().empty:
+      fig.add_trace(
+          go.Scatter(
+              x=rs_ma50.index,
+              y=rs_ma50.values,
+              name='RS 50일선',
+              mode='lines',
+              line=dict(color='#38bdf8', width=1.2, dash='dot'),
+              hovertemplate='날짜: %{x|%Y-%m-%d}<br>RS 50일선: %{y:.2f}<extra></extra>',
+          ),
+          row=3,
+          col=1,
+      )
+    if has_recent_brk and recent_brk_dt is not None and recent_brk_rs is not None:
+      fig.add_trace(
+          go.Scatter(
+              x=[recent_brk_dt.to_pydatetime()],
+              y=[recent_brk_rs],
+              name=f'최근 돌파일 RS ({recent_brk_str})',
+              mode='markers',
+              showlegend=False,
+              marker=dict(
+                  symbol='star',
+                  size=14,
+                  color='#f59e0b',
+                  line=dict(color='#fef08a', width=1.3),
+              ),
+              hovertemplate=(
+                  '<b>🌟 최근 돌파일 RS</b><br>'
+                  f'날짜: {recent_brk_str}<br>'
+                  'RS: %{y:.2f}<extra></extra>'
+              ),
+          ),
+          row=3,
+          col=1,
+      )
+
   brk_summary = (
       f' | 최근 돌파일: {recent_brk_str} ({recent_brk_ratio:.1f}배)'
       if has_recent_brk
@@ -737,7 +826,7 @@ def _render_clickable_spike_chart(
       paper_bgcolor='#0f172a',
       plot_bgcolor='#0f172a',
       font=dict(color='#e2e8f0'),
-      height=620,
+      height=760,
       hovermode='closest',
       bargap=0.15,
       legend=dict(
@@ -748,10 +837,11 @@ def _render_clickable_spike_chart(
           x=0,
           font=dict(color='#f8fafc', size=11),
       ),
-      margin=dict(l=45, r=45, t=82, b=40),
+      margin=dict(l=45, r=45, t=86, b=40),
   )
   fig.update_xaxes(showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#cbd5e1'), row=1, col=1)
   fig.update_xaxes(showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#cbd5e1'), row=2, col=1)
+  fig.update_xaxes(showgrid=True, gridcolor='#1e293b', tickfont=dict(color='#cbd5e1'), row=3, col=1)
   if has_idx:
     fig.update_yaxes(
         title_text=f'{index_name} 종가',
@@ -788,10 +878,18 @@ def _render_clickable_spike_chart(
       gridcolor='#1e293b',
       tickfont=dict(color='#cbd5e1'),
   )
+  fig.update_yaxes(
+      title_text='RS',
+      row=3,
+      col=1,
+      showgrid=True,
+      gridcolor='#1e293b',
+      tickfont=dict(color='#c084fc'),
+  )
 
   st.caption(
       '💡 차트의 빨간색(급등) 또는 파란색(급락) 점을 클릭할 때마다 아래 선택 카드가 갱신되며, '
-      '별표(★) 및 점선은 <b>최근 돌파일</b>을 나타냅니다.'
+      '노란색 점선 세로선과 별표(★)는 <b>최근 돌파일</b>을 가격·거래량·RS 차트에 함께 표기합니다.'
   )
 
   chart_key = f'spike_chart_{ticker}_{start_year}_{end_year}_{threshold}'
@@ -945,7 +1043,6 @@ def render():
         placeholder='예: 삼성전자, 카페24, 005930',
     ).strip()
 
-  # 기업명이 변경될 때 네이버 뉴스 검색 키워드 기본값을 함께 갱신
   prev_company = st.session_state.get('pa_prev_company_input')
   if prev_company != company_input:
     st.session_state['pa_prev_company_input'] = company_input
@@ -1004,7 +1101,6 @@ def render():
   start_year = int(params.get('start_year') or 2020)
   end_year = int(params.get('end_year') or current_year)
   threshold = float(params.get('threshold') or 5.0)
-  # 실행 후 키워드 입력란을 수정한 경우 즉시 반영
   active_keyword = (
       str(search_keyword).strip()
       if str(search_keyword).strip()
@@ -1074,7 +1170,7 @@ def render():
   down_days = stock_data[stock_data['Return'] <= -threshold / 100].index
 
   st.markdown('---')
-  st.subheader('📊 주가 & 지수 추이 · 돌파(200MA) · 급등락 & 거래량')
+  st.subheader('📊 주가 & 지수 추이 · 돌파(200MA) · 급등락 · 거래량 · RS')
 
   _render_clickable_spike_chart(
       stock_data=stock_data,
