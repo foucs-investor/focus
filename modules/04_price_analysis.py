@@ -55,19 +55,92 @@ def create_naver_news_url(keyword, date):
   return f'https://search.naver.com/search.naver?where=news&query={encoded_kw}&sm=tab_opt&sort=0&photo=0&field=0&pd=3&ds={date_str}&de={date_str}'
 
 
+def _normalize_market(raw_market: str) -> str:
+  m = str(raw_market or '').strip().upper()
+  if 'KOSDAQ' in m or '코스닥' in m or m in {'KQ', 'KOSDAQ GLOBAL'}:
+    return 'KOSDAQ'
+  if 'KOSPI' in m or '코스피' in m or m in {'KS', 'STK', '유가증권'}:
+    return 'KOSPI'
+  return raw_market.strip() if raw_market else 'KOSPI'
+
+
+def _normalize_text(val: str) -> str:
+  return re.sub(r'\s+', '', str(val or '')).strip().lower()
+
+
 @st.cache_data(ttl=3600)
 def get_krx_listing():
-  """KRX 전체 상장 종목 목록 가져오기"""
+  """KRX 전체 상장 종목 목록 가져오기 (컬럼명 표준화)"""
   try:
-    return fdr.StockListing('KRX')
+    df = fdr.StockListing('KRX')
+    if isinstance(df, pd.DataFrame) and not df.empty:
+      rename_map = {}
+      for col in df.columns:
+        c_low = str(col).strip().lower()
+        if c_low in {'code', 'symbol', '종목코드'} and 'Code' not in df.columns:
+          rename_map[col] = 'Code'
+        elif c_low in {'name', '종목명', '기업명'} and 'Name' not in df.columns:
+          rename_map[col] = 'Name'
+        elif c_low in {'market', '시장구분', '시장'} and 'Market' not in df.columns:
+          rename_map[col] = 'Market'
+      if rename_map:
+        df = df.rename(columns=rename_map)
+      if 'Code' in df.columns:
+        df['Code'] = df['Code'].astype(str).str.strip().str.zfill(6)
+      if 'Name' in df.columns:
+        df['Name'] = df['Name'].astype(str).str.strip()
+      if 'Market' in df.columns:
+        df['Market'] = df['Market'].astype(str).apply(_normalize_market)
+      return df
+    return pd.DataFrame()
   except Exception:
     return pd.DataFrame()
+
+
+def _search_naver_autocomplete(query: str, headers: dict):
+  """네이버 주식 자동완성 API를 통한 종목 조회"""
+  q = str(query or '').strip()
+  if not q:
+    return None
+  try:
+    resp = requests.get(
+        'https://ac.stock.naver.com/ac',
+        params={'q': q, 'target': 'stock'},
+        headers=headers,
+        timeout=5,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    items = data.get('items') if isinstance(data, dict) else []
+    if not isinstance(items, list) or not items:
+      return None
+
+    q_norm = _normalize_text(q)
+    # 1순위: 정확 일치 (종목명 또는 종목코드)
+    for it in items:
+      code = str(it.get('code', '')).strip().upper()
+      name = str(it.get('name', '')).strip()
+      mkt = _normalize_market(str(it.get('typeCode', '') or it.get('market', '')))
+      if len(code) == 6 and code.isalnum() and name:
+        if _normalize_text(name) == q_norm or code.lower() == q_norm:
+          return code, name, mkt
+
+    # 2순위: 첫 번째 유효 종목
+    for it in items:
+      code = str(it.get('code', '')).strip().upper()
+      name = str(it.get('name', '')).strip()
+      mkt = _normalize_market(str(it.get('typeCode', '') or it.get('market', '')))
+      if len(code) == 6 and code.isalnum() and name:
+        return code, name, mkt
+  except Exception:
+    pass
+  return None
 
 
 @st.cache_data(ttl=3600)
 def get_ticker_by_name(company_input: str):
   """기업명 또는 종목코드를 받아 (ticker, formal_name, market) 튜플을 반환합니다."""
-  clean_input = company_input.strip()
+  clean_input = str(company_input or '').strip()
   if not clean_input:
     return None, None, 'KOSPI'
 
@@ -81,54 +154,54 @@ def get_ticker_by_name(company_input: str):
       'User-Agent': (
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
           'AppleWebKit/537.36 (KHTML, like Gecko) '
-          'Chrome/120.0.0.0 Safari/537.36'
-      )
+          'Chrome/124.0.0.0 Safari/537.36'
+      ),
+      'Referer': 'https://m.stock.naver.com/',
   }
 
-  # 2. KRX 상장법인 목록에서 조회
+  # 2. 네이버 주식 자동완성 API 우선 조회 ('카페24' 등 신규/특수명 종목 대응)
+  ac_found = _search_naver_autocomplete(clean_input, headers)
+  if ac_found:
+    return ac_found
+
+  # 3. KRX 상장법인 목록에서 조회
   try:
     df_krx = get_krx_listing()
-    if not df_krx.empty and 'Code' in df_krx.columns:
-      # 정확한 검색
-      exact_match = df_krx[
-          df_krx['Name'].astype(str).str.strip().str.upper()
-          == clean_input.upper()
-      ]
+    if not df_krx.empty and 'Code' in df_krx.columns and 'Name' in df_krx.columns:
+      norm_input = _normalize_text(clean_input)
+      norm_names = df_krx['Name'].astype(str).apply(_normalize_text)
+
+      # 정확한 검색 (공백/대소문자 무시)
+      exact_match = df_krx[norm_names == norm_input]
       if not exact_match.empty:
         row = exact_match.iloc[0]
-        market = row['Market'] if 'Market' in row else 'KOSPI'
-        return row['Code'], row['Name'], market
+        market = _normalize_market(row['Market'] if 'Market' in row else 'KOSPI')
+        return str(row['Code']).strip(), str(row['Name']).strip(), market
 
       # 부분 검색
       contains_match = df_krx[
-          df_krx['Name']
-          .astype(str)
-          .str.replace(' ', '')
-          .str.contains(clean_input.replace(' ', ''), case=False)
+          norm_names.str.contains(re.escape(norm_input), case=False, na=False)
       ]
       if not contains_match.empty:
         row = contains_match.iloc[0]
-        market = row['Market'] if 'Market' in row else 'KOSPI'
-        return row['Code'], row['Name'], market
+        market = _normalize_market(row['Market'] if 'Market' in row else 'KOSPI')
+        return str(row['Code']).strip(), str(row['Name']).strip(), market
   except Exception:
     pass
 
-  # 3. 네이버 검색을 통한 티커 추출 (Fallback)
+  # 4. 네이버 검색 페이지를 통한 티커 추출 (Fallback)
   try:
     search_url = f'https://search.naver.com/search.naver?query={urllib.parse.quote(clean_input)}'
     res = requests.get(search_url, headers=headers, timeout=5)
 
-    match = re.search(r'code=([0-9]{6})', res.text)
-    if match:
-      ticker = match.group(1)
-      name, market = get_company_info(ticker)
-      return ticker, name, market
-
-    match2 = re.search(r'item/([0-9]{6})', res.text)
-    if match2:
-      ticker = match2.group(1)
-      name, market = get_company_info(ticker)
-      return ticker, name, market
+    for pattern in [r'code=([0-9A-Za-z]{6})', r'item/([0-9A-Za-z]{6})', r'/stock/([0-9A-Za-z]{6})']:
+      match = re.search(pattern, res.text)
+      if match:
+        ticker = match.group(1).upper()
+        name, market = get_company_info(ticker)
+        if name == f'종목_{ticker}':
+          name = clean_input
+        return ticker, name, market
   except Exception:
     pass
 
@@ -137,29 +210,47 @@ def get_ticker_by_name(company_input: str):
 
 def get_company_info(ticker):
   """티커 6자리로 회사명과 시장 구분 반환"""
+  t_clean = str(ticker or '').strip().upper()
   df = get_krx_listing()
   if not df.empty and 'Code' in df.columns:
-    match = df[df['Code'] == ticker]
+    match = df[df['Code'].astype(str).str.upper() == t_clean]
     if not match.empty:
-      name = match['Name'].values[0]
-      market = (
+      name = str(match['Name'].values[0]).strip() if 'Name' in match.columns else f'종목_{t_clean}'
+      market = _normalize_market(
           match['Market'].values[0] if 'Market' in match.columns else 'KOSPI'
       )
       return name, market
-  return f'종목_{ticker}', 'KOSPI'
+
+  headers = {
+      'User-Agent': (
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+          'AppleWebKit/537.36 (KHTML, like Gecko) '
+          'Chrome/124.0.0.0 Safari/537.36'
+      ),
+      'Referer': 'https://m.stock.naver.com/',
+  }
+  ac_found = _search_naver_autocomplete(t_clean, headers)
+  if ac_found:
+    _, ac_name, ac_mkt = ac_found
+    return ac_name, ac_mkt
+
+  return f'종목_{t_clean}', 'KOSPI'
 
 
 def fetch_price_data(symbol: str, start_date: str, end_date: str):
   """FinanceDataReader 실패 시 yfinance로 자동 이중화 수집하는 안전 함수"""
-  clean_code = ''.join(filter(str.isdigit, str(symbol)))
+  clean_code = str(symbol or '').strip().upper()
+  is_index = clean_code in {'KS11', 'KQ11', '^KS11', '^KQ11'}
 
-  # 지수 티커인 경우 처리 (KS11, KQ11)
-  is_index = symbol in ['KS11', 'KQ11']
+  if clean_code == '^KS11':
+    clean_code = 'KS11'
+  elif clean_code == '^KQ11':
+    clean_code = 'KQ11'
 
   # 1차 시도: FinanceDataReader
   try:
-    df = fdr.DataReader(symbol if is_index else clean_code, start_date, end_date)
-    if not df.empty and 'Close' in df.columns:
+    df = fdr.DataReader(clean_code, start_date, end_date)
+    if isinstance(df, pd.DataFrame) and not df.empty and 'Close' in df.columns:
       df.index = pd.to_datetime(df.index)
       return df[['Close']].dropna()
   except Exception:
@@ -168,9 +259,9 @@ def fetch_price_data(symbol: str, start_date: str, end_date: str):
   # 2차 시도: yfinance 우회 수집
   yf_candidates = []
   if is_index:
-    yf_candidates = ['^KS11'] if symbol == 'KS11' else ['^KQ11']
+    yf_candidates = ['^KS11'] if clean_code == 'KS11' else ['^KQ11']
   else:
-    yf_candidates = [f'{clean_code}.KS', f'{clean_code}.KQ']
+    yf_candidates = [f'{clean_code}.KQ', f'{clean_code}.KS']
 
   for yf_ticker in yf_candidates:
     try:
@@ -261,7 +352,7 @@ def render():
     company_input = st.text_input(
         '기업명 또는 종목코드',
         value='삼성전자',
-        placeholder='예: 삼성전자, 펌텍코리아, 005930',
+        placeholder='예: 삼성전자, 카페24, 005930',
     ).strip()
 
   current_year = datetime.now().year
