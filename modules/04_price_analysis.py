@@ -10,6 +10,13 @@ import streamlit as st
 import FinanceDataReader as fdr
 import yfinance as yf
 
+try:
+  import plotly.graph_objects as go
+
+  HAS_PLOTLY = True
+except ImportError:
+  HAS_PLOTLY = False
+
 # openpyxl 예외 처리 (미설치 시 엑셀 다운로드 fallback 대처)
 try:
   from openpyxl import Workbook
@@ -116,7 +123,6 @@ def _search_naver_autocomplete(query: str, headers: dict):
       return None
 
     q_norm = _normalize_text(q)
-    # 1순위: 정확 일치 (종목명 또는 종목코드)
     for it in items:
       code = str(it.get('code', '')).strip().upper()
       name = str(it.get('name', '')).strip()
@@ -125,7 +131,6 @@ def _search_naver_autocomplete(query: str, headers: dict):
         if _normalize_text(name) == q_norm or code.lower() == q_norm:
           return code, name, mkt
 
-    # 2순위: 첫 번째 유효 종목
     for it in items:
       code = str(it.get('code', '')).strip().upper()
       name = str(it.get('name', '')).strip()
@@ -144,7 +149,6 @@ def get_ticker_by_name(company_input: str):
   if not clean_input:
     return None, None, 'KOSPI'
 
-  # 1. 사용자가 6자리 숫자 종목코드를 직접 입력한 경우
   if clean_input.isdigit() and len(clean_input) == 6:
     ticker = clean_input
     name, market = get_company_info(ticker)
@@ -159,26 +163,22 @@ def get_ticker_by_name(company_input: str):
       'Referer': 'https://m.stock.naver.com/',
   }
 
-  # 2. 네이버 주식 자동완성 API 우선 조회 ('카페24' 등 신규/특수명 종목 대응)
   ac_found = _search_naver_autocomplete(clean_input, headers)
   if ac_found:
     return ac_found
 
-  # 3. KRX 상장법인 목록에서 조회
   try:
     df_krx = get_krx_listing()
     if not df_krx.empty and 'Code' in df_krx.columns and 'Name' in df_krx.columns:
       norm_input = _normalize_text(clean_input)
       norm_names = df_krx['Name'].astype(str).apply(_normalize_text)
 
-      # 정확한 검색 (공백/대소문자 무시)
       exact_match = df_krx[norm_names == norm_input]
       if not exact_match.empty:
         row = exact_match.iloc[0]
         market = _normalize_market(row['Market'] if 'Market' in row else 'KOSPI')
         return str(row['Code']).strip(), str(row['Name']).strip(), market
 
-      # 부분 검색
       contains_match = df_krx[
           norm_names.str.contains(re.escape(norm_input), case=False, na=False)
       ]
@@ -189,7 +189,6 @@ def get_ticker_by_name(company_input: str):
   except Exception:
     pass
 
-  # 4. 네이버 검색 페이지를 통한 티커 추출 (Fallback)
   try:
     search_url = f'https://search.naver.com/search.naver?query={urllib.parse.quote(clean_input)}'
     res = requests.get(search_url, headers=headers, timeout=5)
@@ -247,7 +246,6 @@ def fetch_price_data(symbol: str, start_date: str, end_date: str):
   elif clean_code == '^KQ11':
     clean_code = 'KQ11'
 
-  # 1차 시도: FinanceDataReader
   try:
     df = fdr.DataReader(clean_code, start_date, end_date)
     if isinstance(df, pd.DataFrame) and not df.empty and 'Close' in df.columns:
@@ -256,7 +254,6 @@ def fetch_price_data(symbol: str, start_date: str, end_date: str):
   except Exception:
     pass
 
-  # 2차 시도: yfinance 우회 수집
   yf_candidates = []
   if is_index:
     yf_candidates = ['^KS11'] if clean_code == 'KS11' else ['^KQ11']
@@ -271,7 +268,6 @@ def fetch_price_data(symbol: str, start_date: str, end_date: str):
       if df.empty:
         continue
 
-      # yfinance MultiIndex 컬럼 정제
       if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
@@ -331,6 +327,189 @@ def create_excel_report(table_data, ticker, company_name):
   return output
 
 
+def _render_clickable_spike_chart(
+    stock_data: pd.DataFrame,
+    index_data: pd.DataFrame,
+    up_days: pd.DatetimeIndex,
+    down_days: pd.DatetimeIndex,
+    company_name: str,
+    ticker: str,
+    index_name: str,
+    start_year: int,
+    end_year: int,
+    threshold: float,
+    kw_to_use: str,
+):
+  """급등/급락 포인트를 클릭하면 해당일 네이버 뉴스 링크가 바로 작동하는 차트 렌더링"""
+  if not HAS_PLOTLY:
+    fig, ax1 = plt.subplots(figsize=(10, 4.5))
+    if not index_data.empty:
+      ax1.plot(index_data.index, index_data['Close'], label=index_name, color='black', alpha=0.6)
+      ax1.set_xlabel('날짜')
+      ax1.set_ylabel(f'{index_name} 종가', color='black')
+    ax2 = ax1.twinx() if not index_data.empty else ax1
+    ax2.plot(stock_data.index, stock_data['Close'], label=company_name, color='#1f77b4', linewidth=1.2)
+    ax2.set_ylabel(f'{company_name} 종가', color='#1f77b4')
+    if len(up_days) > 0:
+      ax2.scatter(up_days, stock_data.loc[up_days]['Close'], color='red', s=45, label=f'급등 (≥+{threshold}%)', zorder=5)
+    if len(down_days) > 0:
+      ax2.scatter(down_days, stock_data.loc[down_days]['Close'], color='blue', s=45, label=f'급락 (≤-{threshold}%)', zorder=5)
+    plt.title(f'{company_name} ({ticker}) vs {index_name} ({start_year} ~ {end_year})', fontsize=12)
+    if not index_data.empty:
+      lines1, labels1 = ax1.get_legend_handles_labels()
+      lines2, labels2 = ax2.get_legend_handles_labels()
+      ax1.legend(lines1 + lines2, labels1 + labels2, loc='upper left')
+    else:
+      ax2.legend(loc='upper left')
+    plt.tight_layout()
+    st.pyplot(fig)
+    return
+
+  from plotly.subplots import make_subplots
+
+  has_idx = isinstance(index_data, pd.DataFrame) and not index_data.empty and 'Close' in index_data.columns
+  fig = make_subplots(specs=[[{'secondary_y': has_idx}]])
+
+  if has_idx:
+    fig.add_trace(
+        go.Scatter(
+            x=index_data.index,
+            y=index_data['Close'],
+            name=index_name,
+            mode='lines',
+            line=dict(color='rgba(100, 116, 139, 0.75)', width=1.6),
+            hovertemplate=f'{index_name}: %{{y:,.0f}}<br>날짜: %{{x|%Y-%m-%d}}<extra></extra>',
+        ),
+        secondary_y=False,
+    )
+
+  fig.add_trace(
+      go.Scatter(
+          x=stock_data.index,
+          y=stock_data['Close'],
+          name=company_name,
+          mode='lines',
+          line=dict(color='#2563eb', width=2.0),
+          hovertemplate=f'{company_name} 종가: %{{y:,.0f}}원<br>날짜: %{{x|%Y-%m-%d}}<extra></extra>',
+      ),
+      secondary_y=has_idx,
+  )
+
+  if len(up_days) > 0:
+    up_df = stock_data.loc[up_days]
+    up_dates_str = [d.strftime('%Y-%m-%d') for d in up_days]
+    up_rets = [float(r * 100) for r in up_df['Return']]
+    up_urls = [create_naver_news_url(kw_to_use, d) for d in up_days]
+    fig.add_trace(
+        go.Scatter(
+            x=up_days,
+            y=up_df['Close'],
+            name=f'급등 (≥+{threshold}%) — 클릭 시 뉴스 열기',
+            mode='markers',
+            marker=dict(color='#ef4444', size=10, line=dict(color='#ffffff', width=1.2)),
+            customdata=list(zip(up_dates_str, up_rets, up_urls)),
+            hovertemplate=(
+                '<b>🔺 급등일 (클릭하여 뉴스 이동)</b><br>'
+                '날짜: %{customdata[0]}<br>'
+                '종가: %{y:,.0f}원 (%{customdata[1]:+.2f}%)<extra></extra>'
+            ),
+        ),
+        secondary_y=has_idx,
+    )
+
+  if len(down_days) > 0:
+    down_df = stock_data.loc[down_days]
+    down_dates_str = [d.strftime('%Y-%m-%d') for d in down_days]
+    down_rets = [float(r * 100) for r in down_df['Return']]
+    down_urls = [create_naver_news_url(kw_to_use, d) for d in down_days]
+    fig.add_trace(
+        go.Scatter(
+            x=down_days,
+            y=down_df['Close'],
+            name=f'급락 (≤-{threshold}%) — 클릭 시 뉴스 열기',
+            mode='markers',
+            marker=dict(color='#3b82f6', size=10, line=dict(color='#ffffff', width=1.2)),
+            customdata=list(zip(down_dates_str, down_rets, down_urls)),
+            hovertemplate=(
+                '<b>🔹 급락일 (클릭하여 뉴스 이동)</b><br>'
+                '날짜: %{customdata[0]}<br>'
+                '종가: %{y:,.0f}원 (%{customdata[1]:+.2f}%)<extra></extra>'
+            ),
+        ),
+        secondary_y=has_idx,
+    )
+
+  fig.update_layout(
+      title=f'{company_name} ({ticker}) vs {index_name} ({start_year} ~ {end_year})',
+      height=460,
+      hovermode='closest',
+      legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='left', x=0),
+      margin=dict(l=40, r=40, t=65, b=40),
+  )
+  if has_idx:
+    fig.update_yaxes(title_text=f'{index_name} 종가', secondary_y=False)
+    fig.update_yaxes(title_text=f'{company_name} 종가 (원)', secondary_y=True)
+  else:
+    fig.update_yaxes(title_text=f'{company_name} 종가 (원)', secondary_y=False)
+
+  st.caption('💡 차트의 빨간색(급등) 또는 파란색(급락) 점을 클릭하면 해당 날짜의 네이버 뉴스 링크가 아래에 바로 활성화됩니다.')
+
+  chart_key = f'spike_chart_{ticker}_{start_year}_{end_year}_{threshold}'
+  try:
+    event = st.plotly_chart(
+        fig,
+        use_container_width=True,
+        on_select='rerun',
+        selection_mode=('points',),
+        key=chart_key,
+    )
+  except TypeError:
+    st.plotly_chart(fig, use_container_width=True, key=f'{chart_key}_static')
+    return
+
+  selected_points = []
+  if event and isinstance(event, dict):
+    selected_points = event.get('selection', {}).get('points', []) or []
+  elif event is not None and hasattr(event, 'selection'):
+    selected_points = getattr(event.selection, 'points', []) or []
+
+  if selected_points:
+    pt = selected_points[0]
+    pt_x = pt.get('x') if isinstance(pt, dict) else getattr(pt, 'x', None)
+    pt_custom = pt.get('customdata') if isinstance(pt, dict) else getattr(pt, 'customdata', None)
+
+    if isinstance(pt_custom, (list, tuple)) and len(pt_custom) >= 3:
+      d_str, ret_val, news_url = pt_custom[0], float(pt_custom[1]), str(pt_custom[2])
+    elif pt_x:
+      ts = pd.to_datetime(pt_x)
+      d_str = ts.strftime('%Y-%m-%d')
+      ret_val = float(stock_data.loc[ts]['Return'] * 100) if ts in stock_data.index and pd.notna(stock_data.loc[ts]['Return']) else 0.0
+      news_url = create_naver_news_url(kw_to_use, ts)
+    else:
+      return
+
+    badge = '🔺 급등' if ret_val >= 0 else '🔹 급락'
+    st.success(
+        f'**{badge} 선택일: {d_str}** ({ret_val:+.2f}%) — '
+        f'[📰 {d_str} 네이버 뉴스 바로 열기 ↗]({news_url})'
+    )
+    safe_url = news_url.replace("'", "%27")
+    st.components.v1.html(
+        f"""
+        <script>
+          (function() {{
+            const targetUrl = '{safe_url}';
+            if (window.__lastOpenedSpikeUrl !== targetUrl) {{
+              window.__lastOpenedSpikeUrl = targetUrl;
+              window.open(targetUrl, '_blank', 'noopener,noreferrer');
+            }}
+          }})();
+        </script>
+        """,
+        height=0,
+    )
+
+
 # ==============================================================================
 # 5. Streamlit 화면 메인 랜더링 함수
 # ==============================================================================
@@ -343,7 +522,6 @@ def render():
       ' **급등락한 날짜의 네이버 뉴스**를 빠르게 조회합니다.'
   )
 
-  # 사이드바/상단 설정 영역
   st.subheader('📌 분석 조건 설정')
 
   col1, col2, col3 = st.columns([1.5, 1, 1])
@@ -388,184 +566,151 @@ def render():
     )
 
   if st.button('🚀 가격 분석 실행', type='primary', use_container_width=True):
-    if not company_input:
-      st.error('⚠️ 기업명 또는 종목코드를 입력해주세요.')
-      return
+    st.session_state['price_analysis_active'] = True
+    st.session_state['price_analysis_params'] = {
+        'company_input': company_input,
+        'start_year': int(start_year),
+        'end_year': int(end_year),
+        'threshold': float(threshold),
+        'search_keyword': search_keyword,
+    }
 
-    if start_year > end_year:
-      st.error('⚠️ 시작 년도가 종료 년도보다 클 수 없습니다.')
-      return
+  if not st.session_state.get('price_analysis_active'):
+    return
 
-    # 1. 기업명 -> 종목코드(티커) 변환
-    with st.spinner(f"'{company_input}' 종목 정보를 조회 중..."):
-      ticker, formal_name, market = get_ticker_by_name(company_input)
+  params = st.session_state.get('price_analysis_params') or {}
+  company_input = str(params.get('company_input') or '').strip()
+  start_year = int(params.get('start_year') or 2020)
+  end_year = int(params.get('end_year') or current_year)
+  threshold = float(params.get('threshold') or 5.0)
+  search_keyword = str(params.get('search_keyword') or company_input)
 
-    if not ticker:
-      st.error(
-          f"❌ '{company_input}'에 대한 종목코드를 찾을 수 없습니다."
-          ' 정확한 기업명이나 6자리 종목코드를 입력해주세요.'
-      )
-      return
+  if not company_input:
+    st.error('⚠️ 기업명 또는 종목코드를 입력해주세요.')
+    return
 
-    company_name = formal_name if formal_name else company_input
-    start_date = f'{start_year}-01-01'
-    end_date = f'{end_year}-12-31'
+  if start_year > end_year:
+    st.error('⚠️ 시작 년도가 종료 년도보다 클 수 없습니다.')
+    return
 
-    index_ticker = 'KS11' if 'KOSDAQ' not in str(market).upper() else 'KQ11'
-    index_name = 'KOSPI' if index_ticker == 'KS11' else 'KOSDAQ'
+  with st.spinner(f"'{company_input}' 종목 정보를 조회 중..."):
+    ticker, formal_name, market = get_ticker_by_name(company_input)
 
-    st.success(
-        f'선택 종목: **{company_name}** ({ticker}) | 시장: **{market}** | 비교'
-        f' 지수: **{index_name}** | 변동률 기준: **±{threshold}%**'
+  if not ticker:
+    st.error(
+        f"❌ '{company_input}'에 대한 종목코드를 찾을 수 없습니다."
+        ' 정확한 기업명이나 6자리 종목코드를 입력해주세요.'
+    )
+    return
+
+  company_name = formal_name if formal_name else company_input
+  start_date = f'{start_year}-01-01'
+  end_date = f'{end_year}-12-31'
+
+  index_ticker = 'KS11' if 'KOSDAQ' not in str(market).upper() else 'KQ11'
+  index_name = 'KOSPI' if index_ticker == 'KS11' else 'KOSDAQ'
+
+  st.success(
+      f'선택 종목: **{company_name}** ({ticker}) | 시장: **{market}** | 비교'
+      f' 지수: **{index_name}** | 변동률 기준: **±{threshold}%**'
+  )
+
+  with st.spinner('주가 및 시장 지수 데이터를 가져오는 중...'):
+    stock_data = fetch_price_data(ticker, start_date, end_date)
+    index_data = fetch_price_data(index_ticker, start_date, end_date)
+
+  if stock_data.empty:
+    st.error(
+        f'❌ [{company_name}({ticker})] 종목의 주가 데이터를 불러오지'
+        ' 못했습니다. 종목코드를 다시 확인해 주세요.'
+    )
+    return
+
+  if index_data.empty:
+    st.warning(
+        f'⚠️ {index_name} 지수 데이터를 불러오지 못해 종목 차트만'
+        ' 표시합니다.'
     )
 
-    # 2. 데이터 수집 (FinanceDataReader + yfinance 이중화)
-    with st.spinner('주가 및 시장 지수 데이터를 가져오는 중...'):
-      stock_data = fetch_price_data(ticker, start_date, end_date)
-      index_data = fetch_price_data(index_ticker, start_date, end_date)
+  stock_data = stock_data.copy()
+  stock_data['Return'] = stock_data['Close'].pct_change()
 
-    if stock_data.empty:
-      st.error(
-          f'❌ [{company_name}({ticker})] 종목의 주가 데이터를 불러오지'
-          ' 못했습니다. 종목코드를 다시 확인해 주세요.'
-      )
-      return
+  up_days = stock_data[stock_data['Return'] >= threshold / 100].index
+  down_days = stock_data[stock_data['Return'] <= -threshold / 100].index
 
-    if index_data.empty:
-      st.warning(
-          f'⚠️ {index_name} 지수 데이터를 불러오지 못해 종목 차트만'
-          ' 표시합니다.'
-      )
+  st.markdown('---')
+  st.subheader('📊 주가 & 지수 추이 및 급등락 포인트')
 
-    # 3. 변동률 산출
-    stock_data = stock_data.copy()
-    stock_data['Return'] = stock_data['Close'].pct_change()
+  kw_to_use = search_keyword if search_keyword else company_name
+  _render_clickable_spike_chart(
+      stock_data=stock_data,
+      index_data=index_data,
+      up_days=up_days,
+      down_days=down_days,
+      company_name=company_name,
+      ticker=ticker,
+      index_name=index_name,
+      start_year=start_year,
+      end_year=end_year,
+      threshold=threshold,
+      kw_to_use=kw_to_use,
+  )
 
-    up_days = stock_data[stock_data['Return'] >= threshold / 100].index
-    down_days = stock_data[stock_data['Return'] <= -threshold / 100].index
+  table_data = []
+  for date in list(up_days) + list(down_days):
+    try:
+      daily_change = stock_data.loc[date]['Return'] * 100
+      url = create_naver_news_url(kw_to_use, date)
+      table_data.append([date.strftime('%Y-%m-%d'), daily_change, url])
+    except Exception:
+      continue
 
-    # 4. 차트 시각화
-    st.markdown('---')
-    st.subheader('📊 주가 & 지수 추이 및 급등락 포인트')
+  st.markdown('---')
+  st.subheader(
+      f'🔔 급등락 날짜 및 네이버 뉴스 검색 ({len(table_data)}건)'
+  )
 
-    fig, ax1 = plt.subplots(figsize=(10, 4.5))
-
-    if not index_data.empty:
-      ax1.plot(
-          index_data.index,
-          index_data['Close'],
-          label=index_name,
-          color='black',
-          alpha=0.6,
-      )
-      ax1.set_xlabel('날짜')
-      ax1.set_ylabel(f'{index_name} 종가', color='black')
-
-    ax2 = ax1.twinx() if not index_data.empty else ax1
-    ax2.plot(
-        stock_data.index,
-        stock_data['Close'],
-        label=company_name,
-        color='#1f77b4',
-        linewidth=1.2,
+  if not table_data:
+    st.info(
+        f'선택한 기간 동안 변동률 ±{threshold}% 이상의 급등락 발생일이'
+        ' 없습니다.'
     )
-    ax2.set_ylabel(f'{company_name} 종가', color='#1f77b4')
+    return
 
-    if len(up_days) > 0:
-      ax2.scatter(
-          up_days,
-          stock_data.loc[up_days]['Close'],
-          color='red',
-          s=45,
-          label=f'급등 (≥+{threshold}%)',
-          zorder=5,
-      )
-    if len(down_days) > 0:
-      ax2.scatter(
-          down_days,
-          stock_data.loc[down_days]['Close'],
-          color='blue',
-          s=45,
-          label=f'급락 (≤-{threshold}%)',
-          zorder=5,
-      )
+  df = pd.DataFrame(table_data, columns=['날짜', '변동률_raw', '네이버 뉴스'])
+  df = df.sort_values(by='날짜', ascending=False)
+  df['증감율'] = df['변동률_raw'].apply(
+      lambda x: f'🔺 상승 {x:.2f}%' if x > 0 else f'🔹 하락 {abs(x):.2f}%'
+  )
 
-    plt.title(
-        f'{company_name} ({ticker}) vs {index_name} ({start_year} ~'
-        f' {end_year})',
-        fontsize=12,
-    )
+  excel_bytes = create_excel_report(table_data, ticker, company_name)
+  download_filename = f'stock_news_{ticker}_{start_year}_{end_year}.xlsx'
 
-    if not index_data.empty:
-      lines1, labels1 = ax1.get_legend_handles_labels()
-      lines2, labels2 = ax2.get_legend_handles_labels()
-      ax1.legend(lines1 + lines2, labels1 + labels2, loc='upper left')
-    else:
-      ax2.legend(loc='upper left')
+  st.download_button(
+      label='📥 엑셀 파일 다운로드 (하이퍼링크 포함)',
+      data=excel_bytes,
+      file_name=download_filename,
+      mime=(
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      ),
+      type='primary',
+  )
 
-    plt.tight_layout()
-    st.pyplot(fig)
+  st.write('')
 
-    # 5. 급등락 날짜 목록 및 네이버 뉴스 URL
-    table_data = []
-    kw_to_use = search_keyword if search_keyword else company_name
-
-    for date in list(up_days) + list(down_days):
-      try:
-        daily_change = stock_data.loc[date]['Return'] * 100
-        url = create_naver_news_url(kw_to_use, date)
-        table_data.append([date.strftime('%Y-%m-%d'), daily_change, url])
-      except Exception:
-        continue
-
-    st.markdown('---')
-    st.subheader(
-        f'🔔 급등락 날짜 및 네이버 뉴스 검색 ({len(table_data)}건)'
-    )
-
-    if not table_data:
-      st.info(
-          f'선택한 기간 동안 변동률 ±{threshold}% 이상의 급등락 발생일이'
-          ' 없습니다.'
-      )
-      return
-
-    df = pd.DataFrame(table_data, columns=['날짜', '변동률_raw', '네이버 뉴스'])
-    df = df.sort_values(by='날짜', ascending=False)
-    df['증감율'] = df['변동률_raw'].apply(
-        lambda x: f'🔺 상승 {x:.2f}%' if x > 0 else f'🔹 하락 {abs(x):.2f}%'
-    )
-
-    # 엑셀 다운로드 버튼
-    excel_bytes = create_excel_report(table_data, ticker, company_name)
-    download_filename = f'stock_news_{ticker}_{start_year}_{end_year}.xlsx'
-
-    st.download_button(
-        label='📥 엑셀 파일 다운로드 (하이퍼링크 포함)',
-        data=excel_bytes,
-        file_name=download_filename,
-        mime=(
-            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        ),
-        type='primary',
-    )
-
-    st.write('')
-
-    # Streamlit 대화형 테이블
-    show_df = df[['날짜', '증감율', '네이버 뉴스']].copy()
-    st.dataframe(
-        show_df,
-        column_config={
-            '날짜': st.column_config.TextColumn('날짜', width='small'),
-            '증감율': st.column_config.TextColumn('증감율', width='medium'),
-            '네이버 뉴스': st.column_config.LinkColumn(
-                '네이버 뉴스', display_text='해당일 뉴스 보기'
-            ),
-        },
-        hide_index=True,
-        use_container_width=True,
-    )
+  show_df = df[['날짜', '증감율', '네이버 뉴스']].copy()
+  st.dataframe(
+      show_df,
+      column_config={
+          '날짜': st.column_config.TextColumn('날짜', width='small'),
+          '증감율': st.column_config.TextColumn('증감율', width='medium'),
+          '네이버 뉴스': st.column_config.LinkColumn(
+              '네이버 뉴스', display_text='해당일 뉴스 보기'
+          ),
+      },
+      hide_index=True,
+      use_container_width=True,
+  )
 
 
 if __name__ == '__main__':
