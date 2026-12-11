@@ -93,7 +93,6 @@ class FinQuestMCPClient:
         },
         req_id=1,
     )
-    # initialized 알림 전송 (실패해도 본 연결엔 지장 없도록 예외 흡수)
     try:
       self._post_rpc('notifications/initialized', params=None, req_id=None)
     except Exception:
@@ -131,34 +130,59 @@ class FinQuestMCPClient:
     return {'messages': msgs}
 
 
+def _clean_search_query(question: str, company_hint: str = '') -> str:
+  """검색 도구에 전달할 핵심 질의 문장을 정제"""
+  q = (question or '').strip()
+  # '-> ...' 꼬리 지시문 제거 및 양끝 따옴표 정리
+  q = re.split(r'\s*->\s*', q, maxsplit=1)[0].strip()
+  q = q.strip('"\'“”‘’').strip()
+
+  c = (company_hint or '').strip()
+  if c and c not in q:
+    return f'{c} {q}'.strip()
+  return q
+
+
 def _extract_text_from_tool_result(result: dict) -> str:
   """MCP tools/call result 객체에서 읽기 쉬운 텍스트/JSON을 추출"""
   if not isinstance(result, dict):
-    return str(result)
+    text = str(result or '').strip()
+    return text if text else '(응답 없음)'
 
   parts = []
   content = result.get('content')
   if isinstance(content, list):
     for item in content:
       if not isinstance(item, dict):
-        parts.append(str(item))
+        s = str(item or '').strip()
+        if s:
+          parts.append(s)
         continue
       item_type = item.get('type')
-      if item_type == 'text' and 'text' in item:
-        parts.append(str(item['text']))
+      if item_type == 'text' and item.get('text') is not None:
+        t = str(item.get('text')).strip()
+        if t:
+          parts.append(t)
       elif item_type == 'resource' and isinstance(item.get('resource'), dict):
         res = item['resource']
-        parts.append(str(res.get('text') or json.dumps(res, ensure_ascii=False, indent=2)))
+        t = str(res.get('text') or json.dumps(res, ensure_ascii=False, indent=2)).strip()
+        if t:
+          parts.append(t)
       else:
         parts.append(json.dumps(item, ensure_ascii=False, indent=2))
 
   if not parts:
-    if 'structuredContent' in result:
+    if result.get('structuredContent') is not None:
       parts.append(json.dumps(result['structuredContent'], ensure_ascii=False, indent=2))
-    else:
-      parts.append(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result.get('messages') is not None:
+      parts.append(json.dumps(result['messages'], ensure_ascii=False, indent=2))
 
-  return '\n\n'.join(parts).strip()
+  joined = '\n\n'.join(parts).strip()
+  if not joined:
+    if result.get('isError'):
+      return '(도구 실행 중 오류 응답이 반환되었으나 상세 텍스트가 비어 있습니다.)'
+    return '(검색된 공시 본문이 없습니다. 종목명이나 질문을 더 간단히 입력해 보세요.)'
+  return joined
 
 
 def _guess_arguments_from_question(tool: dict, question: str, company_hint: str = '') -> dict:
@@ -168,9 +192,9 @@ def _guess_arguments_from_question(tool: dict, question: str, company_hint: str 
   required = set(schema.get('required') or [])
   args = {}
 
-  q_clean = (question or '').strip()
+  q_clean = _clean_search_query(question, company_hint)
   c_clean = (company_hint or '').strip()
-  code_match = re.search(r'\b(\d{6})\b', f'{c_clean} {q_clean}')
+  code_match = re.search(r'\b(\d{6})\b', f'{c_clean} {question or ""}')
   stock_code = code_match.group(1) if code_match else ''
 
   for prop_name, prop_def in props.items():
@@ -273,7 +297,7 @@ def render():
     with c2:
       question = st.text_input(
           '공시 내용에 대해 궁금한 점',
-          placeholder='예: 최근 영업이익이 변동한 이유와 주요 공시 내용을 알려줘',
+          placeholder='예: 삼성전자 최근 분기 영업이익 증가 원인',
           key='finquest_question_input',
       ).strip()
 
@@ -310,6 +334,7 @@ def render():
                     'tool': selected_tool.get('name'),
                     'args': inferred_args,
                     'answer': answer_text,
+                    'raw_result': raw_res,
                 },
             )
           except Exception as e:
@@ -357,6 +382,7 @@ def render():
                       'tool': chosen_name,
                       'args': parsed_args,
                       'answer': answer_text,
+                      'raw_result': raw_res,
                   },
               )
             except Exception as e:
@@ -374,6 +400,9 @@ def render():
         st.markdown(f"**Q. {title_prefix}{item['question']}**")
         st.caption(f"사용 도구: `{item['tool']}` | 전달 인자: `{json.dumps(item['args'], ensure_ascii=False)}`")
         st.markdown(item['answer'])
+        if 'raw_result' in item:
+          with st.expander('원본 MCP 응답 확인', expanded=False):
+            st.json(item['raw_result'])
 
 
 if __name__ == '__main__':
