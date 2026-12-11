@@ -9,7 +9,7 @@ import streamlit as st
 # ==============================================================================
 MENU_NAME = '공시에서 물어보기'
 FINQUEST_MCP_URL = 'https://mcp.finquest.space/public/mcp'
-DEFAULT_KOREA_STOCK_MCP_URL = ' https://github.com/jjlabsio/korea-stock-mcp'
+DEFAULT_KOREA_STOCK_MCP_URL = 'https://github.com/jjlabsio/korea-stock-mcp'
 DEFAULT_DART_API_KEY = '730030e29ac752da5c92b237dca76536e6819664'
 
 
@@ -105,7 +105,7 @@ class MCPHttpClient:
         params={
             'protocolVersion': '2024-11-05',
             'capabilities': {},
-            'clientInfo': {'name': 'streamlit-focus-app', 'version': '1.2.1'},
+            'clientInfo': {'name': 'streamlit-focus-app', 'version': '1.2.2'},
         },
         req_id=1,
     )
@@ -207,7 +207,7 @@ def _extract_keyword_query(question: str, company_hint: str = '') -> str:
       '원인이', '원인을', '동안', '최근', '분기', '회사', '공시', '문장으로',
       '보고서에', '쓴', '출처', '항목과', '같이', '인용합니다', '비중이', '비중은',
       '찾아줘', '찾아주세요', '뽑아줘', '선별해줘', '이면서', '넘게', '늘어난',
-      '상승한', '하락한', '주가가', '이상', '이하',
+      '상승한', '하락한', '주가가', '이상', '이하', '언급한',
   }
   tokens = []
   for tok in q.split():
@@ -227,6 +227,8 @@ def _is_empty_mcp_text(text: str) -> bool:
   if t.startswith('(검색된 공시 본문이 없습니다'):
     return True
   if '사업보고서 표' in t and '나오는 회사가 없습니다' in t:
+    return True
+  if 'MCP error -32602' in t or 'Input validation error' in t:
     return True
   return False
 
@@ -528,6 +530,8 @@ def _rank_tools_for_question(tools: list[dict], question: str) -> list[dict]:
 
     if name == 'business_search':
       score -= 10
+    if name == 'search_filings':
+      score -= 2
 
     if is_return_screen:
       if name == 'rank':
@@ -557,10 +561,10 @@ def _rank_tools_for_question(tools: list[dict], question: str) -> list[dict]:
     else:
       if server == 'FinQuest':
         score += 4
+      if name == 'search':
+        score += 8
       if any(k in name for k in ('ask', 'query', 'question', 'chat', 'answer')):
         score += 5
-      if name == 'search' or 'search' in name:
-        score += 4
       if is_financial and any(k in f'{name} {desc}' for k in ('financial', 'finance', 'metric', 'statement', '재무', '실적', '매출')):
         score += 3
       if any(k in desc for k in ('공시', '사업보고서', '분기보고서', 'dart', 'sec', 'filing', 'disclosure')):
@@ -576,18 +580,13 @@ def _default_for_array_prop(prop_name: str, prop_def: dict, stock_code: str, c_c
   """스키마가 array인 프로퍼티에 대해 타입에 맞는 기본 리스트를 생성"""
   items_def = prop_def.get('items') or {}
   item_type = items_def.get('type', 'string')
-  p_low = prop_name.lower()
-
   seed = stock_code or c_clean
   if not seed:
-    return [] if item_type == 'string' else []
-
+    return []
   if item_type == 'integer':
     return [int(seed)] if seed.isdigit() else []
   if item_type == 'number':
     return [float(seed)] if seed.replace('.', '', 1).isdigit() else []
-  if any(k in p_low for k in ('stocks', 'tickers', 'codes', 'symbols', 'companies')):
-    return [seed]
   return [seed]
 
 
@@ -629,33 +628,59 @@ def _guess_arguments_from_question(
     p_type = prop_def.get('type', 'string')
     enum_vals = prop_def.get('enum')
 
+    # 1) API 키 파라미터 처리
     if any(k in p_low for k in ('api_key', 'apikey', 'dart_key', 'dart_api_key', 'auth_key')):
       if effective_key:
         args[prop_name] = effective_key
       continue
 
-    if prop_name == 'by' and isinstance(enum_vals, list) and enum_vals:
-      q_low = (question or '').lower()
-      if 'per' in q_low and 'per' in enum_vals:
-        args[prop_name] = 'per'
-      elif '영업이익' in q_low and 'op_growth' in enum_vals:
-        args[prop_name] = 'op_growth'
-      elif '영업이익' in q_low and 'op' in enum_vals:
-        args[prop_name] = 'op'
-      elif any(k in q_low for k in ('상승', '수익률', '등락', '주간', '월간')):
-        ret_cand = next((v for v in enum_vals if 'ret' in str(v).lower()), None)
-        args[prop_name] = str(ret_cand or enum_vals[0])
-      else:
-        args[prop_name] = str(enum_vals[0])
+    # 2) enum 제한이 있는 파라미터 처리 (topic, by 등)
+    if isinstance(enum_vals, list) and enum_vals:
+      enum_strs = [str(v) for v in enum_vals]
+      if prop_name == 'topic':
+        q_low = (question or '').lower()
+        if any(k in q_low for k in ('실적', '영업이익', '매출', '원인', '요인', '드라이버', '성장')) and 'drivers' in enum_strs:
+          args[prop_name] = 'drivers'
+        elif any(k in q_low for k in ('검토', '분석', '전망', '현황')) and 'mdna' in enum_strs:
+          args[prop_name] = 'mdna'
+        elif 'business' in enum_strs:
+          args[prop_name] = 'business'
+        else:
+          args[prop_name] = enum_strs[0]
+      elif prop_name == 'by':
+        q_low = (question or '').lower()
+        if 'per' in q_low and 'per' in enum_strs:
+          args[prop_name] = 'per'
+        elif '영업이익' in q_low and 'op_growth' in enum_strs:
+          args[prop_name] = 'op_growth'
+        elif '영업이익' in q_low and 'op' in enum_strs:
+          args[prop_name] = 'op'
+        elif any(k in q_low for k in ('상승', '수익률', '등락', '주간', '월간')):
+          ret_cand = next((v for v in enum_strs if 'ret' in v.lower()), None)
+          args[prop_name] = ret_cand or enum_strs[0]
+        else:
+          args[prop_name] = enum_strs[0]
+      elif prop_name in required:
+        args[prop_name] = enum_strs[0]
       continue
 
+    # 3) 숫자형(integer / number) 스키마는 절대 문자열을 넣지 않음
+    if p_type in ('integer', 'number'):
+      if prop_name in required:
+        args[prop_name] = 20 if p_type == 'integer' else 10.0
+      continue
+
+    # 4) 배열형(array) 스키마 처리
     if p_type == 'array':
       arr_val = _default_for_array_prop(prop_name, prop_def, stock_code, c_clean)
       if arr_val or prop_name in required:
         args[prop_name] = arr_val
       continue
 
-    if any(k in p_low for k in ('query', 'question', 'prompt', 'message', 'text', 'keyword', 'topic', 'filter')):
+    # 5) 문자열/일반 파라미터 처리 (topic은 제외)
+    if prop_name != 'topic' and any(
+        k in p_low for k in ('query', 'question', 'prompt', 'message', 'text', 'keyword', 'filter')
+    ):
       args[prop_name] = q_val
     elif any(k in p_low for k in ('corp_code', 'stock_code', 'ticker', 'code', 'symbol')):
       if stock_code or c_clean:
@@ -664,13 +689,7 @@ def _guess_arguments_from_question(
       if c_clean or stock_code:
         args[prop_name] = c_clean or stock_code
     elif prop_name in required:
-      if isinstance(enum_vals, list) and enum_vals:
-        args[prop_name] = str(enum_vals[0])
-      elif p_type == 'integer':
-        args[prop_name] = 20
-      elif p_type == 'number':
-        args[prop_name] = 10.0
-      elif p_type == 'boolean':
+      if p_type == 'boolean':
         args[prop_name] = False
       elif p_type == 'object':
         args[prop_name] = {}
@@ -779,7 +798,7 @@ def render():
     with c2:
       question = st.text_input(
           '공시 또는 주가에 대해 궁금한 점',
-          placeholder='예: 삼성전자 최근 주가 추이와 외국인 수급 / PER 10배 이하이면서 영업이익 30% 증가 회사',
+          placeholder='예: 테슬라를 언급한 회사 찾아줘',
           key='finquest_question_input',
       ).strip()
 
@@ -837,9 +856,14 @@ def render():
                 )
                 client.session_id = (st.session_state.get('mcp_sessions_map') or {}).get(srv_name)
                 client.initialize()
-                res_try = client.call_tool(t_name, args_try)
-                raw_res = res_try
-                txt = _extract_text_from_tool_result(res_try)
+                try:
+                  res_try = client.call_tool(t_name, args_try)
+                  raw_res = res_try
+                  txt = _extract_text_from_tool_result(res_try)
+                except Exception as tool_err:
+                  txt = f'⚠️ {tool_err}'
+                  raw_res = {'error': str(tool_err)}
+
                 used_tool_labels.append(f'{srv_name}:{t_name}')
 
                 if not _is_empty_mcp_text(txt):
