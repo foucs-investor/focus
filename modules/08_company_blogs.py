@@ -3,6 +3,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import urllib.parse
 from zoneinfo import ZoneInfo
 
 import openpyxl
@@ -14,7 +15,7 @@ import streamlit as st
 # 사이드바 라디오 버튼에 표시될 메뉴명
 MENU_NAME = "기업별 관심 블로그"
 
-# 데이터 저장 경로 (로컬 캐시/백업용)
+# 데이터 저장 경로 (로컬 캐시/백업용 - 컨테이너 재시작 시 휘발될 수 있음)
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_FILE = DATA_DIR / "company_blogs.json"
 KST = ZoneInfo("Asia/Seoul")
@@ -27,7 +28,16 @@ EXCEL_COLUMNS = ["기업명", "제목", "블로그 URL", "메모", "등록일시
 
 
 def _get_secret_or_env(key: str, default: str = "") -> str:
-    """Streamlit secrets 또는 환경변수에서 설정값을 읽습니다."""
+    """세션 런타임값 -> Streamlit secrets -> 환경변수 순으로 설정값을 읽습니다."""
+    runtime_key = f"_runtime_{key}"
+    try:
+        if runtime_key in st.session_state:
+            r_val = str(st.session_state[runtime_key]).strip()
+            if r_val:
+                return r_val
+    except Exception:
+        pass
+
     try:
         if hasattr(st, "secrets") and key in st.secrets:
             val = str(st.secrets[key]).strip()
@@ -35,6 +45,7 @@ def _get_secret_or_env(key: str, default: str = "") -> str:
                 return val
     except Exception:
         pass
+
     env_val = str(os.environ.get(key, "")).strip()
     return env_val if env_val else default
 
@@ -43,7 +54,10 @@ def _get_gist_config() -> tuple[str, str, str]:
     """(NAVIGATOR_GITHUB_TOKEN, NAVIGATOR_GIST_ID, NAVIGATOR_GIST_FILENAME) 반환"""
     token = _get_secret_or_env("NAVIGATOR_GITHUB_TOKEN", "")
     gist_id = _get_secret_or_env("NAVIGATOR_GIST_ID", "")
-    filename = _get_secret_or_env("NAVIGATOR_GIST_FILENAME", NAVIGATOR_GIST_FILENAME) or NAVIGATOR_GIST_FILENAME
+    filename = (
+        _get_secret_or_env("NAVIGATOR_GIST_FILENAME", NAVIGATOR_GIST_FILENAME)
+        or NAVIGATOR_GIST_FILENAME
+    )
     return token, gist_id, filename
 
 
@@ -81,22 +95,34 @@ def _save_local_blogs(blogs: list[dict]) -> None:
 def _parse_blogs_json_text(raw_text: str) -> list[dict]:
     parsed = json.loads(raw_text)
     if isinstance(parsed, list):
-        return parsed
+        return [x for x in parsed if isinstance(x, dict)]
     if isinstance(parsed, dict) and isinstance(parsed.get("blogs"), list):
-        return parsed["blogs"]
+        return [x for x in parsed["blogs"] if isinstance(x, dict)]
     return []
 
 
-def _fetch_blogs_from_gist(token: str, gist_id: str, filename: str) -> tuple[bool, list[dict], str]:
+def _fetch_blogs_from_gist(
+    token: str, gist_id: str, filename: str
+) -> tuple[bool, list[dict], str]:
     """GitHub Gist에서 must_read_blogs.json 내용을 조회합니다."""
     if not gist_id:
         return False, [], "NAVIGATOR_GIST_ID가 설정되지 않았습니다."
 
-    headers = _github_headers(token) if token else {"Accept": "application/vnd.github+json"}
+    headers = (
+        _github_headers(token)
+        if token
+        else {"Accept": "application/vnd.github+json"}
+    )
     try:
-        resp = requests.get(f"{GITHUB_API_BASE}/gists/{gist_id}", headers=headers, timeout=15)
+        resp = requests.get(
+            f"{GITHUB_API_BASE}/gists/{gist_id}", headers=headers, timeout=15
+        )
         if resp.status_code != 200:
-            return False, [], f"Gist 조회 실패 (HTTP {resp.status_code}): {resp.text[:200]}"
+            return (
+                False,
+                [],
+                f"Gist 조회 실패 (HTTP {resp.status_code}): {resp.text[:200]}",
+            )
 
         payload = resp.json()
         files = payload.get("files") or {}
@@ -112,7 +138,10 @@ def _fetch_blogs_from_gist(token: str, gist_id: str, filename: str) -> tuple[boo
             return True, [], ""
 
         content = target_file.get("content")
-        if content is None and target_file.get("raw_url"):
+        # Gist 파일이 크거나 truncated 된 경우 raw_url로 전체 본문 조회
+        if (content is None or target_file.get("truncated")) and target_file.get(
+            "raw_url"
+        ):
             raw_resp = requests.get(target_file["raw_url"], timeout=15)
             raw_resp.raise_for_status()
             content = raw_resp.text
@@ -137,7 +166,11 @@ def _push_blogs_to_gist(
     반환: (성공여부, 갱신된 gist_id, 안내/오류 메시지)
     """
     if not token:
-        return False, gist_id, "NAVIGATOR_GITHUB_TOKEN이 없어 로컬 저장만 수행했습니다."
+        return (
+            False,
+            gist_id,
+            "NAVIGATOR_GITHUB_TOKEN이 없어 로컬 저장만 수행했습니다. Streamlit 재시작 시 초기화될 수 있습니다.",
+        )
 
     serialized = json.dumps(blogs, ensure_ascii=False, indent=2)
     headers = _github_headers(token)
@@ -152,7 +185,11 @@ def _push_blogs_to_gist(
             )
             if resp.status_code in (200, 201):
                 return True, gist_id, ""
-            return False, gist_id, f"Gist 업데이트 실패 (HTTP {resp.status_code}): {resp.text[:200]}"
+            return (
+                False,
+                gist_id,
+                f"Gist 업데이트 실패 (HTTP {resp.status_code}): {resp.text[:200]}",
+            )
 
         create_resp = requests.post(
             f"{GITHUB_API_BASE}/gists",
@@ -168,32 +205,44 @@ def _push_blogs_to_gist(
             created_id = str(create_resp.json().get("id", "")).strip()
             msg = (
                 f"새 Gist가 생성되었습니다 (`NAVIGATOR_GIST_ID = \"{created_id}\"`). "
-                f"앱 재실행 시에도 유지되도록 secrets 또는 환경변수에 등록해 주세요."
+                f"Streamlit 재시작 후에도 유지되도록 `.streamlit/secrets.toml` 또는 환경변수에 등록해 주세요."
                 if created_id
                 else "새 Gist가 생성되었습니다."
             )
             return True, created_id, msg
-        return False, gist_id, f"Gist 생성 실패 (HTTP {create_resp.status_code}): {create_resp.text[:200]}"
+        return (
+            False,
+            gist_id,
+            f"Gist 생성 실패 (HTTP {create_resp.status_code}): {create_resp.text[:200]}",
+        )
     except Exception as e:
         return False, gist_id, f"Gist 저장 중 오류 발생: {e}"
 
 
-def _load_blogs() -> list[dict]:
-    """저장된 기업별 관심 블로그 목록을 불러옵니다 (Gist 우선, 로컬/세션 폴백)."""
+def _load_blogs(force_refresh: bool = False) -> list[dict]:
+    """
+    저장된 기업별 관심 블로그 목록을 불러옵니다.
+    - gist_id가 있으면 매 초기화 시 Gist(must_read_blogs.json)에서 최신 데이터를 우선 로드합니다.
+    - Gist 조회 실패 시 기존 캐시 또는 로컬 백업을 폴백으로 사용합니다.
+    """
     token, gist_id, filename = _get_gist_config()
 
-    if "company_blogs_cache" not in st.session_state:
+    if force_refresh or "company_blogs_cache" not in st.session_state:
         if gist_id:
             ok, gist_blogs, err_msg = _fetch_blogs_from_gist(token, gist_id, filename)
             if ok:
                 st.session_state["company_blogs_cache"] = gist_blogs
+                st.session_state["company_blogs_source"] = "gist"
                 _save_local_blogs(gist_blogs)
             else:
+                local_blogs = _load_local_blogs()
+                st.session_state["company_blogs_cache"] = local_blogs
+                st.session_state["company_blogs_source"] = "local_fallback"
                 st.warning(f"{err_msg} — 로컬 백업 데이터를 불러옵니다.")
-                st.session_state["company_blogs_cache"] = _load_local_blogs()
         else:
             local_blogs = _load_local_blogs()
             st.session_state["company_blogs_cache"] = local_blogs
+            st.session_state["company_blogs_source"] = "local_only"
 
     return list(st.session_state.get("company_blogs_cache") or [])
 
@@ -204,16 +253,23 @@ def _save_blogs(blogs: list[dict]) -> None:
     _save_local_blogs(blogs)
 
     token, gist_id, filename = _get_gist_config()
-    ok, updated_gist_id, info_msg = _push_blogs_to_gist(blogs, token, gist_id, filename)
+    ok, updated_gist_id, info_msg = _push_blogs_to_gist(
+        blogs, token, gist_id, filename
+    )
 
     if updated_gist_id and updated_gist_id != gist_id:
-        st.session_state["runtime_navigator_gist_id"] = updated_gist_id
+        st.session_state["_runtime_NAVIGATOR_GIST_ID"] = updated_gist_id
         os.environ["NAVIGATOR_GIST_ID"] = updated_gist_id
+        st.session_state["company_blogs_source"] = "gist"
+    elif ok:
+        st.session_state["company_blogs_source"] = "gist"
 
     if info_msg:
         st.info(info_msg)
     if not ok and token:
-        st.warning("GitHub Gist 동기화에 실패했습니다. 로컬/세션에는 반영되었습니다.")
+        st.warning(
+            "GitHub Gist 동기화에 실패했습니다. 현재 세션/로컬에는 반영되었으나 재시작 시 유실될 수 있습니다."
+        )
 
 
 def _normalize_url(raw_url: str) -> str:
@@ -226,6 +282,27 @@ def _normalize_url(raw_url: str) -> str:
     return url
 
 
+def _extract_blog_root_key(raw_url: str) -> str:
+    """블로그 글 주소에서 블로그 홈 기준 중복 체크 주소를 추출합니다."""
+    u = _normalize_url(raw_url)
+    if not u:
+        return ""
+    parsed = urllib.parse.urlparse(u)
+    scheme = (parsed.scheme or "https").lower()
+    host = parsed.netloc.lower()
+    path_parts = [p for p in parsed.path.split("/") if p]
+
+    if "blog.naver.com" in host and path_parts:
+        return f"{scheme}://{host}/{path_parts[0].lower()}/"
+    if "tistory.com" in host:
+        return f"{scheme}://{host}/"
+    if host and path_parts:
+        return f"{scheme}://{host}/{path_parts[0].lower()}/"
+    if host:
+        return f"{scheme}://{host}/"
+    return u.lower()
+
+
 def _build_excel_filename(today_str: str) -> str:
     return f"기업별_읽어야할_블로그_{today_str}.xlsx"
 
@@ -236,10 +313,14 @@ def _build_blogs_excel_bytes(blogs: list[dict]) -> bytes:
     ws = wb.active
     ws.title = "읽어야할_블로그"
 
-    header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    header_fill = PatternFill(
+        start_color="1E3A8A", end_color="1E3A8A", fill_type="solid"
+    )
     header_font = Font(name="맑은 고딕", size=10.5, bold=True, color="FFFFFF")
     body_font = Font(name="맑은 고딕", size=10, color="111827")
-    link_font = Font(name="맑은 고딕", size=10, underline="single", color="0369A1")
+    link_font = Font(
+        name="맑은 고딕", size=10, underline="single", color="0369A1"
+    )
 
     ws.append(EXCEL_COLUMNS)
     for c_idx in range(1, len(EXCEL_COLUMNS) + 1):
@@ -291,7 +372,9 @@ def _clean_cell_str(val: object) -> str:
     return "" if s.lower() in {"nan", "none"} else s
 
 
-def _parse_uploaded_blogs_excel(raw_bytes: bytes, filename: str) -> tuple[list[dict], list[str]]:
+def _parse_uploaded_blogs_excel(
+    raw_bytes: bytes, filename: str
+) -> tuple[list[dict], list[str]]:
     """업로드된 엑셀 파일에서 블로그 항목 리스트와 경고/스킵 사유를 추출합니다."""
     low_name = (filename or "").lower()
     if low_name.endswith(".csv"):
@@ -312,7 +395,9 @@ def _parse_uploaded_blogs_excel(raw_bytes: bytes, filename: str) -> tuple[list[d
 
     col_map = {str(c).strip().lower(): c for c in df.columns}
 
-    def _pick_col(candidates: list[str], fallback_idx: int | None = None) -> object:
+    def _pick_col(
+        candidates: list[str], fallback_idx: int | None = None
+    ) -> object:
         for cand in candidates:
             if cand.lower() in col_map:
                 return col_map[cand.lower()]
@@ -334,42 +419,124 @@ def _parse_uploaded_blogs_excel(raw_bytes: bytes, filename: str) -> tuple[list[d
     warnings: list[str] = []
 
     for idx, row in df.iterrows():
-        company = _clean_cell_str(row.get(company_col)) if company_col is not None else ""
-        raw_url = _clean_cell_str(row.get(url_col)) if url_col is not None else ""
+        company = (
+            _clean_cell_str(row.get(company_col))
+            if company_col is not None
+            else ""
+        )
+        raw_url = (
+            _clean_cell_str(row.get(url_col)) if url_col is not None else ""
+        )
         norm_url = _normalize_url(raw_url)
 
         if not company and not norm_url:
             continue
         if not company or not norm_url:
-            warnings.append(f"{idx + 2}행: 기업명 또는 블로그 URL이 비어 있어 건너뛰었습니다.")
+            warnings.append(
+                f"{idx + 2}행: 기업명 또는 블로그 URL이 비어 있어 건너뛰었습니다."
+            )
             continue
 
-        title = _clean_cell_str(row.get(title_col)) if title_col is not None else ""
-        memo = _clean_cell_str(row.get(memo_col)) if memo_col is not None else ""
-        created_at = _clean_cell_str(row.get(created_col)) if created_col is not None else ""
+        title = (
+            _clean_cell_str(row.get(title_col))
+            if title_col is not None
+            else ""
+        )
+        memo = (
+            _clean_cell_str(row.get(memo_col)) if memo_col is not None else ""
+        )
+        created_at = (
+            _clean_cell_str(row.get(created_col))
+            if created_col is not None
+            else ""
+        )
 
-        parsed_items.append({
-            "id": f"{now_dt.strftime('%Y%m%d%H%M%S%f')}_{idx}",
-            "company": company,
-            "url": norm_url,
-            "title": title or company,
-            "memo": memo,
-            "created_at": created_at or now_dt.strftime("%Y-%m-%d %H:%M"),
-        })
+        parsed_items.append(
+            {
+                "id": f"{now_dt.strftime('%Y%m%d%H%M%S%f')}_{idx}",
+                "company": company,
+                "url": norm_url,
+                "title": title or company,
+                "memo": memo,
+                "created_at": created_at or now_dt.strftime("%Y-%m-%d %H:%M"),
+            }
+        )
 
     return parsed_items, warnings
 
 
+def _render_persistence_settings(token: str, gist_id: str, filename: str) -> None:
+    """재시작 시 초기화 방지를 위한 저장소 상태 및 Gist 설정 도구를 렌더링합니다."""
+    source_label = {
+        "gist": "GitHub Gist 동기화됨",
+        "local_fallback": "로컬 백업 폴백(Gist 조회 실패)",
+        "local_only": "로컬 전용(Gist 미설정 - 재시작 시 초기화 위험)",
+    }.get(st.session_state.get("company_blogs_source", ""), "확인 중")
+
+    st.caption(
+        f"저장소 상태: **{source_label}** · Gist ID `{gist_id or '미설정'}` · "
+        f"파일 `{filename}` · 토큰 `{'설정됨' if token else '미설정'}`"
+    )
+
+    if not token or not gist_id:
+        st.warning(
+            "Streamlit 재시작 시에도 값이 유지되려면 영구 환경변수 또는 `.streamlit/secrets.toml`에 "
+            "`NAVIGATOR_GITHUB_TOKEN`과 `NAVIGATOR_GIST_ID`를 고정해 두는 것이 안전합니다."
+        )
+
+    with st.expander("⚙️ 영구 저장(GitHub Gist) 설정 및 동기화", expanded=False):
+        c_btn1, c_btn2 = st.columns([1.2, 2.8])
+        with c_btn1:
+            if st.button("🔄 Gist에서 다시 불러오기", key="reload_from_gist_btn"):
+                _load_blogs(force_refresh=True)
+                st.rerun()
+        with c_btn2:
+            st.caption(
+                "아래 입력란에 Gist ID를 입력해 현재 세션에 즉시 연결할 수 있습니다. "
+                "영구 유지하려면 `secrets.toml` 또는 서버 환경변수에도 동일하게 등록하세요."
+            )
+
+        with st.form("gist_runtime_config_form"):
+            input_gist_id = st.text_input(
+                "NAVIGATOR_GIST_ID",
+                value=gist_id,
+                placeholder="예: a1b2c3d4e5f6...",
+            )
+            input_token = st.text_input(
+                "NAVIGATOR_GITHUB_TOKEN (선택 - 현재 세션 적용용)",
+                value=token,
+                type="password",
+                placeholder="gist 권한이 있는 GitHub Personal Access Token",
+            )
+            if st.form_submit_button("적용 및 Gist 불러오기"):
+                clean_gid = input_gist_id.strip()
+                clean_tok = input_token.strip()
+                st.session_state["_runtime_NAVIGATOR_GIST_ID"] = clean_gid
+                if clean_gid:
+                    os.environ["NAVIGATOR_GIST_ID"] = clean_gid
+                if clean_tok:
+                    st.session_state["_runtime_NAVIGATOR_GITHUB_TOKEN"] = clean_tok
+                    os.environ["NAVIGATOR_GITHUB_TOKEN"] = clean_tok
+                _load_blogs(force_refresh=True)
+                st.success("Gist 설정을 적용하고 데이터를 불러왔습니다.")
+                st.rerun()
+
+
 def _render_excel_import_section(blogs: list[dict]) -> None:
     """엑셀 파일 업로드 및 기존 목록 병합/교체 UI를 렌더링합니다."""
-    with st.expander("📤 엑셀 파일 업로드 가져오기 (.xlsx / .xls)", expanded=False):
+    with st.expander(
+        "📤 엑셀 파일 업로드 가져오기 (.xlsx / .xls)", expanded=False
+    ):
         st.caption(
             "다운로드한 엑셀 파일(`기업별_읽어야할_블로그_오늘날짜.xlsx`)을 업로드하면 "
             "목록에 반영하고 GitHub Gist에도 저장합니다."
         )
         import_mode = st.radio(
             "가져오기 방식",
-            options=["기존 목록에 추가(중복 URL·기업명 제외)", "기존 목록 전체 교체"],
+            options=[
+                "기존 목록에 추가(중복 URL·기업명 제외)",
+                "기존 목록 전체 교체",
+            ],
             index=0,
             horizontal=True,
             key="blog_excel_import_mode",
@@ -396,7 +563,9 @@ def _render_excel_import_section(blogs: list[dict]) -> None:
             st.markdown(f"**읽어온 유효 항목: {len(imported_rows)}건**")
             if imported_rows:
                 st.dataframe(
-                    pd.DataFrame(imported_rows)[["company", "title", "url", "memo", "created_at"]].rename(
+                    pd.DataFrame(imported_rows)[
+                        ["company", "title", "url", "memo", "created_at"]
+                    ].rename(
                         columns={
                             "company": "기업명",
                             "title": "제목",
@@ -409,7 +578,11 @@ def _render_excel_import_section(blogs: list[dict]) -> None:
                     hide_index=True,
                 )
 
-            if st.button("엑셀 데이터 적용 및 저장", type="primary", key="apply_blog_excel_btn"):
+            if st.button(
+                "엑셀 데이터 적용 및 저장",
+                type="primary",
+                key="apply_blog_excel_btn",
+            ):
                 if not imported_rows:
                     st.warning("적용할 유효한 항목이 없습니다.")
                     return
@@ -438,7 +611,9 @@ def _render_excel_import_section(blogs: list[dict]) -> None:
                             added_count += 1
 
                 _save_blogs(final_blogs)
-                st.success(f"엑셀 반영 완료: {added_count}건 추가 (총 {len(final_blogs)}건)")
+                st.success(
+                    f"엑셀 반영 완료: {added_count}건 추가 (총 {len(final_blogs)}건)"
+                )
                 st.rerun()
 
 
@@ -480,6 +655,18 @@ def _render_add_form(blogs: list[dict]) -> None:
                 elif not clean_url:
                     st.error("블로그 URL을 입력해 주세요.")
                 else:
+                    existing_roots = {
+                        _extract_blog_root_key(str(b.get("url") or ""))
+                        for b in blogs
+                        if str(b.get("url") or "").strip()
+                    }
+                    new_root = _extract_blog_root_key(clean_url)
+                    if new_root and new_root in existing_roots:
+                        st.warning(
+                            f"이미 등록된 블로그 주소입니다: `{new_root}`"
+                        )
+                        return
+
                     now_dt = datetime.now(KST)
                     new_entry = {
                         "id": now_dt.strftime("%Y%m%d%H%M%S%f"),
@@ -491,7 +678,9 @@ def _render_add_form(blogs: list[dict]) -> None:
                     }
                     blogs.insert(0, new_entry)
                     _save_blogs(blogs)
-                    st.success(f"**'{clean_company}'** 블로그 URL이 저장되었습니다.")
+                    st.success(
+                        f"**'{clean_company}'** 블로그 URL이 저장되었습니다."
+                    )
                     st.rerun()
 
 
@@ -513,9 +702,13 @@ def _render_edit_modal(blogs: list[dict], target_id: str) -> None:
 
             c3, c4 = st.columns([1.5, 2.0])
             with c3:
-                new_title = st.text_input("글 제목 / 요약", value=target.get("title", ""))
+                new_title = st.text_input(
+                    "글 제목 / 요약", value=target.get("title", "")
+                )
             with c4:
-                new_memo = st.text_input("메모 / 태그", value=target.get("memo", ""))
+                new_memo = st.text_input(
+                    "메모 / 태그", value=target.get("memo", "")
+                )
 
             save_col, cancel_col = st.columns([1, 1])
             with save_col:
@@ -559,10 +752,7 @@ def render():
     )
 
     token, gist_id, filename = _get_gist_config()
-    st.caption(
-        f"저장소 상태: Gist ID `{gist_id or '미설정(저장 시 자동생성)'}` · 파일 `{filename}` · "
-        f"토큰 `{'설정됨' if token else '미설정'}`"
-    )
+    _render_persistence_settings(token, gist_id, filename)
 
     blogs = _load_blogs()
 
@@ -651,10 +841,14 @@ def render():
                 if item.get("memo"):
                     st.caption(f"메모: {item['memo']}")
             with c3:
-                if st.button("수정", key=f"edit_{item['id']}", use_container_width=True):
+                if st.button(
+                    "수정", key=f"edit_{item['id']}", use_container_width=True
+                ):
                     st.session_state["editing_blog_id"] = item["id"]
                     st.rerun()
-                if st.button("삭제", key=f"del_{item['id']}", use_container_width=True):
+                if st.button(
+                    "삭제", key=f"del_{item['id']}", use_container_width=True
+                ):
                     updated = [b for b in blogs if b["id"] != item["id"]]
                     _save_blogs(updated)
                     if st.session_state.get("editing_blog_id") == item["id"]:
