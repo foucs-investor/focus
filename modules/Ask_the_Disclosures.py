@@ -133,7 +133,6 @@ class FinQuestMCPClient:
 def _clean_search_query(question: str, company_hint: str = '') -> str:
   """검색 도구에 전달할 핵심 질의 문장을 정제"""
   q = (question or '').strip()
-  # '-> ...' 꼬리 지시문 제거 및 양끝 따옴표 정리
   q = re.split(r'\s*->\s*', q, maxsplit=1)[0].strip()
   q = q.strip('"\'“”‘’').strip()
 
@@ -141,6 +140,33 @@ def _clean_search_query(question: str, company_hint: str = '') -> str:
   if c and c not in q:
     return f'{c} {q}'.strip()
   return q
+
+
+def _extract_keyword_query(question: str, company_hint: str = '') -> str:
+  """문장형 한국어 질문에서 검색 인덱스에 걸리기 쉬운 핵심 명사 키워드만 추출"""
+  q = _clean_search_query(question, company_hint)
+  # 물음표/마침표 및 흔한 서술어·조사 패턴 축약
+  q = re.sub(r'[?!.,~]+', ' ', q)
+  stopwords = [
+      '어떻게', '바뀌었어', '바뀌었는지', '변했는지', '변화', '알려줘', '알려주세요',
+      '설명해줘', '설명해주세요', '무엇인가요', '뭐야', '왜', '이유가', '이유를',
+      '원인이', '원인을', '동안', '최근', '분기', '회사', '공시', '문장으로',
+      '보고서에', '쓴', '출처', '항목과', '같이', '인용합니다', '비중이', '비중은',
+  ]
+  tokens = []
+  for tok in q.split():
+    cleaned = re.sub(r'(이|가|은|는|을|를|의|에|에서|로|으로|와|과|도|만)$', '', tok)
+    if not cleaned or cleaned in stopwords:
+      continue
+    if cleaned not in tokens:
+      tokens.append(cleaned)
+  kw = ' '.join(tokens[:4]).strip()
+  return kw if kw else q
+
+
+def _is_empty_mcp_text(text: str) -> bool:
+  t = (text or '').strip()
+  return t in {'', '(없음)', '없음', 'None', 'null', '[]', '{}'} or t.startswith('(검색된 공시 본문이 없습니다')
 
 
 def _extract_text_from_tool_result(result: dict) -> str:
@@ -178,22 +204,72 @@ def _extract_text_from_tool_result(result: dict) -> str:
       parts.append(json.dumps(result['messages'], ensure_ascii=False, indent=2))
 
   joined = '\n\n'.join(parts).strip()
-  if not joined:
+  if _is_empty_mcp_text(joined):
     if result.get('isError'):
-      return '(도구 실행 중 오류 응답이 반환되었으나 상세 텍스트가 비어 있습니다.)'
-    return '(검색된 공시 본문이 없습니다. 종목명이나 질문을 더 간단히 입력해 보세요.)'
+      return '(도구 실행 중 오류 응답이 반환되었습니다.)'
+    return '(없음)'
   return joined
 
 
-def _guess_arguments_from_question(tool: dict, question: str, company_hint: str = '') -> dict:
+def _choose_best_tool(tools: list[dict], question: str) -> dict:
+  """질문 의도와 도구 이름/설명을 비교해 가장 적합한 MCP 도구를 선택"""
+  if not tools:
+    return {}
+  q_low = (question or '').lower()
+
+  # 재무제표/실적 수치 질의인지, 일반 공시 검색인지 구분
+  is_financial_q = any(
+      k in q_low for k in ('매출', '영업이익', '순이익', '재무', '실적', '비중', '부문', '자산', '부채', '현금흐름')
+  )
+  best_tool = tools[0]
+  best_score = -1
+
+  for t in tools:
+    name = str(t.get('name') or '').lower()
+    desc = str(t.get('description') or '').lower()
+    score = 0
+    if any(k in name for k in ('ask', 'query', 'question', 'chat', 'answer')):
+      score += 5
+    if any(k in name for k in ('search', 'find', 'filing', 'disclosure', 'report', 'document')):
+      score += 4
+    if is_financial_q and any(k in f'{name} {desc}' for k in ('financial', 'finance', 'metric', 'statement', '재무', '실적', '매출')):
+      score += 3
+    if any(k in desc for k in ('공시', '사업보고서', '분기보고서', 'dart', 'sec', 'filing', 'disclosure')):
+      score += 2
+    if score > best_score:
+      best_score = score
+      best_tool = t
+
+  return best_tool
+
+
+def _guess_arguments_from_question(
+    tool: dict,
+    question: str,
+    company_hint: str = '',
+    use_keyword_mode: bool = False,
+) -> dict:
   """도구 입력 스키마(properties)를 보고 사용자 질문/종목 힌트로부터 기본 인자를 채움"""
   schema = tool.get('inputSchema') or {}
   props = schema.get('properties') or {}
   required = set(schema.get('required') or [])
   args = {}
 
-  q_clean = _clean_search_query(question, company_hint)
+  tool_name_low = str(tool.get('name') or '').lower()
+  # search 계열 도구는 기본적으로 핵심 키워드 형태가 잘 맞음
+  keyword_mode = use_keyword_mode or ('search' in tool_name_low)
+  q_val = (
+      _extract_keyword_query(question, company_hint)
+      if keyword_mode
+      else _clean_search_query(question, company_hint)
+  )
+
   c_clean = (company_hint or '').strip()
+  if not c_clean:
+    first_tok = _clean_search_query(question, '').split()
+    if first_tok:
+      c_clean = re.sub(r'(이|가|은|는|을|를|의)$', '', first_tok[0])
+
   code_match = re.search(r'\b(\d{6})\b', f'{c_clean} {question or ""}')
   stock_code = code_match.group(1) if code_match else ''
 
@@ -202,7 +278,7 @@ def _guess_arguments_from_question(tool: dict, question: str, company_hint: str 
     p_type = prop_def.get('type', 'string')
 
     if any(k in p_low for k in ('query', 'question', 'prompt', 'message', 'text', 'keyword', 'topic')):
-      args[prop_name] = q_clean
+      args[prop_name] = q_val
     elif any(k in p_low for k in ('corp_code', 'stock_code', 'ticker', 'code', 'symbol')) and stock_code:
       args[prop_name] = stock_code
     elif any(k in p_low for k in ('company', 'corp', 'name', 'entity')):
@@ -222,7 +298,7 @@ def _guess_arguments_from_question(tool: dict, question: str, company_hint: str 
       elif p_type == 'object':
         args[prop_name] = {}
       else:
-        args[prop_name] = q_clean or c_clean
+        args[prop_name] = q_val or c_clean
 
   return args
 
@@ -270,15 +346,21 @@ def render():
   tools = st.session_state.get('finquest_tools') or []
 
   if tools:
-    with st.expander(f'🛠️ 연결된 MCP 도구 목록 ({len(tools)}개)', expanded=False):
-      tool_rows = [
-          {
-              '도구명': t.get('name', ''),
-              '설명': t.get('description', ''),
-              '필수 인자': ', '.join((t.get('inputSchema') or {}).get('required') or []),
-          }
-          for t in tools
-      ]
+    with st.expander(f'🛠️ 연결된 MCP 도구 목록 및 스키마 ({len(tools)}개)', expanded=False):
+      tool_rows = []
+      for t in tools:
+        schema = t.get('inputSchema') or {}
+        props = schema.get('properties') or {}
+        required = set(schema.get('required') or [])
+        param_desc = ', '.join(
+            f"{k}{'*' if k in required else ''}({v.get('type', 'any')})"
+            for k, v in props.items()
+        )
+        tool_rows.append({
+            '도구명': t.get('name', ''),
+            '설명': t.get('description', ''),
+            '입력 파라미터 (*필수)': param_desc,
+        })
       st.dataframe(pd.DataFrame(tool_rows), hide_index=True, use_container_width=True)
 
   st.markdown('---')
@@ -291,13 +373,13 @@ def render():
     with c1:
       company_hint = st.text_input(
           '종목명 또는 종목코드 (선택)',
-          placeholder='예: 삼성전자, 005930',
+          placeholder='예: 기아, 삼성전자, 000270',
           key='finquest_company_hint',
       ).strip()
     with c2:
       question = st.text_input(
           '공시 내용에 대해 궁금한 점',
-          placeholder='예: 삼성전자 최근 분기 영업이익 증가 원인',
+          placeholder='예: 기아 지역별 매출 비중이 5년 동안 어떻게 바뀌었어?',
           key='finquest_question_input',
       ).strip()
 
@@ -307,31 +389,49 @@ def render():
       elif not tools:
         st.error('불러온 MCP 도구가 없습니다. 상단의 [MCP 도구 불러오기]를 먼저 눌러주세요.')
       else:
-        selected_tool = tools[0]
-        q_lower = question.lower()
-        for t in tools:
-          t_name = str(t.get('name') or '').lower()
-          t_desc = str(t.get('description') or '').lower()
-          if any(k in t_name or k in t_desc for k in ('ask', 'search', 'query', 'filing', 'disclosure', 'earning', 'report')):
-            if any(w in q_lower for w in ('공시', '실적', '영업이익', '매출', '왜', '이유', '변동', '보고서')):
-              selected_tool = t
-              break
+        selected_tool = _choose_best_tool(tools, question)
+        tool_name = selected_tool.get('name')
 
-        inferred_args = _guess_arguments_from_question(selected_tool, question, company_hint)
-        with st.spinner(f"'{selected_tool.get('name')}' 도구로 공시를 조회 중..."):
+        # 1차: 정제된 질의/키워드로 호출
+        inferred_args = _guess_arguments_from_question(
+            selected_tool, question, company_hint, use_keyword_mode=True
+        )
+        with st.spinner(f"'{tool_name}' 도구로 공시를 조회 중..."):
           try:
             client = FinQuestMCPClient(endpoint_url=endpoint_url or MCP_SERVER_URL)
             client.session_id = st.session_state.get('finquest_session_id')
             client.initialize()
-            raw_res = client.call_tool(selected_tool.get('name'), inferred_args)
+            raw_res = client.call_tool(tool_name, inferred_args)
             answer_text = _extract_text_from_tool_result(raw_res)
+
+            # 2차 폴백: '(없음)'이면 종목명 단독 또는 다른 후보 도구로 자동 재시도
+            if _is_empty_mcp_text(answer_text):
+              fallback_company = company_hint or _extract_keyword_query(question, '').split()[0]
+              if fallback_company:
+                retry_args = _guess_arguments_from_question(
+                    selected_tool, fallback_company, fallback_company, use_keyword_mode=True
+                )
+                if retry_args != inferred_args:
+                  retry_res = client.call_tool(tool_name, retry_args)
+                  retry_text = _extract_text_from_tool_result(retry_res)
+                  if not _is_empty_mcp_text(retry_text):
+                    inferred_args = retry_args
+                    raw_res = retry_res
+                    answer_text = retry_text
+
+            if _is_empty_mcp_text(answer_text):
+              answer_text = (
+                  '⚠️ 검색 결과가 `(없음)`으로 반환되었습니다.\n'
+                  '- 상단의 **[연결된 MCP 도구 목록 및 스키마]**를 열어 서버에 다른 조회 도구가 있는지 확인하거나,\n'
+                  '- **[도구 직접 선택 & 인자 입력]** 탭에서 종목명(예: `기아`) 또는 공시 키워드로 직접 실행해 보세요.'
+              )
 
             st.session_state['finquest_qa_history'].insert(
                 0,
                 {
                     'question': question,
                     'company': company_hint,
-                    'tool': selected_tool.get('name'),
+                    'tool': tool_name,
                     'args': inferred_args,
                     'answer': answer_text,
                     'raw_result': raw_res,
@@ -351,6 +451,7 @@ def render():
           chosen_tool,
           st.session_state.get('finquest_question_input', ''),
           st.session_state.get('finquest_company_hint', ''),
+          use_keyword_mode=False,
       )
       args_json_str = st.text_area(
           '도구 입력 인자 (JSON)',
