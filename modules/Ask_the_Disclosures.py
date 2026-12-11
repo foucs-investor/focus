@@ -7,8 +7,9 @@ import streamlit as st
 # ==============================================================================
 # 1. 메뉴명 정의 (자동 로더 인식용)
 # ==============================================================================
-MENU_NAME = '공시에게 물어보기'
-MCP_SERVER_URL = 'https://mcp.finquest.space/public/mcp'
+MENU_NAME = '공시에서 물어보기'
+FINQUEST_MCP_URL = 'https://mcp.finquest.space/public/mcp'
+DEFAULT_KOREA_STOCK_MCP_URL = 'http://localhost:8000/mcp'
 
 
 # ==============================================================================
@@ -44,9 +45,10 @@ def _parse_mcp_response(resp: requests.Response):
     return []
 
 
-class FinQuestMCPClient:
-  def __init__(self, endpoint_url: str = MCP_SERVER_URL, timeout: int = 30):
-    self.endpoint_url = endpoint_url.strip()
+class MCPHttpClient:
+  def __init__(self, endpoint_url: str, server_label: str = 'MCP', timeout: int = 30):
+    self.endpoint_url = (endpoint_url or '').strip()
+    self.server_label = server_label
     self.timeout = timeout
     self.session_id = None
 
@@ -60,6 +62,9 @@ class FinQuestMCPClient:
     return headers
 
   def _post_rpc(self, method: str, params: dict | None = None, req_id: int | None = 1):
+    if not self.endpoint_url:
+      raise ValueError(f'{self.server_label} MCP URL이 비어 있습니다.')
+
     body = {
         'jsonrpc': '2.0',
         'method': method,
@@ -89,7 +94,7 @@ class FinQuestMCPClient:
         params={
             'protocolVersion': '2024-11-05',
             'capabilities': {},
-            'clientInfo': {'name': 'streamlit-focus-app', 'version': '1.0.0'},
+            'clientInfo': {'name': 'streamlit-focus-app', 'version': '1.1.0'},
         },
         req_id=1,
     )
@@ -102,7 +107,7 @@ class FinQuestMCPClient:
       if isinstance(m, dict) and 'result' in m:
         return m['result']
       if isinstance(m, dict) and 'error' in m:
-        raise RuntimeError(f"MCP 초기화 오류: {m['error']}")
+        raise RuntimeError(f"[{self.server_label}] MCP 초기화 오류: {m['error']}")
     return {'status': 'connected'}
 
   def list_tools(self) -> list[dict]:
@@ -113,7 +118,7 @@ class FinQuestMCPClient:
         if isinstance(tools, list):
           return tools
       if isinstance(m, dict) and 'error' in m:
-        raise RuntimeError(f"도구 목록 조회 오류: {m['error']}")
+        raise RuntimeError(f"[{self.server_label}] 도구 목록 조회 오류: {m['error']}")
     return []
 
   def call_tool(self, tool_name: str, arguments: dict) -> dict:
@@ -126,17 +131,40 @@ class FinQuestMCPClient:
       if isinstance(m, dict) and 'result' in m:
         return m['result']
       if isinstance(m, dict) and 'error' in m:
-        raise RuntimeError(f"도구 실행 오류 ({tool_name}): {m['error']}")
+        raise RuntimeError(f"[{self.server_label}] 도구 실행 오류 ({tool_name}): {m['error']}")
     return {'messages': msgs}
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _fetch_mcp_tools_cached(endpoint_url: str) -> tuple[list[dict], str | None]:
-  """페이지 진입 시에도 빠르게 사용할 수 있도록 MCP 도구 목록을 캐시 조회"""
-  client = FinQuestMCPClient(endpoint_url=endpoint_url or MCP_SERVER_URL)
-  client.initialize()
-  tools = client.list_tools()
-  return tools, client.session_id
+def _fetch_all_mcp_tools_cached(finquest_url: str, korea_stock_url: str):
+  """FinQuest MCP 및 korea-stock-mcp 도구 목록을 자동 조회"""
+  all_tools = []
+  sessions = {}
+  errors = {}
+
+  server_specs = [
+      ('FinQuest', finquest_url),
+      ('korea-stock-mcp', korea_stock_url),
+  ]
+
+  for label, url in server_specs:
+    clean_url = (url or '').strip()
+    if not clean_url:
+      continue
+    try:
+      client = MCPHttpClient(endpoint_url=clean_url, server_label=label)
+      client.initialize()
+      tools = client.list_tools()
+      sessions[label] = client.session_id
+      for t in tools:
+        enriched = dict(t)
+        enriched['_server'] = label
+        enriched['_url'] = clean_url
+        all_tools.append(enriched)
+    except Exception as e:
+      errors[label] = str(e)
+
+  return all_tools, sessions, errors
 
 
 def _clean_search_query(question: str, company_hint: str = '') -> str:
@@ -264,7 +292,6 @@ def _extract_records_from_text(text: str) -> list[dict]:
   if not raw or _is_empty_mcp_text(raw):
     return records
 
-  # 1) JSON 파싱 시도
   try:
     parsed = json.loads(raw)
     if isinstance(parsed, list):
@@ -277,7 +304,6 @@ def _extract_records_from_text(text: str) -> list[dict]:
   except Exception:
     pass
 
-  # 2) 마크다운 테이블 파싱 시도
   lines = [ln.strip() for ln in raw.splitlines() if ln.strip().startswith('|')]
   if len(lines) >= 3:
     headers = [h.strip() for h in lines[0].strip('|').split('|')]
@@ -306,7 +332,7 @@ def _to_float_safe(val) -> float | None:
 
 
 def _run_per_op_growth_screen(
-    client: FinQuestMCPClient,
+    client: MCPHttpClient,
     tools: list[dict],
     question: str,
 ) -> tuple[str, dict, dict]:
@@ -318,7 +344,7 @@ def _run_per_op_growth_screen(
   rank_tool = next((t for t in tools if str(t.get('name')).lower() == 'rank'), None)
   if not rank_tool:
     return (
-        '⚠️ 이 MCP 서버에 `rank` 도구가 없습니다. 상단 도구 목록에서 랭킹/재무 도구를 확인해 주세요.',
+        '⚠️ 연결된 MCP 도구 중 `rank` 도구가 없습니다. 상단 도구 목록에서 랭킹/재무 도구를 확인해 주세요.',
         {},
         {},
     )
@@ -343,7 +369,6 @@ def _run_per_op_growth_screen(
     per_args[limit_key] = lim_val
     op_args[limit_key] = lim_val
 
-  # order/sort/asc 파라미터가 스키마에 있으면 PER는 오름차순(낮은 PER 우선), 영업이익 성장률은 내림차순 요청
   for k, pdef in props.items():
     if k in {'order', 'sort', 'direction'}:
       enum_vals = pdef.get('enum') or []
@@ -363,7 +388,6 @@ def _run_per_op_growth_screen(
   recs_per = _extract_records_from_text(txt_per)
   recs_op = _extract_records_from_text(txt_op)
 
-  # 두 결과에서 종목명/종목코드를 기준으로 병합 및 조건 필터링
   merged_by_key: dict[str, dict] = {}
 
   def _key_of(rec: dict) -> str:
@@ -444,18 +468,32 @@ def _is_screening_question(question: str) -> bool:
   return has_metric and has_filter
 
 
+def _is_price_question(question: str) -> bool:
+  """주가·시세·수급·거래량·등락률 등 주가 관련 질문인지 판별"""
+  q = (question or '').lower()
+  price_keywords = (
+      '주가', '현재가', '종가', '시가', '고가', '저가', '가격', '시세',
+      '수급', '외국인', '기관', '개인', '거래량', '거래대금', '등락', '상승률',
+      '하락률', '수익률', '시가총액', '시총', '52주', '신고가', '신저가',
+      '차트', '일봉', '주봉', '월봉', '호가', 'stock_price', 'price', 'ohlcv',
+  )
+  return any(k in q for k in price_keywords)
+
+
 def _rank_tools_for_question(tools: list[dict], question: str) -> list[dict]:
-  """질문 의도에 따라 MCP 도구를 우선순위 순으로 정렬"""
+  """질문 의도(주가 vs 공시/재무/스크리닝)에 따라 MCP 도구를 우선순위 순으로 정렬"""
   if not tools:
     return []
   q_low = (question or '').lower()
   is_screening = _is_screening_question(question)
+  is_price = _is_price_question(question)
   is_financial = is_screening or any(
       k in q_low for k in ('매출', '영업이익', '순이익', '재무', '실적', '비중', '부문', 'per', 'pbr')
   )
 
   scored = []
   for idx, t in enumerate(tools):
+    server = str(t.get('_server') or '')
     name = str(t.get('name') or '').lower()
     desc = str(t.get('description') or '').lower()
     score = 0
@@ -463,7 +501,18 @@ def _rank_tools_for_question(tools: list[dict], question: str) -> list[dict]:
     if name == 'business_search':
       score -= 10
 
-    if is_screening:
+    if is_price:
+      if server == 'korea-stock-mcp':
+        score += 15
+      if any(k in name for k in ('price', 'quote', 'ohlcv', 'chart', 'supply', 'investor', 'flow', 'volume', 'market', '주가', '시세', '수급')):
+        score += 10
+      if any(k in desc for k in ('주가', '종가', '현재가', '시세', '수급', '외국인', '기관', '거래량', '가격')):
+        score += 6
+      if server == 'FinQuest':
+        score -= 4
+    elif is_screening:
+      if server == 'FinQuest':
+        score += 6
       if name == 'rank':
         score += 12
       if any(k in name for k in ('screen', 'filter', 'top', 'list', 'market', 'valuation', 'fin', 'metric')):
@@ -471,6 +520,8 @@ def _rank_tools_for_question(tools: list[dict], question: str) -> list[dict]:
       if any(k in f'{name} {desc}' for k in ('per', '영업이익', '재무', '종목', '스크리닝', '실적')):
         score += 5
     else:
+      if server == 'FinQuest':
+        score += 4
       if any(k in name for k in ('ask', 'query', 'question', 'chat', 'answer')):
         score += 5
       if name == 'search' or 'search' in name:
@@ -507,6 +558,11 @@ def _guess_arguments_from_question(
   )
 
   c_clean = (company_hint or '').strip()
+  if not c_clean:
+    first_tok = _clean_search_query(question, '').split()
+    if first_tok:
+      c_clean = re.sub(r'(이|가|은|는|을|를|의)$', '', first_tok[0])
+
   code_match = re.search(r'\b(\d{6})\b', f'{c_clean} {question or ""}')
   stock_code = code_match.group(1) if code_match else ''
 
@@ -529,10 +585,10 @@ def _guess_arguments_from_question(
 
     if any(k in p_low for k in ('query', 'question', 'prompt', 'message', 'text', 'keyword', 'topic', 'filter')):
       args[prop_name] = q_val
-    elif any(k in p_low for k in ('corp_code', 'stock_code', 'ticker', 'code', 'symbol')) and stock_code:
-      args[prop_name] = stock_code
-    elif any(k in p_low for k in ('company', 'corp', 'name', 'entity')) and c_clean:
-      args[prop_name] = c_clean
+    elif any(k in p_low for k in ('corp_code', 'stock_code', 'ticker', 'code', 'symbol')):
+      args[prop_name] = stock_code or c_clean
+    elif any(k in p_low for k in ('company', 'corp', 'name', 'entity', 'stock')):
+      args[prop_name] = c_clean or stock_code or q_val
     elif prop_name in required:
       if isinstance(enum_vals, list) and enum_vals:
         args[prop_name] = str(enum_vals[0])
@@ -547,7 +603,7 @@ def _guess_arguments_from_question(
       elif p_type == 'object':
         args[prop_name] = {}
       else:
-        args[prop_name] = q_val or c_clean
+        args[prop_name] = c_clean or q_val
 
   return args
 
@@ -556,48 +612,61 @@ def _guess_arguments_from_question(
 # 3. Streamlit 화면 메인 렌더링 함수
 # ==============================================================================
 def render():
-  st.title('📄 공시에서 물어보기 (FinQuest MCP)')
-  st.caption(f'연결 엔드포인트: `{MCP_SERVER_URL}`')
+  st.title('📄 공시 & 주가에서 물어보기 (FinQuest MCP + korea-stock-mcp)')
+  st.caption(
+      f'공시/재무 MCP: `{FINQUEST_MCP_URL}` | 주가 MCP: `{DEFAULT_KOREA_STOCK_MCP_URL}`'
+  )
 
-  if 'finquest_tools' not in st.session_state:
-    st.session_state['finquest_tools'] = []
-  if 'finquest_session_id' not in st.session_state:
-    st.session_state['finquest_session_id'] = None
+  if 'mcp_tools_all' not in st.session_state:
+    st.session_state['mcp_tools_all'] = []
+  if 'mcp_sessions_map' not in st.session_state:
+    st.session_state['mcp_sessions_map'] = {}
+  if 'mcp_errors_map' not in st.session_state:
+    st.session_state['mcp_errors_map'] = {}
   if 'finquest_qa_history' not in st.session_state:
     st.session_state['finquest_qa_history'] = []
 
-  col_top1, col_top2 = st.columns([2, 1])
-  with col_top1:
-    endpoint_url = st.text_input(
-        'MCP 서버 URL',
-        value=MCP_SERVER_URL,
+  col_u1, col_u2, col_btn = st.columns([1.8, 1.8, 1.0])
+  with col_u1:
+    finquest_url = st.text_input(
+        'FinQuest MCP URL',
+        value=FINQUEST_MCP_URL,
         key='finquest_endpoint_url',
     ).strip()
-  with col_top2:
+  with col_u2:
+    korea_stock_url = st.text_input(
+        'korea-stock-mcp URL',
+        value=DEFAULT_KOREA_STOCK_MCP_URL,
+        key='korea_stock_endpoint_url',
+    ).strip()
+  with col_btn:
     st.write('')
     st.write('')
-    connect_clicked = st.button('🔄 MCP 도구 새로고침', use_container_width=True)
+    refresh_clicked = st.button('🔄 MCP 도구 자동 갱신', use_container_width=True)
 
-  active_url = endpoint_url or MCP_SERVER_URL
+  active_finquest_url = finquest_url or FINQUEST_MCP_URL
+  active_stock_url = korea_stock_url or DEFAULT_KOREA_STOCK_MCP_URL
 
-  # 진입 시 또는 새로고침 클릭 시 자동으로 도구 목록 로드
-  if connect_clicked or not st.session_state.get('finquest_tools'):
-    if connect_clicked:
-      _fetch_mcp_tools_cached.clear()
-    try:
-      tools_loaded, sid = _fetch_mcp_tools_cached(active_url)
-      st.session_state['finquest_tools'] = tools_loaded
-      st.session_state['finquest_session_id'] = sid
-      if connect_clicked:
-        st.success(f'연결 완료! 총 {len(tools_loaded)}개의 도구를 불러왔습니다.')
-    except Exception as e:
-      if connect_clicked or not st.session_state.get('finquest_tools'):
-        st.warning(f'MCP 서버 자동 연결 대기 중: {e}')
+  if refresh_clicked or not st.session_state.get('mcp_tools_all'):
+    if refresh_clicked:
+      _fetch_all_mcp_tools_cached.clear()
+    tools_loaded, sessions_loaded, errors_loaded = _fetch_all_mcp_tools_cached(
+        active_finquest_url, active_stock_url
+    )
+    st.session_state['mcp_tools_all'] = tools_loaded
+    st.session_state['mcp_sessions_map'] = sessions_loaded
+    st.session_state['mcp_errors_map'] = errors_loaded
+    if refresh_clicked:
+      st.success(f'갱신 완료! 총 {len(tools_loaded)}개의 MCP 도구를 불러왔습니다.')
 
-  tools = st.session_state.get('finquest_tools') or []
+  tools = st.session_state.get('mcp_tools_all') or []
+  errors_map = st.session_state.get('mcp_errors_map') or {}
+
+  for srv_label, err_msg in errors_map.items():
+    st.caption(f'⚠️ `{srv_label}` 연결 상태: {err_msg}')
 
   if tools:
-    with st.expander(f'🛠️ 자동 연결된 MCP 도구 목록 및 스키마 ({len(tools)}개)', expanded=False):
+    with st.expander(f'🛠️ 자동 연결된 MCP 도구 목록 ({len(tools)}개)', expanded=False):
       tool_rows = []
       for t in tools:
         schema = t.get('inputSchema') or {}
@@ -608,6 +677,7 @@ def render():
             for k, v in props.items()
         )
         tool_rows.append({
+            '서버': t.get('_server', ''),
             '도구명': t.get('name', ''),
             '설명': t.get('description', ''),
             '입력 파라미터 (*필수)': param_desc,
@@ -615,7 +685,7 @@ def render():
       st.dataframe(pd.DataFrame(tool_rows), hide_index=True, use_container_width=True)
 
   st.markdown('---')
-  st.subheader('💬 공시 기반 질의하기')
+  st.subheader('💬 공시 & 주가 기반 질의하기')
 
   tab_quick, tab_custom = st.tabs(['빠른 질문(자동 도구 매칭)', '도구 직접 선택 & 인자 입력'])
 
@@ -624,66 +694,78 @@ def render():
     with c1:
       company_hint = st.text_input(
           '종목명 또는 종목코드 (선택)',
-          placeholder='예: 기아, 삼성전자 (조건 검색 시 비워두기)',
+          placeholder='예: 삼성전자, 기아, 005930',
           key='finquest_company_hint',
       ).strip()
     with c2:
       question = st.text_input(
-          '공시 내용에 대해 궁금한 점',
-          placeholder='예: PER 10배 이하이면서 최근 분기 영업이익이 30% 넘게 늘어난 회사',
+          '공시 또는 주가에 대해 궁금한 점',
+          placeholder='예: 삼성전자 최근 주가 추이와 외국인 수급 / PER 10배 이하이면서 영업이익 30% 증가 회사',
           key='finquest_question_input',
       ).strip()
 
-    if st.button('🚀 공시에 질문하기', type='primary', use_container_width=True):
+    if st.button('🚀 질문 실행하기', type='primary', use_container_width=True):
       if not question:
         st.warning('질문을 먼저 입력해주세요.')
       else:
-        with st.spinner('FinQuest MCP 도구로 공시 및 재무 데이터를 조회 중...'):
+        with st.spinner('연결된 MCP 도구로 주가 및 공시 데이터를 조회 중...'):
           try:
             if not tools:
-              tools, sid = _fetch_mcp_tools_cached(active_url)
-              st.session_state['finquest_tools'] = tools
-              st.session_state['finquest_session_id'] = sid
-
-            client = FinQuestMCPClient(endpoint_url=active_url)
-            client.session_id = st.session_state.get('finquest_session_id')
-            client.initialize()
+              tools, sessions_loaded, errors_loaded = _fetch_all_mcp_tools_cached(
+                  active_finquest_url, active_stock_url
+              )
+              st.session_state['mcp_tools_all'] = tools
+              st.session_state['mcp_sessions_map'] = sessions_loaded
+              st.session_state['mcp_errors_map'] = errors_loaded
 
             if _is_screening_question(question):
-              answer_text, used_args, raw_res = _run_per_op_growth_screen(
-                  client, tools, question
+              finquest_client = MCPHttpClient(
+                  endpoint_url=active_finquest_url, server_label='FinQuest'
               )
-              tool_label = 'rank (PER + 영업이익 성장률)'
+              finquest_client.session_id = (st.session_state.get('mcp_sessions_map') or {}).get('FinQuest')
+              finquest_client.initialize()
+              answer_text, used_args, raw_res = _run_per_op_growth_screen(
+                  finquest_client, tools, question
+              )
+              tool_label = 'FinQuest:rank (PER + 영업이익 성장률)'
             else:
               ranked_tools = _rank_tools_for_question(tools, question)
-              used_tool_names = []
+              used_tool_labels = []
               collected_blocks = []
               used_args = {}
               raw_res = {}
 
-              for cand_tool in ranked_tools[:2]:
+              for cand_tool in ranked_tools[:3]:
                 t_name = cand_tool.get('name')
-                if not t_name:
+                srv_name = cand_tool.get('_server', 'MCP')
+                srv_url = cand_tool.get('_url') or (
+                    active_stock_url if srv_name == 'korea-stock-mcp' else active_finquest_url
+                )
+                if not t_name or not srv_url:
                   continue
+
                 args_try = _guess_arguments_from_question(
                     cand_tool, question, company_hint, use_keyword_mode=True
                 )
                 used_args = args_try
+                client = MCPHttpClient(endpoint_url=srv_url, server_label=srv_name)
+                client.session_id = (st.session_state.get('mcp_sessions_map') or {}).get(srv_name)
+                client.initialize()
                 res_try = client.call_tool(t_name, args_try)
                 raw_res = res_try
                 txt = _extract_text_from_tool_result(res_try)
-                used_tool_names.append(t_name)
+                used_tool_labels.append(f'{srv_name}:{t_name}')
 
                 if not _is_empty_mcp_text(txt):
-                  collected_blocks.append(f'### [{t_name}]\n{txt}')
+                  collected_blocks.append(f'### [{srv_name} · {t_name}]\n{txt}')
                   break
 
               answer_text = (
                   '\n\n---\n\n'.join(collected_blocks)
                   if collected_blocks
-                  else '⚠️ 검색 결과가 `(없음)`으로 반환되었습니다. 종목명이나 키워드를 조정해 다시 시도해 보세요.'
+                  else '⚠️ 검색 결과가 `(없음)`으로 반환되었습니다. 종목명이나 질문을 조정해 다시 시도해 보세요.'
               )
-              tool_label = ', '.join(used_tool_names) if used_tool_names else '없음'
+              tool_label = ', '.join(used_tool_labels) if used_tool_labels else '없음'
 
             st.session_state['finquest_qa_history'].insert(
                 0,
@@ -697,14 +779,24 @@ def render():
                 },
             )
           except Exception as e:
-            st.error(f'공시 질의 실행 중 오류가 발생했습니다: {e}')
+            st.error(f'질의 실행 중 오류가 발생했습니다: {e}')
 
   with tab_custom:
     if tools:
-      tool_names = [t.get('name', f'tool_{i}') for i, t in enumerate(tools)]
-      chosen_name = st.selectbox('실행할 MCP 도구 선택', options=tool_names, key='finquest_chosen_tool')
-      chosen_tool = next((t for t in tools if t.get('name') == chosen_name), tools[0])
-      st.caption(chosen_tool.get('description') or '설명 없음')
+      display_names = [
+          f"[{t.get('_server', 'MCP')}] {t.get('name', f'tool_{i}')}"
+          for i, t in enumerate(tools)
+      ]
+      chosen_display = st.selectbox('실행할 MCP 도구 선택', options=display_names, key='finquest_chosen_tool')
+      chosen_idx = display_names.index(chosen_display)
+      chosen_tool = tools[chosen_idx]
+      chosen_name = chosen_tool.get('name')
+      chosen_srv = chosen_tool.get('_server', 'MCP')
+      chosen_url = chosen_tool.get('_url') or (
+          active_stock_url if chosen_srv == 'korea-stock-mcp' else active_finquest_url
+      )
+
+      st.caption(f"서버: `{chosen_srv}` | 설명: {chosen_tool.get('description') or '설명 없음'}")
 
       default_args = _guess_arguments_from_question(
           chosen_tool,
@@ -727,19 +819,19 @@ def render():
         except Exception as e:
           st.error(f'JSON 인자 파싱 오류: {e}')
         else:
-          with st.spinner(f"'{chosen_name}' 실행 중..."):
+          with st.spinner(f"'{chosen_display}' 실행 중..."):
             try:
-              client = FinQuestMCPClient(endpoint_url=active_url)
-              client.session_id = st.session_state.get('finquest_session_id')
+              client = MCPHttpClient(endpoint_url=chosen_url, server_label=chosen_srv)
+              client.session_id = (st.session_state.get('mcp_sessions_map') or {}).get(chosen_srv)
               client.initialize()
               raw_res = client.call_tool(chosen_name, parsed_args)
               answer_text = _extract_text_from_tool_result(raw_res)
               st.session_state['finquest_qa_history'].insert(
                   0,
                   {
-                      'question': f'[{chosen_name}] 직접 실행',
+                      'question': f'[{chosen_display}] 직접 실행',
                       'company': '',
-                      'tool': chosen_name,
+                      'tool': chosen_display,
                       'args': parsed_args,
                       'answer': answer_text,
                       'raw_result': raw_res,
