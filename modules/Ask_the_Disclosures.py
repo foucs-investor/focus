@@ -9,8 +9,8 @@ import streamlit as st
 # ==============================================================================
 MENU_NAME = '공시에서 물어보기'
 FINQUEST_MCP_URL = 'https://mcp.finquest.space/public/mcp'
-DEFAULT_KOREA_STOCK_MCP_URL = 'http://localhost:8000/mcp'
-DEFAULT_DART_API_KEY = '73003'
+DEFAULT_KOREA_STOCK_MCP_URL = ' https://github.com/jjlabsio/korea-stock-mcp'
+DEFAULT_DART_API_KEY = '730030e29ac752da5c92b237dca76536e6819664'
 
 
 # ==============================================================================
