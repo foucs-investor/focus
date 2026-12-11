@@ -10,7 +10,7 @@ import streamlit as st
 MENU_NAME = '공시에서 물어보기'
 FINQUEST_MCP_URL = 'https://mcp.finquest.space/public/mcp'
 DEFAULT_KOREA_STOCK_MCP_URL = 'http://localhost:8000/mcp'
-DEFAULT_DART_API_KEY = '730030e29ac752da5c92b237dca76536e6819664'
+DEFAULT_DART_API_KEY = '73003'
 
 
 # ==============================================================================
@@ -105,7 +105,7 @@ class MCPHttpClient:
         params={
             'protocolVersion': '2024-11-05',
             'capabilities': {},
-            'clientInfo': {'name': 'streamlit-focus-app', 'version': '1.2.0'},
+            'clientInfo': {'name': 'streamlit-focus-app', 'version': '1.2.1'},
         },
         req_id=1,
     )
@@ -207,6 +207,7 @@ def _extract_keyword_query(question: str, company_hint: str = '') -> str:
       '원인이', '원인을', '동안', '최근', '분기', '회사', '공시', '문장으로',
       '보고서에', '쓴', '출처', '항목과', '같이', '인용합니다', '비중이', '비중은',
       '찾아줘', '찾아주세요', '뽑아줘', '선별해줘', '이면서', '넘게', '늘어난',
+      '상승한', '하락한', '주가가', '이상', '이하',
   }
   tokens = []
   for tok in q.split():
@@ -486,6 +487,14 @@ def _is_screening_question(question: str) -> bool:
   return has_metric and has_filter
 
 
+def _is_return_screen_question(question: str) -> bool:
+  """'최근 1주일간 주가가 30% 이상 상승한 기업' 같은 단기 수익률/등락 조건 탐색 질문인지 판별"""
+  q = (question or '').lower()
+  has_return_cond = any(k in q for k in ('상승', '하락', '수익률', '등락', '급등', '급락', '%'))
+  has_target_list = any(k in q for k in ('기업', '종목', '회사', '찾아', '목록'))
+  return has_return_cond and has_target_list
+
+
 def _is_price_question(question: str) -> bool:
   """주가·시세·수급·거래량·등락률 등 주가 관련 질문인지 판별"""
   q = (question or '').lower()
@@ -499,11 +508,12 @@ def _is_price_question(question: str) -> bool:
 
 
 def _rank_tools_for_question(tools: list[dict], question: str) -> list[dict]:
-  """질문 의도(주가 vs 공시/재무/스크리닝)에 따라 MCP 도구를 우선순위 순으로 정렬"""
+  """질문 의도에 따라 MCP 도구를 우선순위 순으로 정렬"""
   if not tools:
     return []
   q_low = (question or '').lower()
   is_screening = _is_screening_question(question)
+  is_return_screen = _is_return_screen_question(question)
   is_price = _is_price_question(question)
   is_financial = is_screening or any(
       k in q_low for k in ('매출', '영업이익', '순이익', '재무', '실적', '비중', '부문', 'per', 'pbr')
@@ -519,7 +529,14 @@ def _rank_tools_for_question(tools: list[dict], question: str) -> list[dict]:
     if name == 'business_search':
       score -= 10
 
-    if is_price:
+    if is_return_screen:
+      if name == 'rank':
+        score += 14
+      if name == 'price':
+        score -= 12
+      if server == 'korea-stock-mcp':
+        score += 8
+    elif is_price:
       if server == 'korea-stock-mcp':
         score += 15
       if any(k in name for k in ('price', 'quote', 'ohlcv', 'chart', 'supply', 'investor', 'flow', 'volume', 'market', '주가', '시세', '수급')):
@@ -555,6 +572,25 @@ def _rank_tools_for_question(tools: list[dict], question: str) -> list[dict]:
   return [item[2] for item in scored]
 
 
+def _default_for_array_prop(prop_name: str, prop_def: dict, stock_code: str, c_clean: str) -> list:
+  """스키마가 array인 프로퍼티에 대해 타입에 맞는 기본 리스트를 생성"""
+  items_def = prop_def.get('items') or {}
+  item_type = items_def.get('type', 'string')
+  p_low = prop_name.lower()
+
+  seed = stock_code or c_clean
+  if not seed:
+    return [] if item_type == 'string' else []
+
+  if item_type == 'integer':
+    return [int(seed)] if seed.isdigit() else []
+  if item_type == 'number':
+    return [float(seed)] if seed.replace('.', '', 1).isdigit() else []
+  if any(k in p_low for k in ('stocks', 'tickers', 'codes', 'symbols', 'companies')):
+    return [seed]
+  return [seed]
+
+
 def _guess_arguments_from_question(
     tool: dict,
     question: str,
@@ -579,8 +615,10 @@ def _guess_arguments_from_question(
   c_clean = (company_hint or '').strip()
   if not c_clean:
     first_tok = _clean_search_query(question, '').split()
-    if first_tok:
-      c_clean = re.sub(r'(이|가|은|는|을|를|의)$', '', first_tok[0])
+    if first_tok and first_tok[0] not in {'최근', '오늘', '어제', '이번주', '지난주', '1주일', '일주일'}:
+      cand = re.sub(r'(이|가|은|는|을|를|의)$', '', first_tok[0])
+      if len(cand) >= 2:
+        c_clean = cand
 
   code_match = re.search(r'\b(\d{6})\b', f'{c_clean} {question or ""}')
   stock_code = code_match.group(1) if code_match else ''
@@ -604,16 +642,27 @@ def _guess_arguments_from_question(
         args[prop_name] = 'op_growth'
       elif '영업이익' in q_low and 'op' in enum_vals:
         args[prop_name] = 'op'
+      elif any(k in q_low for k in ('상승', '수익률', '등락', '주간', '월간')):
+        ret_cand = next((v for v in enum_vals if 'ret' in str(v).lower()), None)
+        args[prop_name] = str(ret_cand or enum_vals[0])
       else:
         args[prop_name] = str(enum_vals[0])
+      continue
+
+    if p_type == 'array':
+      arr_val = _default_for_array_prop(prop_name, prop_def, stock_code, c_clean)
+      if arr_val or prop_name in required:
+        args[prop_name] = arr_val
       continue
 
     if any(k in p_low for k in ('query', 'question', 'prompt', 'message', 'text', 'keyword', 'topic', 'filter')):
       args[prop_name] = q_val
     elif any(k in p_low for k in ('corp_code', 'stock_code', 'ticker', 'code', 'symbol')):
-      args[prop_name] = stock_code or c_clean
+      if stock_code or c_clean:
+        args[prop_name] = stock_code or c_clean
     elif any(k in p_low for k in ('company', 'corp', 'name', 'entity', 'stock')):
-      args[prop_name] = c_clean or stock_code or q_val
+      if c_clean or stock_code:
+        args[prop_name] = c_clean or stock_code
     elif prop_name in required:
       if isinstance(enum_vals, list) and enum_vals:
         args[prop_name] = str(enum_vals[0])
@@ -623,8 +672,6 @@ def _guess_arguments_from_question(
         args[prop_name] = 10.0
       elif p_type == 'boolean':
         args[prop_name] = False
-      elif p_type == 'array':
-        args[prop_name] = []
       elif p_type == 'object':
         args[prop_name] = {}
       else:
