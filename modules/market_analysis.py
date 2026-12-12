@@ -26,7 +26,7 @@ except Exception:
 MENU_NAME = "시장분석"
 DEFAULT_KOFIA_API_KEY = "8e6163d2e4f4de6c5a77fd7cd7540b9a81b425621b2ba8808b97e9570242fb73"
 DEFAULT_ECOS_API_KEY = "V2U5JDCVDL40A0G5DSC3"
-DEFAULT_ECOS_NSI_STAT_CD = "521Y001"
+ECOS_NSI_DATA_DICT = {"521Y001": "뉴스심리지수"}
 
 HEADERS = {
     "User-Agent": (
@@ -55,7 +55,7 @@ def _get_data_go_kr_key(override_key: str = "") -> str:
 
 
 def _get_ecos_api_key(override_key: str = "") -> str:
-    """화면 입력 -> Secrets -> 환경변수 순으로 한국은행 ECOS 인증키 조회"""
+    """화면 입력 -> Secrets -> 환경변수 -> 기본 키 순으로 한국은행 ECOS 인증키 조회"""
     if override_key and override_key.strip():
         return override_key.strip()
     try:
@@ -107,98 +107,79 @@ def _parse_naver_date(val: str) -> datetime | None:
         return None
 
 
-def _format_ecos_period_range(period: str, start_dt: datetime, end_dt: datetime) -> tuple[str, str]:
-    """ECOS 조회 주기(D/M)에 맞춰 시작/종료 시점 포맷 생성"""
-    if period == "M":
-        return start_dt.strftime("%Y%m"), end_dt.strftime("%Y%m")
-    return start_dt.strftime("%Y%m%d"), end_dt.strftime("%Y%m%d")
-
-
-@st.cache_data(ttl=3600 * 6, show_spinner=False)
-def _fetch_nsi_from_ecos(
-    start_str: str,
-    end_str: str,
-    ecos_key: str,
-    stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
-) -> tuple[pd.DataFrame, str]:
-    """
-    한국은행 ECOS Open API에서 뉴스심리지수(NSI) 조회 및 상태 메시지 반환
-    """
-    clean_key = (ecos_key or "").strip()
-    clean_stat = (stat_cd or DEFAULT_ECOS_NSI_STAT_CD).strip()
-
-    if not clean_key:
-        return pd.DataFrame(columns=["NSI"]), "ECOS 키 미입력"
-
-    start_dt = _parse_api_date(start_str) or (datetime.today() - timedelta(days=365 * 5))
-    end_dt = _parse_api_date(end_str) or datetime.today()
-
+def _get_ecos_product(key: str, stat_cd: str, period: str, start_date: str, end_date: str):
+    """첨부 코드 기반 한국은행 ECOS API XML row 조회(재시도 포함)"""
+    url = (
+        f"http://ecos.bok.or.kr/api/StatisticSearch/"
+        f"{key}/xml/kr/1/30000/{stat_cd}/{period}/{start_date}/{end_date}/"
+    )
     session = requests.Session()
     retry_strategy = Retry(
         total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504]
     )
     adapter = HTTPAdapter(max_retries=retry_strategy)
     session.mount("http://", adapter)
-    session.mount("https://", adapter)
 
-    last_err = "데이터 없음"
+    try:
+        response = session.get(url, timeout=10)
+        response.raise_for_status()
+        xml_content = response.content.decode("utf-8")
+        xml_obj = BeautifulSoup(xml_content, "lxml-xml")
+        return xml_obj.find_all("row")
+    except Exception:
+        return None
 
-    for period in ("D", "M"):
-        p_start, p_end = _format_ecos_period_range(period, start_dt, end_dt)
-        url = (
-            f"https://ecos.bok.or.kr/api/StatisticSearch/"
-            f"{clean_key}/xml/kr/1/30000/{clean_stat}/{period}/{p_start}/{p_end}/"
-        )
-        try:
-            res = session.get(url, timeout=10)
-            res.raise_for_status()
-            xml_obj = BeautifulSoup(res.content.decode("utf-8", errors="replace"), "lxml-xml")
 
-            err_code_tag = xml_obj.find("CODE")
-            err_msg_tag = xml_obj.find("MESSAGE")
-            if err_code_tag and not xml_obj.find("row"):
-                code_txt = err_code_tag.text.strip()
-                msg_txt = err_msg_tag.text.strip() if err_msg_tag else ""
-                last_err = f"{code_txt}:{msg_txt}" if msg_txt else code_txt
-                continue
+@st.cache_data(ttl=3600 * 6, show_spinner=False)
+def _fetch_nsi_from_ecos(start_str: str, end_str: str, ecos_key: str) -> tuple[pd.DataFrame, str]:
+    """첨부 코드(521Y001, D 주기) 구조를 활용한 뉴스심리지수(NSI) 조회"""
+    clean_key = (ecos_key or "").strip()
+    if not clean_key:
+        return pd.DataFrame(columns=["NSI"]), "ECOS 키 없음"
 
-            rows = xml_obj.find_all("row")
-            if not rows:
-                last_err = f"{period}주기 행 없음"
-                continue
-
-            records = []
-            for row in rows:
-                time_tag = row.find("TIME")
-                val_tag = row.find("DATA_VALUE")
-                if not time_tag or not val_tag:
-                    continue
-                t_txt = time_tag.text.strip()
-                v_num = _parse_num(val_tag.text.strip())
-                if pd.isna(v_num):
-                    continue
-
-                dt = None
-                if len(t_txt) == 8:
-                    dt = _parse_api_date(t_txt)
-                elif len(t_txt) == 6:
-                    dt = datetime.strptime(t_txt + "01", "%Y%m%d")
-                if dt:
-                    records.append({"Date": dt, "NSI": v_num})
-
-            if records:
-                df_nsi = (
-                    pd.DataFrame(records)
-                    .drop_duplicates("Date")
-                    .set_index("Date")
-                    .sort_index()
-                )
-                return df_nsi, f"정상({clean_stat}/{period}, {len(df_nsi)}건)"
-        except Exception as exc:
-            last_err = f"요청오류({type(exc).__name__})"
+    result_list = []
+    for stat_cd in ECOS_NSI_DATA_DICT.keys():
+        rows = _get_ecos_product(clean_key, stat_cd, "D", start_str, end_str)
+        if not rows:
             continue
+        for row in rows:
+            info_list = []
+            for tag_name in [
+                "STAT_CODE", "STAT_NAME", "ITEM_CODE1", "ITEM_NAME1",
+                "ITEM_CODE2", "ITEM_NAME2", "ITEM_CODE3", "ITEM_NAME3",
+                "UNIT_NAME", "TIME", "DATA_VALUE",
+            ]:
+                tag = row.find(tag_name)
+                info_list.append(tag.text if tag else "")
+            result_list.append(info_list)
 
-    return pd.DataFrame(columns=["NSI"]), f"미수신({clean_stat} / {last_err})"
+    if not result_list:
+        return pd.DataFrame(columns=["NSI"]), "조회 결과 없음"
+
+    df = pd.DataFrame(
+        result_list,
+        columns=[
+            "통계표코드", "통계명", "통계항목1코드", "통계항목명1",
+            "통계항목2코드", "통계항목명2", "통계항목3코드", "통계항목명3",
+            "단위", "시점", "값",
+        ],
+    ).drop_duplicates()
+
+    df["시점"] = pd.to_datetime(df["시점"], errors="coerce")
+    df["값"] = pd.to_numeric(df["값"], errors="coerce")
+    df = df.dropna(subset=["시점", "값"])
+    if df.empty:
+        return pd.DataFrame(columns=["NSI"]), "유효 수치 없음"
+
+    df["시점"] = df["시점"].dt.tz_localize(None)
+    nsi_df = (
+        df[["시점", "값"]]
+        .rename(columns={"시점": "Date", "값": "NSI"})
+        .drop_duplicates("Date")
+        .set_index("Date")
+        .sort_index()
+    )
+    return nsi_df, f"정상({len(nsi_df)}건)"
 
 
 def _build_kofia_url(endpoint_url: str, service_key: str, start_str: str, end_str: str, page_no: int = 1, num_rows: int = 1000) -> str:
@@ -475,7 +456,6 @@ def fetch_market_bottom_data(
     years: int = 5,
     api_key: str = DEFAULT_KOFIA_API_KEY,
     ecos_key: str = DEFAULT_ECOS_API_KEY,
-    ecos_stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
 ) -> tuple[pd.DataFrame, str]:
     """시장 저점 지수 산출용 시계열 통합 수집"""
     end_dt = datetime.today()
@@ -551,18 +531,18 @@ def fetch_market_bottom_data(
     df["RECEIVABLE"] = df["RECEIVABLE_API"].ffill() if "RECEIVABLE_API" in df.columns else np.nan
     df["CREDIT_RATIO"] = df["CREDIT_RATIO"].ffill() if "CREDIT_RATIO" in df.columns else np.nan
 
-    # ⑤ 한국은행 ECOS 뉴스심리지수 병합 (외부 지수/시계열 날짜와 정렬)
-    df_nsi, nsi_status = _fetch_nsi_from_ecos(start_str, end_str, ecos_key, stat_cd=ecos_stat_cd)
+    # ⑤ 한은 ECOS 뉴스심리지수(521Y001) 병합
+    df_nsi, nsi_status = _fetch_nsi_from_ecos(start_str, end_str, ecos_key)
     if not df_nsi.empty:
         combined_idx = df.index.union(df_nsi.index).sort_values()
         df = df.reindex(combined_idx)
         df = df.join(df_nsi, how="left")
         df["NSI"] = df["NSI"].ffill()
         df = df.loc[df["KOSPI"].notna() | df["KOSDAQ"].notna()]
-        sources.append(f"한은 ECOS({nsi_status})")
+        sources.append(f"한은 ECOS NSI({nsi_status})")
     else:
         df["NSI"] = np.nan
-        sources.append(f"한은 ECOS({nsi_status})")
+        sources.append(f"한은 ECOS NSI({nsi_status})")
 
     return df, " / ".join(sources) if sources else "기본"
 
@@ -653,7 +633,7 @@ def render():
         with col4:
             buy_threshold = st.slider("강력 매수(저점) 기준선", min_value=65, max_value=90, value=78)
 
-        k1, k2, k3 = st.columns(3)
+        k1, k2 = st.columns(2)
         with k1:
             api_key_input = st.text_input(
                 "공공데이터포털 서비스 키 (금투협)",
@@ -662,28 +642,20 @@ def render():
             )
         with k2:
             ecos_key_input = st.text_input(
-                "한국은행 ECOS 인증키",
+                "한국은행 ECOS 인증키 (521Y001 뉴스심리지수)",
                 value=default_ecos_key,
                 type="password",
-                help="ECOS 인증키를 입력해야 뉴스심리지수(NSI)가 조회됩니다.",
-            )
-        with k3:
-            ecos_stat_input = st.text_input(
-                "ECOS 뉴스심리지수 통계표 코드",
-                value=DEFAULT_ECOS_NSI_STAT_CD,
-                help="기본값 521Y001. 2026년 9월 코드 변경 공지 시 변경된 통계표 코드를 입력하세요.",
+                help="ECOS 인증키를 입력하거나 기본 키로 조회합니다.",
             )
 
     active_api_key = _get_data_go_kr_key(api_key_input)
     active_ecos_key = _get_ecos_api_key(ecos_key_input)
-    active_ecos_stat = (ecos_stat_input or DEFAULT_ECOS_NSI_STAT_CD).strip()
 
     with st.spinner("시장 지수, 자금 동향 및 뉴스심리지수 데이터를 불러오는 중입니다..."):
         raw_df, data_source = fetch_market_bottom_data(
             years=5,
             api_key=active_api_key,
             ecos_key=active_ecos_key,
-            ecos_stat_cd=active_ecos_stat,
         )
         full_df = calculate_bottom_index(raw_df, window=norm_window)
 
