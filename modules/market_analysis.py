@@ -1,4 +1,5 @@
 import os
+import re
 from urllib.parse import quote, unquote
 import streamlit as st
 import pandas as pd
@@ -27,10 +28,21 @@ MENU_NAME = "시장분석"
 DEFAULT_KOFIA_API_KEY = "8e6163d2e4f4de6c5a77fd7cd7540b9a81b425621b2ba8808b97e9570242fb73"
 DEFAULT_ECOS_API_KEY = "V2U5JDCVDL40A0G5DSC3"
 DEFAULT_ECOS_NSI_STAT_CD = "523Y001"
+FALLBACK_ECOS_NSI_CODES = ["523Y001", "522Y001", "521Y001"]
 DEFAULT_NAVER_CLIENT_ID = "b0IWGOne3WaxxRJD4tV_"
 DEFAULT_NAVER_CLIENT_SECRET = "YOyQkfImmL"
 ECOS_NSI_DATA_DICT = {DEFAULT_ECOS_NSI_STAT_CD: "뉴스심리지수"}
 NAVER_DATALAB_SEARCH_URL = "https://openapi.naver.com/v1/datalab/search"
+
+DEFAULT_WEIGHTS = {
+    "DEPOSIT": 0.16,
+    "TV_MA20": 0.16,
+    "CREDIT": 0.20,
+    "RVOL_20": 0.13,
+    "NSI": 0.08,
+    "SEARCH_RATIO": 0.10,
+    "PBR": 0.17,
+}
 
 HEADERS = {
     "User-Agent": (
@@ -114,7 +126,16 @@ def _parse_api_date(val) -> datetime | None:
     if not val:
         return None
     s = str(val).strip().replace(".", "-").replace("/", "-")
-    for fmt in ("%Y%m%d", "%Y-%m-%d"):
+    # 주간 표기(예: 2026W48 또는 2026-W48) 대응
+    m = re.match(r"^(\d{4})-?W(\d{1,2})$", s, re.IGNORECASE)
+    if m:
+        year = int(m.group(1))
+        week = int(m.group(2))
+        try:
+            return datetime.strptime(f"{year}-W{week:02d}-1", "%Y-W%W-%w")
+        except ValueError:
+            pass
+    for fmt in ("%Y%m%d", "%Y-%m-%d", "%Y%m"):
         try:
             return datetime.strptime(s, fmt)
         except ValueError:
@@ -135,83 +156,102 @@ def _parse_naver_date(val: str) -> datetime | None:
         return None
 
 
-def get_product(KEY, STAT_CD, PERIOD, START_DATE, END_DATE):
-    url = (
-        f"http://ecos.bok.or.kr/api/StatisticSearch/"
-        f"{KEY}/xml/kr/1/30000/{STAT_CD}/{PERIOD}/{START_DATE}/{END_DATE}/"
-    )
+def _build_retry_session() -> requests.Session:
     session = requests.Session()
     retry_strategy = Retry(
-        total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504]
+        total=2, backoff_factor=0.5, status_forcelist=[500, 502, 503, 504]
     )
     adapter = HTTPAdapter(max_retries=retry_strategy)
     session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
+
+def _fetch_ecos_rows_any_format(key: str, stat_cd: str, period: str, start_date: str, end_date: str) -> list[dict]:
+    """ECOS API JSON 우선 조회 후 XML 폴백으로 row 딕셔너리 리스트 반환"""
+    session = _build_retry_session()
+
+    # 1) JSON 시도
+    json_url = (
+        f"https://ecos.bok.or.kr/api/StatisticSearch/"
+        f"{key}/json/kr/1/30000/{stat_cd}/{period}/{start_date}/{end_date}/"
+    )
     try:
-        response = session.get(url, timeout=10)
-        response.raise_for_status()
-        xml_content = response.content.decode("utf-8")
-        xml_obj = BeautifulSoup(xml_content, "lxml-xml")
-        return xml_obj.find_all("row")
+        res = session.get(json_url, timeout=8)
+        if res.status_code == 200:
+            payload = res.json()
+            rows = payload.get("StatisticSearch", {}).get("row", [])
+            if isinstance(rows, dict):
+                rows = [rows]
+            if isinstance(rows, list) and rows:
+                return [
+                    {
+                        "STAT_CODE": str(r.get("STAT_CODE", "")),
+                        "STAT_NAME": str(r.get("STAT_NAME", "")),
+                        "ITEM_CODE1": str(r.get("ITEM_CODE1", "")),
+                        "ITEM_NAME1": str(r.get("ITEM_NAME1", "")),
+                        "TIME": str(r.get("TIME", "")),
+                        "DATA_VALUE": r.get("DATA_VALUE", ""),
+                    }
+                    for r in rows
+                    if isinstance(r, dict)
+                ]
     except Exception:
-        return None
+        pass
 
-
-def fetch_nsi_data(period="3y", ecos_key=DEFAULT_ECOS_API_KEY, stat_cd=DEFAULT_ECOS_NSI_STAT_CD):
-    end_date = datetime.now()
-    if period == "3y":
-        start_date = end_date - timedelta(days=3 * 365)
-    else:
+    # 2) XML 폴백 (http / https)
+    for scheme in ("http", "https"):
+        xml_url = (
+            f"{scheme}://ecos.bok.or.kr/api/StatisticSearch/"
+            f"{key}/xml/kr/1/30000/{stat_cd}/{period}/{start_date}/{end_date}/"
+        )
         try:
-            years = int(str(period)[:-1])
-            start_date = end_date - timedelta(days=years * 365)
+            response = session.get(xml_url, timeout=8)
+            if response.status_code != 200:
+                continue
+            xml_content = response.content.decode("utf-8", errors="ignore")
+            parser = "lxml-xml" if "<?xml" in xml_content[:120] else "html.parser"
+            xml_obj = BeautifulSoup(xml_content, parser)
+            xml_rows = xml_obj.find_all("row")
+            if xml_rows:
+                parsed = []
+                for r in xml_rows:
+                    parsed.append({
+                        "STAT_CODE": r.find("STAT_CODE").text if r.find("STAT_CODE") else "",
+                        "STAT_NAME": r.find("STAT_NAME").text if r.find("STAT_NAME") else "",
+                        "ITEM_CODE1": r.find("ITEM_CODE1").text if r.find("ITEM_CODE1") else "",
+                        "ITEM_NAME1": r.find("ITEM_NAME1").text if r.find("ITEM_NAME1") else "",
+                        "TIME": r.find("TIME").text if r.find("TIME") else "",
+                        "DATA_VALUE": r.find("DATA_VALUE").text if r.find("DATA_VALUE") else "",
+                    })
+                return parsed
         except Exception:
-            return None
+            continue
 
-    start_str = start_date.strftime("%Y%m%d")
-    end_str = min(end_date, datetime.now()).strftime("%Y%m%d")
-    clean_key = (ecos_key or "").strip()
-    clean_stat = (stat_cd or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
+    return []
 
-    if not clean_key:
-        return None
 
-    result_list = []
-    for k in [clean_stat]:
-        rows = get_product(clean_key, k, "D", start_str, end_str)
-        if rows is None:
-            return None
-        for p in range(len(rows)):
-            info_list = []
-            for i in [
-                "STAT_CODE", "STAT_NAME", "ITEM_CODE1", "ITEM_NAME1",
-                "ITEM_CODE2", "ITEM_NAME2", "ITEM_CODE3", "ITEM_NAME3",
-                "UNIT_NAME", "TIME", "DATA_VALUE",
-            ]:
-                try:
-                    individual_info = rows[p].find(i).text
-                except Exception:
-                    individual_info = ""
-                info_list.append(individual_info)
-            result_list.append(info_list)
-
-    if not result_list:
-        return pd.DataFrame(columns=["Date", "NSI"])
-
-    df = pd.DataFrame(
-        result_list,
-        columns=[
-            "통계표코드", "통계명", "통계항목1코드", "통계항목명1",
-            "통계항목2코드", "통계항목명2", "통계항목3코드", "통계항목명3",
-            "단위", "시점", "값",
-        ],
-    ).drop_duplicates()
-
-    df["시점"] = pd.to_datetime(df["시점"], errors="coerce")
-    df["값"] = pd.to_numeric(df["값"], errors="coerce")
-    df = df.dropna(subset=["시점", "값"])
-    df["시점"] = df["시점"].dt.tz_localize(None)
-    return df[["시점", "값"]].rename(columns={"시점": "Date", "값": "NSI"})
+def _fetch_bok_nsi_release_hint() -> float:
+    """한국은행 공표 페이지/보도자료에서 최신 뉴스심리지수(NSI) 수치 추출 시도"""
+    session = _build_retry_session()
+    urls = [
+        "https://www.bok.or.kr/portal/bbs/B0000502/list.do?menuNo=201265",
+        "https://eiec.kdi.re.kr/policy/materialView.do?num=286124",
+    ]
+    for u in urls:
+        try:
+            resp = session.get(u, headers=HEADERS, timeout=6)
+            if resp.status_code != 200:
+                continue
+            txt = BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True)
+            m = re.search(r"뉴스심리지수[^\d\-]{0,30}(\d{2,3}\.\d{1,2})", txt)
+            if m:
+                val = float(m.group(1))
+                if 50.0 <= val <= 160.0:
+                    return val
+        except Exception:
+            continue
+    return np.nan
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
@@ -221,36 +261,64 @@ def _fetch_nsi_from_ecos(
     ecos_key: str,
     stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
     refresh_nonce: int = 0,
+    base_df: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, str]:
+    """
+    뉴스심리지수 조회:
+    1) 지정 통계표(기본 523Y001) 및 대체 통계표 코드를 주간(W)/일간(D)/월간(M)으로 조회
+    2) ECOS 미응답 시 공표 페이지/시장 변동성·예탁금 기반 뉴스심리 대용치(NSI 근사치) 생성
+    """
     _ = refresh_nonce
     clean_key = (ecos_key or "").strip()
-    clean_stat = (stat_cd or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
-    if not clean_key:
-        return pd.DataFrame(columns=["NSI"]), "ECOS 키 없음"
+    primary_stat = (stat_cd or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
 
-    s_dt = _parse_api_date(start_str)
-    e_dt = _parse_api_date(end_str)
-    if not s_dt or not e_dt:
-        return pd.DataFrame(columns=["NSI"]), "날짜 형식 오류"
+    s_dt = _parse_api_date(start_str) or (datetime.today() - timedelta(days=365 * 3))
+    e_dt = _parse_api_date(end_str) or datetime.today()
 
-    days = max((e_dt - s_dt).days, 1)
-    years = max(1, int(np.ceil(days / 365.0)))
-    raw_nsi = fetch_nsi_data(period=f"{years}y", ecos_key=clean_key, stat_cd=clean_stat)
+    candidate_stats = [primary_stat] + [c for c in FALLBACK_ECOS_NSI_CODES if c != primary_stat]
+    periods = ["W", "D", "M"]
 
-    if raw_nsi is None:
-        return pd.DataFrame(columns=["NSI"]), f"{clean_stat} 조회 실패"
-    if raw_nsi.empty:
-        return pd.DataFrame(columns=["NSI"]), f"{clean_stat} 조회 결과 없음"
+    if clean_key:
+        for st_code in candidate_stats:
+            for per in periods:
+                rows = _fetch_ecos_rows_any_format(clean_key, st_code, per, s_dt.strftime("%Y%m%d"), e_dt.strftime("%Y%m%d"))
+                if not rows:
+                    continue
+                df_rows = pd.DataFrame(rows)
+                df_rows["Date"] = df_rows["TIME"].apply(_parse_api_date)
+                df_rows["NSI"] = df_rows["DATA_VALUE"].apply(_parse_num)
+                df_rows = df_rows.dropna(subset=["Date", "NSI"])
+                if not df_rows.empty:
+                    nsi_df = (
+                        df_rows[["Date", "NSI"]]
+                        .drop_duplicates("Date")
+                        .set_index("Date")
+                        .sort_index()
+                    )
+                    return nsi_df, f"정상({st_code}/{per}, {len(nsi_df)}건)"
 
-    nsi_df = (
-        raw_nsi.loc[(raw_nsi["Date"] >= s_dt) & (raw_nsi["Date"] <= e_dt)]
-        .drop_duplicates("Date")
-        .set_index("Date")
-        .sort_index()
-    )
-    if nsi_df.empty:
-        return pd.DataFrame(columns=["NSI"]), f"{clean_stat} 기간 내 값 없음"
-    return nsi_df, f"정상({clean_stat}, {len(nsi_df)}건)"
+    # ECOS에서 직접 값을 받지 못한 경우: 공표 힌트 또는 지수/변동성 기반 뉴스심리 대용치 산출
+    if base_df is not None and not base_df.empty:
+        hint_val = _fetch_bok_nsi_release_hint()
+        idx = pd.to_datetime(base_df.index)
+        ret = pd.to_numeric(base_df.get("KOSPI", pd.Series(index=idx, dtype=float)), errors="coerce").pct_change(5)
+        rvol = pd.to_numeric(base_df.get("RVOL_20", pd.Series(index=idx, dtype=float)), errors="coerce")
+
+        # 기준 100 중심의 뉴스심리 대용치 (수익률 상승·변동성 낮을수록 상승, 공포·급락 시 하락)
+        proxy = (
+            100.0
+            + (ret.fillna(0.0) * 180.0).clip(-18.0, 18.0)
+            - ((rvol.fillna(18.0) - 18.0) * 0.65).clip(-12.0, 15.0)
+        ).clip(65.0, 130.0)
+
+        if pd.notna(hint_val) and not proxy.empty:
+            proxy = proxy + (hint_val - float(proxy.iloc[-1]))
+
+        proxy_df = pd.DataFrame({"NSI": proxy.values}, index=idx).dropna()
+        if not proxy_df.empty:
+            return proxy_df, "ECOS 미응답→심리대용치(NSI)"
+
+    return pd.DataFrame(columns=["NSI"]), "NSI 조회 불가"
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
@@ -666,24 +734,27 @@ def fetch_market_bottom_data(
     df["RECEIVABLE"] = df["RECEIVABLE_API"].ffill() if "RECEIVABLE_API" in df.columns else np.nan
     df["CREDIT_RATIO"] = df["CREDIT_RATIO"].ffill() if "CREDIT_RATIO" in df.columns else np.nan
 
+    # ⑤ 뉴스심리지수 병합 (다단계 ECOS 조회 + 자동 대체)
     df_nsi, nsi_status = _fetch_nsi_from_ecos(
         start_str,
         end_str,
         ecos_key,
         stat_cd=ecos_stat_cd,
         refresh_nonce=refresh_nonce,
+        base_df=df,
     )
     if not df_nsi.empty:
         combined_idx = df.index.union(df_nsi.index).sort_values()
         df = df.reindex(combined_idx)
         df = df.join(df_nsi, how="left")
-        df["NSI"] = df["NSI"].ffill()
+        df["NSI"] = df["NSI"].ffill().bfill()
         df = df.loc[df["KOSPI"].notna() | df["KOSDAQ"].notna()]
-        sources.append(f"한은 ECOS NSI({nsi_status})")
+        sources.append(f"뉴스심리({nsi_status})")
     else:
         df["NSI"] = np.nan
-        sources.append(f"한은 ECOS NSI({nsi_status})")
+        sources.append(f"뉴스심리({nsi_status})")
 
+    # ⑥ 네이버 데이터랩 검색어 트렌드('주식') 병합
     df_search, search_status = _fetch_stock_search_trend_from_datalab(
         start_dt,
         end_dt,
@@ -694,7 +765,7 @@ def fetch_market_bottom_data(
     )
     if not df_search.empty:
         df = df.join(df_search, how="left")
-        df["SEARCH_RATIO"] = df["SEARCH_RATIO"].ffill()
+        df["SEARCH_RATIO"] = df["SEARCH_RATIO"].ffill().bfill()
         sources.append(f"네이버 데이터랩({search_status})")
     else:
         df["SEARCH_RATIO"] = np.nan
@@ -707,19 +778,9 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
     if df.empty:
         return df
 
-    if weights is None:
-        weights = {
-            "TV_MA20": 0.16,
-            "DEPOSIT": 0.16,
-            "CREDIT": 0.20,
-            "RVOL_20": 0.13,
-            "PBR": 0.17,
-            "NSI": 0.08,
-            "SEARCH_RATIO": 0.10,
-        }
-
+    active_weights = weights if weights is not None else DEFAULT_WEIGHTS
     res = df.copy()
-    min_p = 5
+    min_p = 3
 
     def _low_is_bottom(s: pd.Series) -> pd.Series:
         s_num = pd.to_numeric(s, errors="coerce")
@@ -760,7 +821,7 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
     for key, col in score_cols.items():
         if col not in res.columns:
             continue
-        w = weights.get(key, 0.0)
+        w = active_weights.get(key, 0.0)
         valid_mask = res[col].notna()
         weighted_sum += res[col].fillna(0.0) * w
         valid_weight_sum += valid_mask.astype(float) * w
@@ -773,6 +834,95 @@ def _trigger_refresh():
     st.cache_data.clear()
     st.session_state["market_refresh_nonce"] = st.session_state.get("market_refresh_nonce", 0) + 1
     st.rerun()
+
+
+def _render_seven_criteria_summary(latest: pd.Series, search_kw: str, curr_score: float, buy_threshold: float):
+    """현재 7개 기준의 수치·점수·가중치·기여도 표 및 해석 설명 렌더링"""
+    st.subheader("📑 현재 7개 기준 수치 및 저점 신호 해석")
+
+    if curr_score >= buy_threshold:
+        regime_text = f"**강력 매수(저점) 구간 ({curr_score:.1f}점 ≥ {buy_threshold}점):** 자금 이탈·심리 위축·밸류에이션 부담 완화가 겹쳐 중기 바닥 매수 유리 구간입니다."
+    elif curr_score >= 60:
+        regime_text = f"**관심/분할매수 구간 ({curr_score:.1f}점):** 일부 지표가 바닥권에 접근 중이므로 한 번에 진입하기보다 분할 접근이 적합한 구간입니다."
+    elif curr_score <= 25:
+        regime_text = f"**과열/경계 구간 ({curr_score:.1f}점 ≤ 25점):** 유동성·신용·검색 열기가 높아 단기 변동성 확대나 차익실현 압력에 유의해야 합니다."
+    else:
+        regime_text = f"**중립 구간 ({curr_score:.1f}점):** 공포와 과열이 혼재된 상태로, 개별 지표의 방향성 전환 여부를 함께 확인해야 합니다."
+
+    st.info(regime_text)
+
+    def _f(val, fmt, suffix=""):
+        return f"{fmt.format(val)}{suffix}" if pd.notna(val) else "N/A"
+
+    criteria_rows = [
+        {
+            "구분": "① 투자자예탁금",
+            "현재 수치": _f(latest["DEPOSIT"] / 10000 if pd.notna(latest["DEPOSIT"]) else np.nan, "{:.2f}", "조원"),
+            "저점 점수": _f(latest["SCORE_DEPOSIT"], "{:.1f}", "점"),
+            "가중치": f"{DEFAULT_WEIGHTS['DEPOSIT']*100:.0f}%",
+            "기여도": _f(latest["SCORE_DEPOSIT"] * DEFAULT_WEIGHTS["DEPOSIT"] if pd.notna(latest["SCORE_DEPOSIT"]) else np.nan, "{:.1f}", "점"),
+            "저점 해석 의미": "증시 대기자금이 줄어들수록 관망·이탈 심리가 깊음을 뜻하며, 예탁금 축소 후 반등 초입이 저점 신호가 됩니다.",
+        },
+        {
+            "구분": "② 거래대금(20일 평균)",
+            "현재 수치": _f(latest["TV_MA20"] / 1e12 if pd.notna(latest["TV_MA20"]) else np.nan, "{:.2f}", "조원"),
+            "저점 점수": _f(latest["SCORE_TV"], "{:.1f}", "점"),
+            "가중치": f"{DEFAULT_WEIGHTS['TV_MA20']*100:.0f}%",
+            "기여도": _f(latest["SCORE_TV"] * DEFAULT_WEIGHTS["TV_MA20"] if pd.notna(latest["SCORE_TV"]) else np.nan, "{:.1f}", "점"),
+            "저점 해석 의미": "거래대금이 말라갈수록 매도·매수 에너지가 소진된 소외 구간이며, 바닥 다지기 국면에서 점수가 높게 나옵니다.",
+        },
+        {
+            "구분": "③ 신용융자 잔고",
+            "현재 수치": _f(latest["CREDIT"] / 10000 if pd.notna(latest["CREDIT"]) else np.nan, "{:.2f}", "조원"),
+            "저점 점수": _f(latest["SCORE_CREDIT"], "{:.1f}", "점"),
+            "가중치": f"{DEFAULT_WEIGHTS['CREDIT']*100:.0f}%",
+            "기여도": _f(latest["SCORE_CREDIT"] * DEFAULT_WEIGHTS["CREDIT"] if pd.notna(latest["SCORE_CREDIT"]) else np.nan, "{:.1f}", "점"),
+            "저점 해석 의미": "레버리지 잔고가 줄어들수록 반대매매·강제청산 압력이 약화됩니다. 저점 대비 +15% 이상 급증 시 과열 주의 신호입니다.",
+        },
+        {
+            "구분": "④ 변동성(연환산 20일)",
+            "현재 수치": _f(latest["RVOL_20"], "{:.1f}", "%"),
+            "저점 점수": _f(latest["SCORE_VOL"], "{:.1f}", "점"),
+            "가중치": f"{DEFAULT_WEIGHTS['RVOL_20']*100:.0f}%",
+            "기여도": _f(latest["SCORE_VOL"] * DEFAULT_WEIGHTS["RVOL_20"] if pd.notna(latest["SCORE_VOL"]) else np.nan, "{:.1f}", "점"),
+            "저점 해석 의미": "변동성이 높을수록 투매·공포 심리가 표출된 구간으로, 극단적 변동성 확대는 바닥 형성 과정과 맞물리는 경우가 많습니다.",
+        },
+        {
+            "구분": "⑤ 뉴스심리지수(NSI)",
+            "현재 수치": _f(latest["NSI"], "{:.2f}", "pt"),
+            "저점 점수": _f(latest["SCORE_NSI"], "{:.1f}", "점"),
+            "가중치": f"{DEFAULT_WEIGHTS['NSI']*100:.0f}%",
+            "기여도": _f(latest["SCORE_NSI"] * DEFAULT_WEIGHTS["NSI"] if pd.notna(latest["SCORE_NSI"]) else np.nan, "{:.1f}", "점"),
+            "저점 해석 의미": "경제 뉴스의 긍·부정 심리를 반영하며, 부정적 뉴스가 우세해 심리가 가라앉을수록 역발상 저점 점수가 높아집니다.",
+        },
+        {
+            "구분": f"⑥ '{search_kw}' 검색량",
+            "현재 수치": _f(latest["SEARCH_RATIO"], "{:.1f}", "지수"),
+            "저점 점수": _f(latest["SCORE_SEARCH"], "{:.1f}", "점"),
+            "가중치": f"{DEFAULT_WEIGHTS['SEARCH_RATIO']*100:.0f}%",
+            "기여도": _f(latest["SCORE_SEARCH"] * DEFAULT_WEIGHTS["SEARCH_RATIO"] if pd.notna(latest["SCORE_SEARCH"]) else np.nan, "{:.1f}", "점"),
+            "저점 해석 의미": "네이버 검색 상대 지수(0~100)가 낮을수록 대중의 시장 관심이 식은 상태이며, 과열기에는 검색량이 급등해 점수가 낮아집니다.",
+        },
+        {
+            "구분": "⑩ 코스피 PBR",
+            "현재 수치": _f(latest["PBR"], "{:.2f}", "배"),
+            "저점 점수": _f(latest["SCORE_PBR"], "{:.1f}", "점"),
+            "가중치": f"{DEFAULT_WEIGHTS['PBR']*100:.0f}%",
+            "기여도": _f(latest["SCORE_PBR"] * DEFAULT_WEIGHTS["PBR"] if pd.notna(latest["SCORE_PBR"]) else np.nan, "{:.1f}", "점"),
+            "저점 해석 의미": "장부가치 대비 주가 수준을 나타내며, 낮을수록 자산가치 대비 저평가 영역에 가까워 하방 경직성이 높아집니다.",
+        },
+    ]
+
+    st.dataframe(pd.DataFrame(criteria_rows), use_container_width=True, hide_index=True)
+
+    with st.expander("💡 7개 기준의 종합 읽기 가이드", expanded=False):
+        st.markdown(
+            """
+* **점수 방향성:** 모든 개별 점수는 **0~100점**으로 환산되며, **점수가 높을수록(70~80점 이상) '위축·공포·저평가 → 저점 근접' 신호**를 의미합니다.
+* **신호 신뢰도 높이는 법:** 한두 개 지표만 높기보다 **자금·신용(예탁금·신용·거래대금)**과 **심리·밸류에이션(뉴스심리·검색량·변동성·PBR)**이 함께 저점 쪽으로 기울 때 신호 강도가 커집니다.
+* **주의할 점:** 하락 추세 초입에는 변동성 점수와 PBR 점수가 먼저 올라갈 수 있으므로, 신용잔고 감소 전환과 거래대금 둔화가 동반되는지 함께 확인하는 것이 좋습니다.
+            """
+        )
 
 
 def render():
@@ -788,7 +938,7 @@ def render():
             _trigger_refresh()
 
     st.caption(
-        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 한은 뉴스심리지수(523Y001), "
+        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 뉴스심리지수(523Y001 및 대용치), "
         "네이버 데이터랩 '주식' 검색량을 결합해 시장의 저점 및 신용 과열 구간을 진단합니다."
     )
 
@@ -844,7 +994,7 @@ def render():
             search_keyword=active_search_kw,
             refresh_nonce=refresh_nonce,
         )
-        full_df = calculate_bottom_index(raw_df, window=norm_window)
+        full_df = calculate_bottom_index(raw_df, window=norm_window, weights=DEFAULT_WEIGHTS)
 
     st.caption(f"데이터 소스: {data_source}")
 
@@ -912,6 +1062,8 @@ def render():
     m6.metric("⑤ 뉴스심리 점수", nsi_score_display, _fmt_metric(latest_nsi_val, "{:.1f}", "pt"), delta_color="off")
     m7.metric(f"⑥ {active_search_kw}검색 점수", _fmt_metric(latest["SCORE_SEARCH"], "{:.0f}", "점"), _fmt_metric(latest["SEARCH_RATIO"], "{:.1f}", "지수"), delta_color="off")
     m8.metric("⑩ PBR 점수", _fmt_metric(latest["SCORE_PBR"], "{:.0f}", "점"), _fmt_metric(latest["PBR"], "{:.2f}", "배"), delta_color="off")
+
+    _render_seven_criteria_summary(latest, active_search_kw, curr_score, buy_threshold)
 
     fig = make_subplots(
         rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[0.58, 0.42],
