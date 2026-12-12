@@ -24,9 +24,11 @@ except Exception:
     HAS_YFINANCE = False
 
 MENU_NAME = "시장분석"
-DEFAULT_KOFIA_API_KEY = "8e6163"
-DEFAULT_ECOS_API_KEY = "V2"
+DEFAULT_KOFIA_API_KEY = "8e6163d2e4f4de6c5a77fd7cd7540b9a81b425621b2ba8808b97e9570242fb73"
+DEFAULT_ECOS_API_KEY = "V2U5JDCVDL40A0G5DSC3"
 DEFAULT_ECOS_NSI_STAT_CD = "523Y001"
+DEFAULT_NAVER_CLIENT_ID = "b0IWGOne3WaxxRJD4tV_"
+DEFAULT_NAVER_CLIENT_SECRET = "YOyQkfImmL"
 ECOS_NSI_DATA_DICT = {DEFAULT_ECOS_NSI_STAT_CD: "뉴스심리지수"}
 NAVER_DATALAB_SEARCH_URL = "https://openapi.naver.com/v1/datalab/search"
 
@@ -70,27 +72,31 @@ def _get_ecos_api_key(override_key: str = "") -> str:
 
 
 def _get_naver_datalab_credentials(override_id: str = "", override_secret: str = "") -> tuple[str, str]:
-    """화면 입력 -> Secrets -> 환경변수 순으로 네이버 데이터랩 API 인증정보 조회"""
+    """화면 입력 -> Secrets -> 환경변수 -> 기본값 순으로 네이버 데이터랩 API 인증정보 조회"""
     client_id = (override_id or "").strip()
     client_secret = (override_secret or "").strip()
 
     if not client_id:
         try:
-            if "NAVER_CLIENT_ID" in st.secrets:
+            if "NAVER_CLIENT_ID" in st.secrets and str(st.secrets["NAVER_CLIENT_ID"]).strip():
                 client_id = str(st.secrets["NAVER_CLIENT_ID"]).strip()
         except Exception:
             pass
     if not client_id:
         client_id = os.getenv("NAVER_CLIENT_ID", "").strip()
+    if not client_id:
+        client_id = DEFAULT_NAVER_CLIENT_ID
 
     if not client_secret:
         try:
-            if "NAVER_CLIENT_SECRET" in st.secrets:
+            if "NAVER_CLIENT_SECRET" in st.secrets and str(st.secrets["NAVER_CLIENT_SECRET"]).strip():
                 client_secret = str(st.secrets["NAVER_CLIENT_SECRET"]).strip()
         except Exception:
             pass
     if not client_secret:
         client_secret = os.getenv("NAVER_CLIENT_SECRET", "").strip()
+    if not client_secret:
+        client_secret = DEFAULT_NAVER_CLIENT_SECRET
 
     return client_id, client_secret
 
@@ -563,8 +569,8 @@ def fetch_market_bottom_data(
     api_key: str = DEFAULT_KOFIA_API_KEY,
     ecos_key: str = DEFAULT_ECOS_API_KEY,
     ecos_stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
-    naver_client_id: str = "",
-    naver_client_secret: str = "",
+    naver_client_id: str = DEFAULT_NAVER_CLIENT_ID,
+    naver_client_secret: str = DEFAULT_NAVER_CLIENT_SECRET,
     search_keyword: str = "주식",
     refresh_nonce: int = 0,
 ) -> tuple[pd.DataFrame, str]:
