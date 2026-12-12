@@ -141,12 +141,13 @@ def _parse_naver_date(val: str) -> datetime | None:
         return None
 
 
-def _get_ecos_product(key: str, stat_cd: str, period: str, start_date: str, end_date: str):
-    """한국은행 ECOS API XML row 조회(재시도 포함)"""
+def get_product(KEY, STAT_CD, PERIOD, START_DATE, END_DATE):
+    """한국은행 ECOS API에서 XML row 가져오기 (재시도 포함)"""
     url = (
         f"http://ecos.bok.or.kr/api/StatisticSearch/"
-        f"{key}/xml/kr/1/30000/{stat_cd}/{period}/{start_date}/{end_date}/"
+        f"{KEY}/xml/kr/1/30000/{STAT_CD}/{PERIOD}/{START_DATE}/{END_DATE}/"
     )
+
     session = requests.Session()
     retry_strategy = Retry(
         total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504]
@@ -164,34 +165,47 @@ def _get_ecos_product(key: str, stat_cd: str, period: str, start_date: str, end_
         return None
 
 
-@st.cache_data(ttl=3600 * 6, show_spinner=False)
-def _fetch_nsi_from_ecos(
-    start_str: str,
-    end_str: str,
-    ecos_key: str,
-    stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
-) -> tuple[pd.DataFrame, str]:
-    """통계표 코드(기본 523Y001, D 주기)를 활용한 뉴스심리지수(NSI) 조회"""
+def fetch_nsi_data(period="3y", ecos_key=DEFAULT_ECOS_API_KEY, stat_cd=DEFAULT_ECOS_NSI_STAT_CD):
+    """첨부 코드 구조 기반 뉴스심리지수(NSI) 데이터 가져오기"""
+    end_date = datetime.now()
+    if period == "3y":
+        start_date = end_date - timedelta(days=3 * 365)
+    else:
+        try:
+            years = int(str(period)[:-1])
+            start_date = end_date - timedelta(days=years * 365)
+        except Exception:
+            return None
+
+    start_str = start_date.strftime("%Y%m%d")
+    end_str = min(end_date, datetime.now()).strftime("%Y%m%d")
     clean_key = (ecos_key or "").strip()
     clean_stat = (stat_cd or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
-    if not clean_key:
-        return pd.DataFrame(columns=["NSI"]), "ECOS 키 없음"
 
-    rows = _get_ecos_product(clean_key, clean_stat, "D", start_str, end_str)
-    if not rows:
-        return pd.DataFrame(columns=["NSI"]), f"{clean_stat} 조회 결과 없음"
+    if not clean_key:
+        return None
 
     result_list = []
-    for row in rows:
-        info_list = []
-        for tag_name in [
-            "STAT_CODE", "STAT_NAME", "ITEM_CODE1", "ITEM_NAME1",
-            "ITEM_CODE2", "ITEM_NAME2", "ITEM_CODE3", "ITEM_NAME3",
-            "UNIT_NAME", "TIME", "DATA_VALUE",
-        ]:
-            tag = row.find(tag_name)
-            info_list.append(tag.text if tag else "")
-        result_list.append(info_list)
+    for k in [clean_stat]:
+        rows = get_product(clean_key, k, "D", start_str, end_str)
+        if rows is None:
+            return None
+        for p in range(len(rows)):
+            info_list = []
+            for i in [
+                "STAT_CODE", "STAT_NAME", "ITEM_CODE1", "ITEM_NAME1",
+                "ITEM_CODE2", "ITEM_NAME2", "ITEM_CODE3", "ITEM_NAME3",
+                "UNIT_NAME", "TIME", "DATA_VALUE",
+            ]:
+                try:
+                    individual_info = rows[p].find(i).text
+                except Exception:
+                    individual_info = ""
+                info_list.append(individual_info)
+            result_list.append(info_list)
+
+    if not result_list:
+        return pd.DataFrame(columns=["Date", "NSI"])
 
     df = pd.DataFrame(
         result_list,
@@ -205,17 +219,47 @@ def _fetch_nsi_from_ecos(
     df["시점"] = pd.to_datetime(df["시점"], errors="coerce")
     df["값"] = pd.to_numeric(df["값"], errors="coerce")
     df = df.dropna(subset=["시점", "값"])
-    if df.empty:
-        return pd.DataFrame(columns=["NSI"]), f"{clean_stat} 유효 수치 없음"
-
     df["시점"] = df["시점"].dt.tz_localize(None)
+    return df[["시점", "값"]].rename(columns={"시점": "Date", "값": "NSI"})
+
+
+@st.cache_data(ttl=3600 * 6, show_spinner=False)
+def _fetch_nsi_from_ecos(
+    start_str: str,
+    end_str: str,
+    ecos_key: str,
+    stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
+    refresh_nonce: int = 0,
+) -> tuple[pd.DataFrame, str]:
+    """fetch_nsi_data 로직을 활용해 시장분석용 NSI 시계열(Date 인덱스) 반환"""
+    _ = refresh_nonce
+    clean_key = (ecos_key or "").strip()
+    clean_stat = (stat_cd or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
+    if not clean_key:
+        return pd.DataFrame(columns=["NSI"]), "ECOS 키 없음"
+
+    s_dt = _parse_api_date(start_str)
+    e_dt = _parse_api_date(end_str)
+    if not s_dt or not e_dt:
+        return pd.DataFrame(columns=["NSI"]), "날짜 형식 오류"
+
+    days = max((e_dt - s_dt).days, 1)
+    years = max(1, int(np.ceil(days / 365.0)))
+    raw_nsi = fetch_nsi_data(period=f"{years}y", ecos_key=clean_key, stat_cd=clean_stat)
+
+    if raw_nsi is None:
+        return pd.DataFrame(columns=["NSI"]), f"{clean_stat} 조회 실패"
+    if raw_nsi.empty:
+        return pd.DataFrame(columns=["NSI"]), f"{clean_stat} 조회 결과 없음"
+
     nsi_df = (
-        df[["시점", "값"]]
-        .rename(columns={"시점": "Date", "값": "NSI"})
+        raw_nsi.loc[(raw_nsi["Date"] >= s_dt) & (raw_nsi["Date"] <= e_dt)]
         .drop_duplicates("Date")
         .set_index("Date")
         .sort_index()
     )
+    if nsi_df.empty:
+        return pd.DataFrame(columns=["NSI"]), f"{clean_stat} 기간 내 값 없음"
     return nsi_df, f"정상({clean_stat}, {len(nsi_df)}건)"
 
 
@@ -226,11 +270,13 @@ def _fetch_stock_search_trend_from_datalab(
     client_id: str,
     client_secret: str,
     keyword: str = "주식",
+    refresh_nonce: int = 0,
 ) -> tuple[pd.DataFrame, str]:
     """
     네이버 데이터랩 통합검색어 트렌드 API(POST /v1/datalab/search)로
     주제어 '주식'의 일간 상대 검색량(ratio)을 조회합니다.
     """
+    _ = refresh_nonce
     cid = (client_id or "").strip()
     csec = (client_secret or "").strip()
     kw = (keyword or "주식").strip() or "주식"
@@ -364,12 +410,13 @@ def _fetch_kofia_paged_items(endpoint_url: str, start_str: str, end_str: str, se
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
-def _fetch_kofia_deposit_and_credit(start_str: str, end_str: str, service_key: str) -> tuple[pd.DataFrame, str]:
+def _fetch_kofia_deposit_and_credit(start_str: str, end_str: str, service_key: str, refresh_nonce: int = 0) -> tuple[pd.DataFrame, str]:
     """
     활용가이드 명세 기반 수집:
     - 5) 증시자금추이(getSecuritiesMarketTotalCapitalInfo): invrDpsgAmt(투자자예탁금), brkTrdUcolMny(위탁매매미수금)
     - 4) 신용공여잔고추이(getGrantingOfCreditBalanceInfo): crdTrFingWhl(신용거래융자 전체)
     """
+    _ = refresh_nonce
     status_parts = []
     frames = []
 
@@ -614,7 +661,7 @@ def fetch_market_bottom_data(
     df["RVOL_20"] = df["RET"].rolling(20).std() * np.sqrt(252) * 100
     df["TV_MA20"] = df["KOSPI_TV"].rolling(20, min_periods=5).mean()
 
-    df_kofia, kofia_status = _fetch_kofia_deposit_and_credit(start_str, end_str, api_key)
+    df_kofia, kofia_status = _fetch_kofia_deposit_and_credit(start_str, end_str, api_key, refresh_nonce=refresh_nonce)
     if not df_kofia.empty:
         df = df.join(df_kofia, how="left")
         sources.append(f"금투협 API({kofia_status})")
@@ -649,8 +696,14 @@ def fetch_market_bottom_data(
     df["RECEIVABLE"] = df["RECEIVABLE_API"].ffill() if "RECEIVABLE_API" in df.columns else np.nan
     df["CREDIT_RATIO"] = df["CREDIT_RATIO"].ffill() if "CREDIT_RATIO" in df.columns else np.nan
 
-    # ⑤ 한은 ECOS 뉴스심리지수 병합
-    df_nsi, nsi_status = _fetch_nsi_from_ecos(start_str, end_str, ecos_key, stat_cd=ecos_stat_cd)
+    # ⑤ 한은 ECOS 뉴스심리지수 병합 (한국은행_뉴스심리지수.py 로직 반영)
+    df_nsi, nsi_status = _fetch_nsi_from_ecos(
+        start_str,
+        end_str,
+        ecos_key,
+        stat_cd=ecos_stat_cd,
+        refresh_nonce=refresh_nonce,
+    )
     if not df_nsi.empty:
         combined_idx = df.index.union(df_nsi.index).sort_values()
         df = df.reindex(combined_idx)
@@ -669,6 +722,7 @@ def fetch_market_bottom_data(
         naver_client_id,
         naver_client_secret,
         keyword=search_keyword,
+        refresh_nonce=refresh_nonce,
     )
     if not df_search.empty:
         df = df.join(df_search, how="left")
@@ -805,7 +859,7 @@ def render():
             ecos_stat_input = st.text_input(
                 "ECOS 뉴스심리지수 통계표 코드",
                 value=DEFAULT_ECOS_NSI_STAT_CD,
-                help="변경된 뉴스심리지수(실험적 통계) 기본 코드 523Y001을 사용합니다.",
+                help="뉴스심리지수 통계표 코드 523Y001을 사용합니다.",
             )
 
         n1, n2, n3 = st.columns(3)
