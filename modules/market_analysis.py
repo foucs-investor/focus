@@ -46,7 +46,6 @@ KOFIA_CAPITAL_URL = f"{KOFIA_BASE_URL}/getSecuritiesMarketTotalCapitalInfo"
 
 
 def _get_data_go_kr_key(override_key: str = "") -> str:
-    """화면 입력 -> Secrets -> 환경변수 -> 기본 키 순으로 공공데이터포털 키 조회"""
     if override_key and override_key.strip():
         return override_key.strip()
     try:
@@ -59,7 +58,6 @@ def _get_data_go_kr_key(override_key: str = "") -> str:
 
 
 def _get_ecos_api_key(override_key: str = "") -> str:
-    """화면 입력 -> Secrets -> 환경변수 -> 기본 키 순으로 한국은행 ECOS 인증키 조회"""
     if override_key and override_key.strip():
         return override_key.strip()
     try:
@@ -72,7 +70,6 @@ def _get_ecos_api_key(override_key: str = "") -> str:
 
 
 def _get_naver_datalab_credentials(override_id: str = "", override_secret: str = "") -> tuple[str, str]:
-    """화면 입력 -> Secrets -> 환경변수 -> 기본값 순으로 네이버 데이터랩 API 인증정보 조회"""
     client_id = (override_id or "").strip()
     client_secret = (override_secret or "").strip()
 
@@ -102,7 +99,6 @@ def _get_naver_datalab_credentials(override_id: str = "", override_secret: str =
 
 
 def _parse_num(val) -> float:
-    """문자열/숫자 필드를 안전하게 float으로 변환"""
     if val is None or val == "":
         return np.nan
     s = str(val).replace("%", "").replace("원", "").replace(",", "").strip()
@@ -115,7 +111,6 @@ def _parse_num(val) -> float:
 
 
 def _parse_api_date(val) -> datetime | None:
-    """YYYYMMDD 또는 YYYY-MM-DD 형식 날짜 파싱"""
     if not val:
         return None
     s = str(val).strip().replace(".", "-").replace("/", "-")
@@ -128,7 +123,6 @@ def _parse_api_date(val) -> datetime | None:
 
 
 def _parse_naver_date(val: str) -> datetime | None:
-    """YY.MM.DD 또는 YYYY.MM.DD 형식 날짜 파싱"""
     if not val:
         return None
     s = val.strip().replace("/", "-").replace(".", "-")
@@ -142,12 +136,10 @@ def _parse_naver_date(val: str) -> datetime | None:
 
 
 def get_product(KEY, STAT_CD, PERIOD, START_DATE, END_DATE):
-    """한국은행 ECOS API에서 XML row 가져오기 (재시도 포함)"""
     url = (
         f"http://ecos.bok.or.kr/api/StatisticSearch/"
         f"{KEY}/xml/kr/1/30000/{STAT_CD}/{PERIOD}/{START_DATE}/{END_DATE}/"
     )
-
     session = requests.Session()
     retry_strategy = Retry(
         total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504]
@@ -166,7 +158,6 @@ def get_product(KEY, STAT_CD, PERIOD, START_DATE, END_DATE):
 
 
 def fetch_nsi_data(period="3y", ecos_key=DEFAULT_ECOS_API_KEY, stat_cd=DEFAULT_ECOS_NSI_STAT_CD):
-    """첨부 코드 구조 기반 뉴스심리지수(NSI) 데이터 가져오기"""
     end_date = datetime.now()
     if period == "3y":
         start_date = end_date - timedelta(days=3 * 365)
@@ -231,7 +222,6 @@ def _fetch_nsi_from_ecos(
     stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
     refresh_nonce: int = 0,
 ) -> tuple[pd.DataFrame, str]:
-    """fetch_nsi_data 로직을 활용해 시장분석용 NSI 시계열(Date 인덱스) 반환"""
     _ = refresh_nonce
     clean_key = (ecos_key or "").strip()
     clean_stat = (stat_cd or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
@@ -272,10 +262,6 @@ def _fetch_stock_search_trend_from_datalab(
     keyword: str = "주식",
     refresh_nonce: int = 0,
 ) -> tuple[pd.DataFrame, str]:
-    """
-    네이버 데이터랩 통합검색어 트렌드 API(POST /v1/datalab/search)로
-    주제어 '주식'의 일간 상대 검색량(ratio)을 조회합니다.
-    """
     _ = refresh_nonce
     cid = (client_id or "").strip()
     csec = (client_secret or "").strip()
@@ -300,12 +286,7 @@ def _fetch_stock_search_trend_from_datalab(
             "startDate": cur_start.strftime("%Y-%m-%d"),
             "endDate": cur_end.strftime("%Y-%m-%d"),
             "timeUnit": "date",
-            "keywordGroups": [
-                {
-                    "groupName": kw,
-                    "keywords": [kw],
-                }
-            ],
+            "keywordGroups": [{"groupName": kw, "keywords": [kw]}],
         }
         try:
             res = requests.post(NAVER_DATALAB_SEARCH_URL, headers=headers, json=payload, timeout=10)
@@ -331,17 +312,16 @@ def _fetch_stock_search_trend_from_datalab(
     if not records:
         return pd.DataFrame(columns=["SEARCH_RATIO"]), "데이터 없음"
 
-    df_search = (
+    return (
         pd.DataFrame(records)
         .drop_duplicates("Date")
         .set_index("Date")
-        .sort_index()
+        .sort_index(),
+        f"정상('{kw}', {len(records)}건)",
     )
-    return df_search, f"정상('{kw}', {len(df_search)}건)"
 
 
 def _build_kofia_url(endpoint_url: str, service_key: str, start_str: str, end_str: str, page_no: int = 1, num_rows: int = 1000) -> str:
-    """공공데이터포털 인코딩/디코딩 인증키 이중 인코딩 방지 URL 생성"""
     safe_rows = min(max(int(num_rows), 1), 10000)
     encoded_key = service_key if "%" in service_key else quote(unquote(service_key), safe="")
     return (
@@ -356,7 +336,6 @@ def _build_kofia_url(endpoint_url: str, service_key: str, start_str: str, end_st
 
 
 def _fetch_kofia_paged_items(endpoint_url: str, start_str: str, end_str: str, service_key: str) -> tuple[list[dict], str]:
-    """활용가이드(numOfRows 최대 10,000건 제한)를 준수하여 전체 페이지 item 목록 수집"""
     if not service_key:
         return [], "인증키 없음"
 
@@ -411,11 +390,6 @@ def _fetch_kofia_paged_items(endpoint_url: str, start_str: str, end_str: str, se
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
 def _fetch_kofia_deposit_and_credit(start_str: str, end_str: str, service_key: str, refresh_nonce: int = 0) -> tuple[pd.DataFrame, str]:
-    """
-    활용가이드 명세 기반 수집:
-    - 5) 증시자금추이(getSecuritiesMarketTotalCapitalInfo): invrDpsgAmt(투자자예탁금), brkTrdUcolMny(위탁매매미수금)
-    - 4) 신용공여잔고추이(getGrantingOfCreditBalanceInfo): crdTrFingWhl(신용거래융자 전체)
-    """
     _ = refresh_nonce
     status_parts = []
     frames = []
@@ -472,7 +446,6 @@ def _fetch_kofia_deposit_and_credit(start_str: str, end_str: str, service_key: s
 
 
 def _fetch_deposit_credit_from_naver(start_dt: datetime, years: int = 5) -> pd.DataFrame:
-    """네이버 금융 sise_deposit.naver (table.type_1) 폴백 크롤러"""
     base_url = "https://finance.naver.com/sise/sise_deposit.naver"
     max_pages = max(years * 15, 25)
     all_rows = []
@@ -528,7 +501,6 @@ def _fetch_deposit_credit_from_naver(start_dt: datetime, years: int = 5) -> pd.D
 
 
 def _fetch_index_from_pykrx(start_str: str, end_str: str) -> tuple[pd.DataFrame, pd.Series | None]:
-    """pykrx로 KOSPI/KOSDAQ 및 KOSPI PBR 조회 (KRX 차단 시 빈 값 반환)"""
     if not HAS_PYKRX:
         return pd.DataFrame(), None
 
@@ -567,7 +539,6 @@ def _fetch_index_from_pykrx(start_str: str, end_str: str) -> tuple[pd.DataFrame,
 
 
 def _fetch_index_from_yfinance(start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
-    """pykrx 실패 시 yfinance(^KS11, ^KQ11) 폴백 조회"""
     if not HAS_YFINANCE:
         return pd.DataFrame()
 
@@ -621,7 +592,6 @@ def fetch_market_bottom_data(
     search_keyword: str = "주식",
     refresh_nonce: int = 0,
 ) -> tuple[pd.DataFrame, str]:
-    """시장 저점 지수 산출용 시계열 통합 수집"""
     _ = refresh_nonce
     end_dt = datetime.today()
     start_dt = end_dt - timedelta(days=365 * (years + 1))
@@ -696,7 +666,6 @@ def fetch_market_bottom_data(
     df["RECEIVABLE"] = df["RECEIVABLE_API"].ffill() if "RECEIVABLE_API" in df.columns else np.nan
     df["CREDIT_RATIO"] = df["CREDIT_RATIO"].ffill() if "CREDIT_RATIO" in df.columns else np.nan
 
-    # ⑤ 한은 ECOS 뉴스심리지수 병합 (한국은행_뉴스심리지수.py 로직 반영)
     df_nsi, nsi_status = _fetch_nsi_from_ecos(
         start_str,
         end_str,
@@ -715,7 +684,6 @@ def fetch_market_bottom_data(
         df["NSI"] = np.nan
         sources.append(f"한은 ECOS NSI({nsi_status})")
 
-    # ⑥ 네이버 데이터랩 검색어 트렌드('주식') 병합
     df_search, search_status = _fetch_stock_search_trend_from_datalab(
         start_dt,
         end_dt,
@@ -736,7 +704,6 @@ def fetch_market_bottom_data(
 
 
 def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = None) -> pd.DataFrame:
-    """각 지표를 과거 window 거래일 기준 백분위 순위(0~100점)로 변환 후 가중 평균"""
     if df.empty:
         return df
 
@@ -752,7 +719,7 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
         }
 
     res = df.copy()
-    min_p = min(20, max(5, window // 10))
+    min_p = 5
 
     def _low_is_bottom(s: pd.Series) -> pd.Series:
         s_num = pd.to_numeric(s, errors="coerce")
@@ -774,7 +741,7 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
     res["SCORE_NSI"] = _low_is_bottom(res["NSI"]) if "NSI" in res.columns else np.nan
     res["SCORE_SEARCH"] = _low_is_bottom(res["SEARCH_RATIO"]) if "SEARCH_RATIO" in res.columns else np.nan
 
-    rolling_credit_min = res["CREDIT"].rolling(window, min_periods=20).min()
+    rolling_credit_min = res["CREDIT"].rolling(window, min_periods=min_p).min()
     res["CREDIT_FROM_MIN_PCT"] = ((res["CREDIT"] - rolling_credit_min) / rolling_credit_min) * 100.0
 
     score_cols = {
@@ -803,14 +770,12 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
 
 
 def _trigger_refresh():
-    """캐시를 초기화하고 재조회 논스를 증가시켜 화면을 갱신"""
     st.cache_data.clear()
     st.session_state["market_refresh_nonce"] = st.session_state.get("market_refresh_nonce", 0) + 1
     st.rerun()
 
 
 def render():
-    """app.py에서 호출하는 메인 렌더링 함수"""
     if "market_refresh_nonce" not in st.session_state:
         st.session_state["market_refresh_nonce"] = 0
 
@@ -844,43 +809,19 @@ def render():
 
         k1, k2, k3 = st.columns(3)
         with k1:
-            api_key_input = st.text_input(
-                "공공데이터포털 서비스 키 (금투협)",
-                value=default_kofia_key,
-                type="password",
-            )
+            api_key_input = st.text_input("공공데이터포털 서비스 키 (금투협)", value=default_kofia_key, type="password")
         with k2:
-            ecos_key_input = st.text_input(
-                "한국은행 ECOS 인증키",
-                value=default_ecos_key,
-                type="password",
-            )
+            ecos_key_input = st.text_input("한국은행 ECOS 인증키", value=default_ecos_key, type="password")
         with k3:
-            ecos_stat_input = st.text_input(
-                "ECOS 뉴스심리지수 통계표 코드",
-                value=DEFAULT_ECOS_NSI_STAT_CD,
-                help="뉴스심리지수 통계표 코드 523Y001을 사용합니다.",
-            )
+            ecos_stat_input = st.text_input("ECOS 뉴스심리지수 통계표 코드", value=DEFAULT_ECOS_NSI_STAT_CD)
 
         n1, n2, n3 = st.columns(3)
         with n1:
-            naver_id_input = st.text_input(
-                "네이버 데이터랩 Client ID",
-                value=default_naver_id,
-                type="password",
-            )
+            naver_id_input = st.text_input("네이버 데이터랩 Client ID", value=default_naver_id, type="password")
         with n2:
-            naver_secret_input = st.text_input(
-                "네이버 데이터랩 Client Secret",
-                value=default_naver_secret,
-                type="password",
-            )
+            naver_secret_input = st.text_input("네이버 데이터랩 Client Secret", value=default_naver_secret, type="password")
         with n3:
-            search_kw_input = st.text_input(
-                "데이터랩 검색어 주제어",
-                value="주식",
-                help="기본값 '주식'. 통합검색어 트렌드 상대 지수(0~100)를 조회합니다.",
-            )
+            search_kw_input = st.text_input("데이터랩 검색어 주제어", value="주식")
 
         if st.button("🔄 설정 적용 및 데이터 새로고침", key="panel_refresh_btn"):
             _trigger_refresh()
@@ -947,6 +888,14 @@ def render():
     def _fmt_metric(val, fmt_str, suffix=""):
         return f"{fmt_str.format(val)}{suffix}" if pd.notna(val) else "N/A"
 
+    latest_nsi_val = latest["NSI"] if "NSI" in latest.index and pd.notna(latest["NSI"]) else np.nan
+    if pd.isna(latest_nsi_val) and "NSI" in full_df.columns and full_df["NSI"].notna().any():
+        latest_nsi_val = float(full_df["NSI"].dropna().iloc[-1])
+
+    nsi_score_display = _fmt_metric(latest["SCORE_NSI"], "{:.0f}", "점")
+    if nsi_score_display == "N/A" and pd.notna(latest_nsi_val):
+        nsi_score_display = f"{latest_nsi_val:.1f}pt"
+
     deposit_tril = latest["DEPOSIT"] / 10000 if pd.notna(latest["DEPOSIT"]) else np.nan
     credit_tril = latest["CREDIT"] / 10000 if pd.notna(latest["CREDIT"]) else np.nan
     credit_delta_str = (
@@ -960,62 +909,24 @@ def render():
     m3.metric("② 거래대금 점수", _fmt_metric(latest["SCORE_TV"], "{:.0f}", "점"), _fmt_metric(latest["TV_MA20"] / 1e12 if pd.notna(latest["TV_MA20"]) else np.nan, "{:.1f}", "조(20일)"), delta_color="off")
     m4.metric("③ 신용잔고 점수", _fmt_metric(latest["SCORE_CREDIT"], "{:.0f}", "점"), credit_delta_str, delta_color="off")
     m5.metric("④ 변동성 점수", _fmt_metric(latest["SCORE_VOL"], "{:.0f}", "점"), _fmt_metric(latest["RVOL_20"], "{:.1f}", "%"), delta_color="off")
-    m6.metric("⑤ 뉴스심리 점수", _fmt_metric(latest["SCORE_NSI"], "{:.0f}", "점"), _fmt_metric(latest["NSI"], "{:.1f}", "pt"), delta_color="off")
+    m6.metric("⑤ 뉴스심리 점수", nsi_score_display, _fmt_metric(latest_nsi_val, "{:.1f}", "pt"), delta_color="off")
     m7.metric(f"⑥ {active_search_kw}검색 점수", _fmt_metric(latest["SCORE_SEARCH"], "{:.0f}", "점"), _fmt_metric(latest["SEARCH_RATIO"], "{:.1f}", "지수"), delta_color="off")
     m8.metric("⑩ PBR 점수", _fmt_metric(latest["SCORE_PBR"], "{:.0f}", "점"), _fmt_metric(latest["PBR"], "{:.2f}", "배"), delta_color="off")
 
     fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.06,
-        row_heights=[0.58, 0.42],
-        subplot_titles=(
-            f"{target_market} 지수 추이 및 저점 신호 발생 시점",
-            "한국 증시 저점 신호 지수 (0~100점, 높을수록 공포/바닥 근접)",
-        ),
+        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[0.58, 0.42],
+        subplot_titles=(f"{target_market} 지수 추이 및 저점 신호 발생 시점", "한국 증시 저점 신호 지수 (0~100점, 높을수록 공포/바닥 근접)"),
     )
-
-    fig.add_trace(
-        go.Scatter(x=plot_df.index, y=plot_df[target_market], name=target_market, line=dict(color="#38bdf8", width=2)),
-        row=1, col=1,
-    )
-
-    fig.add_trace(
-        go.Scatter(
-            x=plot_df.index,
-            y=plot_df["BOTTOM_INDEX"],
-            name="저점 신호 지수",
-            line=dict(color="#f59e0b", width=1.8),
-            fill="tozeroy",
-            fillcolor="rgba(245, 158, 11, 0.15)",
-        ),
-        row=2, col=1,
-    )
-
+    fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df[target_market], name=target_market, line=dict(color="#38bdf8", width=2)), row=1, col=1)
+    fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["BOTTOM_INDEX"], name="저점 신호 지수", line=dict(color="#f59e0b", width=1.8), fill="tozeroy", fillcolor="rgba(245, 158, 11, 0.15)"), row=2, col=1)
     fig.add_hline(y=buy_threshold, line_dash="dash", line_color="#ef4444", annotation_text=f"저점 매수선 ({buy_threshold}점)", row=2, col=1)
     fig.add_hline(y=25, line_dash="dot", line_color="#22c55e", annotation_text="과열 경계선 (25점)", row=2, col=1)
 
     buy_signals = plot_df[plot_df["BOTTOM_INDEX"] >= buy_threshold]
     if not buy_signals.empty:
-        fig.add_trace(
-            go.Scatter(
-                x=buy_signals.index,
-                y=buy_signals[target_market],
-                mode="markers",
-                name=f"저점 신호 ({buy_threshold}점↑)",
-                marker=dict(color="#ef4444", size=6, symbol="circle"),
-            ),
-            row=1, col=1,
-        )
+        fig.add_trace(go.Scatter(x=buy_signals.index, y=buy_signals[target_market], mode="markers", name=f"저점 신호 ({buy_threshold}점↑)", marker=dict(color="#ef4444", size=6, symbol="circle")), row=1, col=1)
 
-    fig.update_layout(
-        height=680,
-        template="plotly_dark",
-        hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        margin=dict(l=20, r=20, t=50, b=20),
-    )
+    fig.update_layout(height=680, template="plotly_dark", hovermode="x unified", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1), margin=dict(l=20, r=20, t=50, b=20))
     fig.update_yaxes(title_text="지수 (pt)", row=1, col=1)
     fig.update_yaxes(title_text="저점 점수 (0~100)", range=[0, 105], row=2, col=1)
     st.plotly_chart(fig, use_container_width=True)
@@ -1025,26 +936,11 @@ def render():
     with tab1:
         fig_money = make_subplots(specs=[[{"secondary_y": True}]])
         if plot_df["CREDIT"].notna().any():
-            fig_money.add_trace(
-                go.Scatter(x=plot_df.index, y=plot_df["CREDIT"] / 10000, name="신용융자 잔고 (조원)", line=dict(color="#60a5fa", width=2)),
-                secondary_y=False,
-            )
+            fig_money.add_trace(go.Scatter(x=plot_df.index, y=plot_df["CREDIT"] / 10000, name="신용융자 잔고 (조원)", line=dict(color="#60a5fa", width=2)), secondary_y=False)
         if plot_df["DEPOSIT"].notna().any():
-            fig_money.add_trace(
-                go.Scatter(x=plot_df.index, y=plot_df["DEPOSIT"] / 10000, name="투자자예탁금 (조원)", line=dict(color="#34d399", width=1.8, dash="dot")),
-                secondary_y=False,
-            )
-        fig_money.add_trace(
-            go.Scatter(x=plot_df.index, y=plot_df[target_market], name=target_market, line=dict(color="#f87171", width=1.8)),
-            secondary_y=True,
-        )
-        fig_money.update_layout(
-            height=420,
-            template="plotly_dark",
-            hovermode="x unified",
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-            margin=dict(l=20, r=20, t=30, b=20),
-        )
+            fig_money.add_trace(go.Scatter(x=plot_df.index, y=plot_df["DEPOSIT"] / 10000, name="투자자예탁금 (조원)", line=dict(color="#34d399", width=1.8, dash="dot")), secondary_y=False)
+        fig_money.add_trace(go.Scatter(x=plot_df.index, y=plot_df[target_market], name=target_market, line=dict(color="#f87171", width=1.8)), secondary_y=True)
+        fig_money.update_layout(height=420, template="plotly_dark", hovermode="x unified", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1), margin=dict(l=20, r=20, t=30, b=20))
         fig_money.update_yaxes(title_text="자금 규모 (조원)", secondary_y=False)
         fig_money.update_yaxes(title_text=f"{target_market} 지수", secondary_y=True)
         st.plotly_chart(fig_money, use_container_width=True)
@@ -1063,50 +959,24 @@ def render():
         for col, label in sub_items:
             if col in plot_df.columns and plot_df[col].notna().any():
                 fig_sub.add_trace(go.Scatter(x=plot_df.index, y=plot_df[col], name=label, mode="lines"))
-
-        fig_sub.update_layout(
-            height=400,
-            template="plotly_dark",
-            hovermode="x unified",
-            yaxis=dict(title="점수 (0~100)", range=[0, 105]),
-            margin=dict(l=20, r=20, t=30, b=20),
-        )
+        fig_sub.update_layout(height=400, template="plotly_dark", hovermode="x unified", yaxis=dict(title="점수 (0~100)", range=[0, 105]), margin=dict(l=20, r=20, t=30, b=20))
         st.plotly_chart(fig_sub, use_container_width=True)
 
     with tab3:
-        display_cols = [
-            c for c in ["KOSPI", "KOSDAQ", "BOTTOM_INDEX", "DEPOSIT", "CREDIT", "RECEIVABLE", "CREDIT_FROM_MIN_PCT", "NSI", "SEARCH_RATIO", "PBR", "RVOL_20"]
-            if c in plot_df.columns and plot_df[c].notna().any()
-        ]
+        display_cols = [c for c in ["KOSPI", "KOSDAQ", "BOTTOM_INDEX", "DEPOSIT", "CREDIT", "RECEIVABLE", "CREDIT_FROM_MIN_PCT", "NSI", "SEARCH_RATIO", "PBR", "RVOL_20"] if c in plot_df.columns and plot_df[c].notna().any()]
         display_df = plot_df[display_cols].sort_index(ascending=False).head(30).copy()
-
         rename_map = {
-            "KOSPI": "코스피",
-            "KOSDAQ": "코스닥",
-            "BOTTOM_INDEX": "저점지수(점)",
-            "DEPOSIT": "투자자예탁금(억)",
-            "CREDIT": "신용융자전체(억)",
-            "RECEIVABLE": "위탁매매미수금(억)",
-            "CREDIT_FROM_MIN_PCT": "신용바닥대비(%)",
-            "NSI": "뉴스심리지수",
-            "SEARCH_RATIO": f"{active_search_kw}검색지수",
-            "PBR": "코스피PBR",
-            "RVOL_20": "변동성(%)",
+            "KOSPI": "코스피", "KOSDAQ": "코스닥", "BOTTOM_INDEX": "저점지수(점)",
+            "DEPOSIT": "투자자예탁금(억)", "CREDIT": "신용융자전체(억)", "RECEIVABLE": "위탁매매미수금(억)",
+            "CREDIT_FROM_MIN_PCT": "신용바닥대비(%)", "NSI": "뉴스심리지수",
+            "SEARCH_RATIO": f"{active_search_kw}검색지수", "PBR": "코스피PBR", "RVOL_20": "변동성(%)",
         }
         display_df = display_df.rename(columns=rename_map)
-
         fmt_dict = {
-            "코스피": "{:,.2f}",
-            "코스닥": "{:,.2f}",
-            "저점지수(점)": "{:.1f}",
-            "투자자예탁금(억)": "{:,.0f}",
-            "신용융자전체(억)": "{:,.0f}",
-            "위탁매매미수금(억)": "{:,.0f}",
-            "신용바닥대비(%)": "{:+.1f}%",
-            "뉴스심리지수": "{:.2f}",
-            f"{active_search_kw}검색지수": "{:.2f}",
-            "코스피PBR": "{:.2f}",
-            "변동성(%)": "{:.1f}",
+            "코스피": "{:,.2f}", "코스닥": "{:,.2f}", "저점지수(점)": "{:.1f}",
+            "투자자예탁금(억)": "{:,.0f}", "신용융자전체(억)": "{:,.0f}", "위탁매매미수금(억)": "{:,.0f}",
+            "신용바닥대비(%)": "{:+.1f}%", "뉴스심리지수": "{:.2f}",
+            f"{active_search_kw}검색지수": "{:.2f}", "코스피PBR": "{:.2f}", "변동성(%)": "{:.1f}",
         }
         active_fmt = {k: v for k, v in fmt_dict.items() if k in display_df.columns}
         st.dataframe(display_df.style.format(active_fmt, na_rep="-"), use_container_width=True)
