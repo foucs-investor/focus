@@ -32,15 +32,14 @@ HEADERS = {
     "Referer": "https://finance.naver.com/",
 }
 
-# 금융위원회_금융투자협회종합통계정보 - 증시자금 추이 조회
-KOFIA_FUND_TREND_URL = (
-    "https://apis.data.go.kr/1160100/service/GetKofiaStatisticsInfoService/"
-    "getStockMarketFundTrend"
-)
+# 금융위원회_금융투자협회종합통계정보 서비스 URL 및 상세기능 엔드포인트
+KOFIA_BASE_URL = "https://apis.data.go.kr/1160100/service/GetKofiaStatisticsInfoService"
+KOFIA_CREDIT_URL = f"{KOFIA_BASE_URL}/getGrantingOfCreditBalanceInfo"       # 4) 신용공여잔고추이
+KOFIA_CAPITAL_URL = f"{KOFIA_BASE_URL}/getSecuritiesMarketTotalCapitalInfo" # 5) 증시자금추이
 
 
 def _get_data_go_kr_key(override_key: str = "") -> str:
-    """화면 입력 -> Secrets -> 환경변수 -> 지정 기본 키(8e6163) 순으로 조회"""
+    """화면 입력 -> Secrets -> 환경변수 -> 기본 키 순으로 서비스키 조회"""
     if override_key and override_key.strip():
         return override_key.strip()
     try:
@@ -57,7 +56,7 @@ def _parse_num(val) -> float:
     if val is None or val == "":
         return np.nan
     s = str(val).replace("%", "").replace("원", "").replace(",", "").strip()
-    if s in ("", "-", "N/A", "nan", "None"):
+    if s in ("", "-", "N/A", "nan", "None", "null"):
         return np.nan
     try:
         return float(s)
@@ -92,116 +91,145 @@ def _parse_naver_date(val: str) -> datetime | None:
         return None
 
 
-@st.cache_data(ttl=3600 * 6, show_spinner=False)
-def _fetch_money_from_kofia_api(start_str: str, end_str: str, service_key: str) -> tuple[pd.DataFrame, str]:
-    """
-    금융위원회_금융투자협회종합통계정보 - 증시자금 추이 조회(getStockMarketFundTrend)
-    투자자예탁금(장내파생상품 거래예수금 제외), 신용융자 잔고, 위탁매매 미수금 조회
-    """
-    if not service_key:
-        return pd.DataFrame(), "인증키 없음"
-
-    # 이미 URL 인코딩된 키(% 포함)와 디코딩된 키 모두 안전하게 처리
+def _build_kofia_url(endpoint_url: str, service_key: str, start_str: str, end_str: str, page_no: int = 1, num_rows: int = 1000) -> str:
+    """공공데이터포털 인코딩/디코딩 인증키 이중 인코딩 방지 URL 생성"""
+    safe_rows = min(max(int(num_rows), 1), 10000)
     encoded_key = service_key if "%" in service_key else quote(unquote(service_key), safe="")
-
-    query_url = (
-        f"{KOFIA_FUND_TREND_URL}"
+    return (
+        f"{endpoint_url}"
         f"?serviceKey={encoded_key}"
         f"&resultType=json"
-        f"&numOfRows=2000"
-        f"&pageNo=1"
+        f"&numOfRows={safe_rows}"
+        f"&pageNo={page_no}"
         f"&beginBasDt={start_str}"
         f"&endBasDt={end_str}"
     )
 
-    try:
-        res = requests.get(query_url, timeout=10)
-        res.raise_for_status()
-        payload = res.json()
-    except Exception as exc:
-        return pd.DataFrame(), f"API 요청 오류({type(exc).__name__})"
 
-    header = payload.get("response", {}).get("header", {})
-    result_code = str(header.get("resultCode", ""))
-    if result_code and result_code != "00":
-        result_msg = header.get("resultMsg", "오류")
-        return pd.DataFrame(), f"API 응답 코드 {result_code}: {result_msg}"
+def _fetch_kofia_paged_items(endpoint_url: str, start_str: str, end_str: str, service_key: str) -> tuple[list[dict], str]:
+    """활용가이드(numOfRows 최대 10,000건 제한)를 준수하여 전체 페이지 item 목록 수집"""
+    if not service_key:
+        return [], "인증키 없음"
 
-    body = payload.get("response", {}).get("body", {})
-    items_wrap = body.get("items", {})
-    items = items_wrap.get("item", []) if isinstance(items_wrap, dict) else []
-    if isinstance(items, dict):
-        items = [items]
-    if not isinstance(items, list) or not items:
-        return pd.DataFrame(), "API 데이터 0건"
+    all_items: list[dict] = []
+    page_no = 1
+    num_rows = 1000
+    max_pages = 20
 
-    date_keys = ["basDt", "stdDt", "trdDt", "baseDt", "dt"]
-    deposit_keys = [
-        "invrDpsgAmt", "stkMktDpsgAmt", "dpsgAmt", "cmaDpsgAmt",
-        "invstDpsgBal", "depositAmt", "stockMarketDeposit",
-    ]
-    credit_keys = ["cdtLnBal", "cdtLoanAmt", "cdtBal", "creditAmt"]
-    receivable_keys = ["cnsgnTrdRcvblAmt", "rcvblAmt", "receivableAmt"]
+    while page_no <= max_pages:
+        url = _build_kofia_url(endpoint_url, service_key, start_str, end_str, page_no=page_no, num_rows=num_rows)
+        try:
+            res = requests.get(url, timeout=10)
+            res.raise_for_status()
+            payload = res.json()
+        except Exception as exc:
+            if not all_items:
+                return [], f"요청 오류({type(exc).__name__})"
+            break
 
-    rows = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
+        header = payload.get("response", {}).get("header", {})
+        result_code = str(header.get("resultCode", ""))
+        if result_code and result_code != "00":
+            result_msg = header.get("resultMsg", "오류")
+            if not all_items:
+                return [], f"코드 {result_code}: {result_msg}"
+            break
 
-        dt = None
-        for k in date_keys:
-            if k in item:
-                dt = _parse_api_date(item[k])
-                if dt:
-                    break
+        body = payload.get("response", {}).get("body", {})
+        items_wrap = body.get("items", {})
+        items = items_wrap.get("item", []) if isinstance(items_wrap, dict) else []
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list) or not items:
+            break
+
+        all_items.extend([it for it in items if isinstance(it, dict)])
+
+        total_count_raw = body.get("totalCount")
+        try:
+            total_count = int(total_count_raw) if total_count_raw is not None else len(all_items)
+        except (ValueError, TypeError):
+            total_count = len(all_items)
+
+        if len(all_items) >= total_count or len(items) < num_rows:
+            break
+        page_no += 1
+
+    if not all_items:
+        return [], "조회 건수 0"
+    return all_items, "정상"
+
+
+@st.cache_data(ttl=3600 * 6, show_spinner=False)
+def _fetch_kofia_deposit_and_credit(start_str: str, end_str: str, service_key: str) -> tuple[pd.DataFrame, str]:
+    """
+    활용가이드 명세 기반 수집:
+    - 5) 증시자금추이(getSecuritiesMarketTotalCapitalInfo): invrDpsgAmt(투자자예탁금), brkTrdUcolMny(위탁매매미수금)
+    - 4) 신용공여잔고추이(getGrantingOfCreditBalanceInfo): crdTrFingWhl(신용거래융자 전체)
+    """
+    status_parts = []
+    frames = []
+
+    # 5) 증시자금추이 -> 고객예탁금(invrDpsgAmt)
+    cap_items, cap_status = _fetch_kofia_paged_items(KOFIA_CAPITAL_URL, start_str, end_str, service_key)
+    cap_rows = []
+    for item in cap_items:
+        dt = _parse_api_date(item.get("basDt"))
         if not dt:
             continue
-
-        deposit_val = np.nan
-        for k in deposit_keys:
-            if k in item and pd.notna(_parse_num(item[k])):
-                deposit_val = _parse_num(item[k])
-                break
-
-        credit_val = np.nan
-        for k in credit_keys:
-            if k in item and pd.notna(_parse_num(item[k])):
-                credit_val = _parse_num(item[k])
-                break
-
-        rcvbl_val = np.nan
-        for k in receivable_keys:
-            if k in item and pd.notna(_parse_num(item[k])):
-                rcvbl_val = _parse_num(item[k])
-                break
-
-        # 원 단위로 반환될 경우 '억원' 단위로 정규화
-        if pd.notna(deposit_val) and abs(deposit_val) > 1e9:
-            deposit_val = deposit_val / 1e8
-        if pd.notna(credit_val) and abs(credit_val) > 1e9:
-            credit_val = credit_val / 1e8
-        if pd.notna(rcvbl_val) and abs(rcvbl_val) > 1e9:
-            rcvbl_val = rcvbl_val / 1e8
-
-        rows.append({
+        deposit_raw = _parse_num(item.get("invrDpsgAmt"))
+        rcvbl_raw = _parse_num(item.get("brkTrdUcolMny"))
+        # 활용가이드 샘플(예: 99813821613132)은 원 단위이므로 '억원' 단위로 변환
+        deposit_억 = deposit_raw / 1e8 if pd.notna(deposit_raw) else np.nan
+        rcvbl_억 = rcvbl_raw / 1e8 if pd.notna(rcvbl_raw) else np.nan
+        cap_rows.append({
             "Date": dt,
-            "DEPOSIT_API": deposit_val,
-            "CREDIT_API": credit_val,
-            "RECEIVABLE": rcvbl_val,
+            "DEPOSIT_API": deposit_억,
+            "RECEIVABLE_API": rcvbl_억,
         })
+    if cap_rows:
+        df_cap = pd.DataFrame(cap_rows).drop_duplicates("Date").set_index("Date").sort_index()
+        frames.append(df_cap)
+        status_parts.append("증시자금추이(예탁금)")
+    else:
+        status_parts.append(f"증시자금추이({cap_status})")
 
-    if not rows:
-        return pd.DataFrame(), "API 필드 매핑 0건"
+    # 4) 신용공여잔고추이 -> 신용거래융자 전체(crdTrFingWhl)
+    crd_items, crd_status = _fetch_kofia_paged_items(KOFIA_CREDIT_URL, start_str, end_str, service_key)
+    crd_rows = []
+    for item in crd_items:
+        dt = _parse_api_date(item.get("basDt"))
+        if not dt:
+            continue
+        credit_raw = _parse_num(item.get("crdTrFingWhl"))
+        credit_kospi_raw = _parse_num(item.get("crdTrFingScrs"))
+        credit_kosdaq_raw = _parse_num(item.get("crdTrFingKosdaq"))
+        # 활용가이드 샘플(예: 33337971124201)은 원 단위이므로 '억원' 단위로 변환
+        credit_억 = credit_raw / 1e8 if pd.notna(credit_raw) else np.nan
+        crd_rows.append({
+            "Date": dt,
+            "CREDIT_API": credit_억,
+            "CREDIT_KOSPI_API": credit_kospi_raw / 1e8 if pd.notna(credit_kospi_raw) else np.nan,
+            "CREDIT_KOSDAQ_API": credit_kosdaq_raw / 1e8 if pd.notna(credit_kosdaq_raw) else np.nan,
+        })
+    if crd_rows:
+        df_crd = pd.DataFrame(crd_rows).drop_duplicates("Date").set_index("Date").sort_index()
+        frames.append(df_crd)
+        status_parts.append("신용공여잔고추이(신용융자)")
+    else:
+        status_parts.append(f"신용공여잔고추이({crd_status})")
 
-    df_api = pd.DataFrame(rows).drop_duplicates("Date").set_index("Date").sort_index()
-    return df_api, "정상"
+    if not frames:
+        return pd.DataFrame(), " / ".join(status_parts)
+
+    merged = frames[0]
+    for extra in frames[1:]:
+        merged = merged.join(extra, how="outer")
+    return merged.sort_index(), " / ".join(status_parts)
 
 
 def _fetch_deposit_credit_from_naver(start_dt: datetime, years: int = 5) -> pd.DataFrame:
-    """
-    네이버 금융 sise_deposit.naver (table.type_1) 폴백 크롤러
-    컬럼: ["날짜", "고객예탁금", "전일대비_예탁금", "신용잔고", "전일대비_신용", "신용잔고율"]
-    """
+    """네이버 금융 sise_deposit.naver (table.type_1) 폴백 크롤러"""
     base_url = "https://finance.naver.com/sise/sise_deposit.naver"
     max_pages = max(years * 15, 25)
     all_rows = []
@@ -380,30 +408,22 @@ def fetch_market_bottom_data(years: int = 5, api_key: str = DEFAULT_KOFIA_API_KE
     df["RVOL_20"] = df["RET"].rolling(20).std() * np.sqrt(252) * 100
     df["TV_MA20"] = df["KOSPI_TV"].rolling(20, min_periods=5).mean()
 
-    # 1순위: 금투협 종합통계정보 API (key: 8e6163)
-    df_api, api_status = _fetch_money_from_kofia_api(start_str, end_str, api_key)
-    if not df_api.empty:
-        df = df.join(df_api, how="left")
-        sources.append("금투협 API(예탁금·신용잔고)")
+    # 1순위: 금융위원회_금융투자협회종합통계정보 OpenAPI
+    df_kofia, kofia_status = _fetch_kofia_deposit_and_credit(start_str, end_str, api_key)
+    if not df_kofia.empty:
+        df = df.join(df_kofia, how="left")
+        sources.append(f"금투협 API({kofia_status})")
 
-    # API에서 예탁금 또는 신용잔고가 누락된 경우에만 네이버 table.type_1 폴백
-    need_naver = (
-        df_api.empty
-        or "DEPOSIT_API" not in df.columns
-        or df["DEPOSIT_API"].dropna().empty
-        or "CREDIT_API" not in df.columns
-        or df["CREDIT_API"].dropna().empty
-    )
-    if need_naver:
+    has_api_deposit = "DEPOSIT_API" in df.columns and df["DEPOSIT_API"].notna().any()
+    has_api_credit = "CREDIT_API" in df.columns and df["CREDIT_API"].notna().any()
+
+    # API 누락 항목이 있을 때만 네이버 table.type_1 폴백/보완
+    if not (has_api_deposit and has_api_credit):
         df_naver = _fetch_deposit_credit_from_naver(start_dt, years=years)
         if not df_naver.empty:
             df = df.join(df_naver, how="left")
-            if df_api.empty:
-                sources.append(f"네이버 폴백({api_status})")
-            else:
-                sources.append("네이버 보완")
+            sources.append("네이버 폴백/보완")
 
-    # API 값 우선 결합 후 전일 값 채우기(ffill)
     if "DEPOSIT_API" in df.columns and "DEPOSIT" in df.columns:
         df["DEPOSIT"] = df["DEPOSIT_API"].combine_first(df["DEPOSIT"]).ffill()
     elif "DEPOSIT_API" in df.columns:
@@ -422,7 +442,7 @@ def fetch_market_bottom_data(years: int = 5, api_key: str = DEFAULT_KOFIA_API_KE
     else:
         df["CREDIT"] = np.nan
 
-    df["RECEIVABLE"] = df["RECEIVABLE"].ffill() if "RECEIVABLE" in df.columns else np.nan
+    df["RECEIVABLE"] = df["RECEIVABLE_API"].ffill() if "RECEIVABLE_API" in df.columns else np.nan
     df["CREDIT_RATIO"] = df["CREDIT_RATIO"].ffill() if "CREDIT_RATIO" in df.columns else np.nan
 
     return df, " / ".join(sources) if sources else "기본"
@@ -491,8 +511,8 @@ def render():
     """app.py에서 호출하는 메인 렌더링 함수"""
     st.title(f"📊 {MENU_NAME} : 한국 증시 저점 신호 지수")
     st.caption(
-        "고객예탁금, 신용융자 잔고(금투협 종합통계정보 API), 거래대금, 변동성, PBR을 결합해 "
-        "시장의 과매도(저점) 및 신용 과열 구간을 진단합니다."
+        "금융위원회_금융투자협회종합통계정보 API(증시자금추이·신용공여잔고추이) 기반 고객예탁금·신용융자 잔고와 "
+        "거래대금, 변동성, PBR을 결합해 시장의 저점 및 신용 과열 구간을 진단합니다."
     )
 
     default_key = _get_data_go_kr_key()
@@ -512,12 +532,12 @@ def render():
             "공공데이터포털 서비스 키 (금융위원회_금융투자협회종합통계정보)",
             value=default_key,
             type="password",
-            help="기본값으로 8e6163이 설정되어 있으며, 전체 발급 키로 교체할 수 있습니다.",
+            help="활용가이드 4.1절 기준 발급받은 ServiceKey를 입력하세요. 미입력 시 설정된 기본 키를 사용합니다.",
         )
 
     active_api_key = _get_data_go_kr_key(api_key_input)
 
-    with st.spinner("시장 지수 및 증시자금(예탁금·신용잔고) 데이터를 불러오는 중입니다..."):
+    with st.spinner("시장 지수 및 금투협 증시자금·신용공여 데이터를 불러오는 중입니다..."):
         raw_df, data_source = fetch_market_bottom_data(years=5, api_key=active_api_key)
         full_df = calculate_bottom_index(raw_df, window=norm_window)
 
@@ -541,7 +561,7 @@ def render():
     credit_inc = latest.get("CREDIT_FROM_MIN_PCT", np.nan)
     if pd.notna(credit_inc) and credit_inc >= 15.0:
         st.warning(
-            f"⚠️ **신용잔고 과열 경계:** 현재 신용잔고가 기준 기간 최저점 대비 **+{credit_inc:.1f}%** 상승했습니다. "
+            f"⚠️ **신용잔고 과열 경계:** 현재 신용융자 잔고가 기준 기간 최저점 대비 **+{credit_inc:.1f}%** 상승했습니다. "
             "(바닥 대비 +15% 이상 구간은 레버리지 부담에 따른 시장 조정 주의 구간입니다.)"
         )
 
@@ -640,12 +660,12 @@ def render():
         fig_money = make_subplots(specs=[[{"secondary_y": True}]])
         if plot_df["CREDIT"].notna().any():
             fig_money.add_trace(
-                go.Scatter(x=plot_df.index, y=plot_df["CREDIT"] / 10000, name="신용잔고 (조원)", line=dict(color="#60a5fa", width=2)),
+                go.Scatter(x=plot_df.index, y=plot_df["CREDIT"] / 10000, name="신용융자 잔고 (조원)", line=dict(color="#60a5fa", width=2)),
                 secondary_y=False,
             )
         if plot_df["DEPOSIT"].notna().any():
             fig_money.add_trace(
-                go.Scatter(x=plot_df.index, y=plot_df["DEPOSIT"] / 10000, name="고객예탁금 (조원)", line=dict(color="#34d399", width=1.8, dash="dot")),
+                go.Scatter(x=plot_df.index, y=plot_df["DEPOSIT"] / 10000, name="투자자예탁금 (조원)", line=dict(color="#34d399", width=1.8, dash="dot")),
                 secondary_y=False,
             )
         fig_money.add_trace(
@@ -687,7 +707,7 @@ def render():
 
     with tab3:
         display_cols = [
-            c for c in ["KOSPI", "KOSDAQ", "BOTTOM_INDEX", "DEPOSIT", "CREDIT", "RECEIVABLE", "CREDIT_RATIO", "CREDIT_FROM_MIN_PCT", "PBR", "RVOL_20"]
+            c for c in ["KOSPI", "KOSDAQ", "BOTTOM_INDEX", "DEPOSIT", "CREDIT", "RECEIVABLE", "CREDIT_FROM_MIN_PCT", "PBR", "RVOL_20"]
             if c in plot_df.columns and plot_df[c].notna().any()
         ]
         display_df = plot_df[display_cols].sort_index(ascending=False).head(30).copy()
@@ -696,10 +716,9 @@ def render():
             "KOSPI": "코스피",
             "KOSDAQ": "코스닥",
             "BOTTOM_INDEX": "저점지수(점)",
-            "DEPOSIT": "고객예탁금(억)",
-            "CREDIT": "신용잔고(억)",
-            "RECEIVABLE": "위탁미수금(억)",
-            "CREDIT_RATIO": "신용잔고율(%)",
+            "DEPOSIT": "투자자예탁금(억)",
+            "CREDIT": "신용융자전체(억)",
+            "RECEIVABLE": "위탁매매미수금(억)",
             "CREDIT_FROM_MIN_PCT": "신용바닥대비(%)",
             "PBR": "코스피PBR",
             "RVOL_20": "변동성(%)",
@@ -710,10 +729,9 @@ def render():
             "코스피": "{:,.2f}",
             "코스닥": "{:,.2f}",
             "저점지수(점)": "{:.1f}",
-            "고객예탁금(억)": "{:,.0f}",
-            "신용잔고(억)": "{:,.0f}",
-            "위탁미수금(억)": "{:,.0f}",
-            "신용잔고율(%)": "{:.2f}%",
+            "투자자예탁금(억)": "{:,.0f}",
+            "신용융자전체(억)": "{:,.0f}",
+            "위탁매매미수금(억)": "{:,.0f}",
             "신용바닥대비(%)": "{:+.1f}%",
             "코스피PBR": "{:.2f}",
             "변동성(%)": "{:.1f}",
