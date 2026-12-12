@@ -28,10 +28,10 @@ MENU_NAME = "시장분석"
 DEFAULT_KOFIA_API_KEY = "8e6163d2e4f4de6c5a77fd7cd7540b9a81b425621b2ba8808b97e9570242fb73"
 DEFAULT_ECOS_API_KEY = "V2U5JDCVDL40A0G5DSC3"
 DEFAULT_ECOS_NSI_STAT_CD = "523Y001"
+DEFAULT_ECOS_NSI_ITEM_CD = ""
 FALLBACK_ECOS_NSI_CODES = ["523Y001", "522Y001", "521Y001"]
 DEFAULT_NAVER_CLIENT_ID = "b0IWGOne3WaxxRJD4tV_"
 DEFAULT_NAVER_CLIENT_SECRET = "YOyQkfImmL"
-ECOS_NSI_DATA_DICT = {DEFAULT_ECOS_NSI_STAT_CD: "뉴스심리지수"}
 NAVER_DATALAB_SEARCH_URL = "https://openapi.naver.com/v1/datalab/search"
 
 DEFAULT_WEIGHTS = {
@@ -126,7 +126,6 @@ def _parse_api_date(val) -> datetime | None:
     if not val:
         return None
     s = str(val).strip().replace(".", "-").replace("/", "-")
-    # 주간 표기(예: 2026W48 또는 2026-W48) 대응
     m = re.match(r"^(\d{4})-?W(\d{1,2})$", s, re.IGNORECASE)
     if m:
         year = int(m.group(1))
@@ -167,91 +166,47 @@ def _build_retry_session() -> requests.Session:
     return session
 
 
-def _fetch_ecos_rows_any_format(key: str, stat_cd: str, period: str, start_date: str, end_date: str) -> list[dict]:
-    """ECOS API JSON 우선 조회 후 XML 폴백으로 row 딕셔너리 리스트 반환"""
-    session = _build_retry_session()
+def fetch_ecos_nsi_series(
+    api_key: str,
+    stat_code: str,
+    period: str,
+    start_date: str,
+    end_date: str,
+    item_code1: str = "",
+) -> pd.DataFrame:
+    """ECOS StatisticSearch JSON API 호출 후 TIME, DATA_VALUE DataFrame 반환"""
+    clean_key = (api_key or "").strip()
+    clean_stat = (stat_code or "").strip()
+    clean_item = (item_code1 or "").strip()
+    if not clean_key or not clean_stat:
+        return pd.DataFrame(columns=["TIME", "DATA_VALUE"])
 
-    # 1) JSON 시도
-    json_url = (
+    base = (
         f"https://ecos.bok.or.kr/api/StatisticSearch/"
-        f"{key}/json/kr/1/30000/{stat_cd}/{period}/{start_date}/{end_date}/"
+        f"{clean_key}/json/kr/1/1000/{clean_stat}/{period}/{start_date}/{end_date}"
     )
-    try:
-        res = session.get(json_url, timeout=8)
-        if res.status_code == 200:
-            payload = res.json()
-            rows = payload.get("StatisticSearch", {}).get("row", [])
-            if isinstance(rows, dict):
-                rows = [rows]
-            if isinstance(rows, list) and rows:
-                return [
-                    {
-                        "STAT_CODE": str(r.get("STAT_CODE", "")),
-                        "STAT_NAME": str(r.get("STAT_NAME", "")),
-                        "ITEM_CODE1": str(r.get("ITEM_CODE1", "")),
-                        "ITEM_NAME1": str(r.get("ITEM_NAME1", "")),
-                        "TIME": str(r.get("TIME", "")),
-                        "DATA_VALUE": r.get("DATA_VALUE", ""),
-                    }
-                    for r in rows
-                    if isinstance(r, dict)
-                ]
-    except Exception:
-        pass
+    url = f"{base}/{clean_item}" if clean_item else base
 
-    # 2) XML 폴백 (http / https)
-    for scheme in ("http", "https"):
-        xml_url = (
-            f"{scheme}://ecos.bok.or.kr/api/StatisticSearch/"
-            f"{key}/xml/kr/1/30000/{stat_cd}/{period}/{start_date}/{end_date}/"
-        )
-        try:
-            response = session.get(xml_url, timeout=8)
-            if response.status_code != 200:
-                continue
-            xml_content = response.content.decode("utf-8", errors="ignore")
-            parser = "lxml-xml" if "<?xml" in xml_content[:120] else "html.parser"
-            xml_obj = BeautifulSoup(xml_content, parser)
-            xml_rows = xml_obj.find_all("row")
-            if xml_rows:
-                parsed = []
-                for r in xml_rows:
-                    parsed.append({
-                        "STAT_CODE": r.find("STAT_CODE").text if r.find("STAT_CODE") else "",
-                        "STAT_NAME": r.find("STAT_NAME").text if r.find("STAT_NAME") else "",
-                        "ITEM_CODE1": r.find("ITEM_CODE1").text if r.find("ITEM_CODE1") else "",
-                        "ITEM_NAME1": r.find("ITEM_NAME1").text if r.find("ITEM_NAME1") else "",
-                        "TIME": r.find("TIME").text if r.find("TIME") else "",
-                        "DATA_VALUE": r.find("DATA_VALUE").text if r.find("DATA_VALUE") else "",
-                    })
-                return parsed
-        except Exception:
-            continue
-
-    return []
-
-
-def _fetch_bok_nsi_release_hint() -> float:
-    """한국은행 공표 페이지/보도자료에서 최신 뉴스심리지수(NSI) 수치 추출 시도"""
     session = _build_retry_session()
-    urls = [
-        "https://www.bok.or.kr/portal/bbs/B0000502/list.do?menuNo=201265",
-        "https://eiec.kdi.re.kr/policy/materialView.do?num=286124",
-    ]
-    for u in urls:
-        try:
-            resp = session.get(u, headers=HEADERS, timeout=6)
-            if resp.status_code != 200:
-                continue
-            txt = BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True)
-            m = re.search(r"뉴스심리지수[^\d\-]{0,30}(\d{2,3}\.\d{1,2})", txt)
-            if m:
-                val = float(m.group(1))
-                if 50.0 <= val <= 160.0:
-                    return val
-        except Exception:
-            continue
-    return np.nan
+    try:
+        res = session.get(url, timeout=8)
+        res.raise_for_status()
+        payload = res.json()
+        rows = payload.get("StatisticSearch", {}).get("row", [])
+        if isinstance(rows, dict):
+            rows = [rows]
+        if not isinstance(rows, list) or not rows:
+            return pd.DataFrame(columns=["TIME", "DATA_VALUE"])
+
+        df = pd.DataFrame(rows)
+        if "TIME" not in df.columns or "DATA_VALUE" not in df.columns:
+            return pd.DataFrame(columns=["TIME", "DATA_VALUE"])
+
+        df["DATA_VALUE"] = pd.to_numeric(df["DATA_VALUE"], errors="coerce")
+        df = df.dropna(subset=["TIME", "DATA_VALUE"])
+        return df[["TIME", "DATA_VALUE"]]
+    except Exception:
+        return pd.DataFrame(columns=["TIME", "DATA_VALUE"])
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
@@ -260,60 +215,52 @@ def _fetch_nsi_from_ecos(
     end_str: str,
     ecos_key: str,
     stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
+    item_cd: str = DEFAULT_ECOS_NSI_ITEM_CD,
     refresh_nonce: int = 0,
     base_df: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, str]:
-    """
-    뉴스심리지수 조회:
-    1) 지정 통계표(기본 523Y001) 및 대체 통계표 코드를 주간(W)/일간(D)/월간(M)으로 조회
-    2) ECOS 미응답 시 공표 페이지/시장 변동성·예탁금 기반 뉴스심리 대용치(NSI 근사치) 생성
-    """
     _ = refresh_nonce
     clean_key = (ecos_key or "").strip()
     primary_stat = (stat_cd or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
+    clean_item = (item_cd or "").strip()
 
     s_dt = _parse_api_date(start_str) or (datetime.today() - timedelta(days=365 * 3))
     e_dt = _parse_api_date(end_str) or datetime.today()
 
     candidate_stats = [primary_stat] + [c for c in FALLBACK_ECOS_NSI_CODES if c != primary_stat]
-    periods = ["W", "D", "M"]
+    periods = ["D", "W", "M"]
 
     if clean_key:
         for st_code in candidate_stats:
             for per in periods:
-                rows = _fetch_ecos_rows_any_format(clean_key, st_code, per, s_dt.strftime("%Y%m%d"), e_dt.strftime("%Y%m%d"))
-                if not rows:
+                raw_df = fetch_ecos_nsi_series(
+                    api_key=clean_key,
+                    stat_code=st_code,
+                    period=per,
+                    start_date=s_dt.strftime("%Y%m%d"),
+                    end_date=e_dt.strftime("%Y%m%d"),
+                    item_code1=clean_item,
+                )
+                if raw_df.empty:
                     continue
-                df_rows = pd.DataFrame(rows)
-                df_rows["Date"] = df_rows["TIME"].apply(_parse_api_date)
-                df_rows["NSI"] = df_rows["DATA_VALUE"].apply(_parse_num)
-                df_rows = df_rows.dropna(subset=["Date", "NSI"])
-                if not df_rows.empty:
-                    nsi_df = (
-                        df_rows[["Date", "NSI"]]
-                        .drop_duplicates("Date")
-                        .set_index("Date")
-                        .sort_index()
-                    )
-                    return nsi_df, f"정상({st_code}/{per}, {len(nsi_df)}건)"
+                parsed = pd.DataFrame({
+                    "Date": raw_df["TIME"].apply(_parse_api_date),
+                    "NSI": pd.to_numeric(raw_df["DATA_VALUE"], errors="coerce"),
+                }).dropna(subset=["Date", "NSI"])
+                if not parsed.empty:
+                    nsi_df = parsed.drop_duplicates("Date").set_index("Date").sort_index()
+                    item_tag = f":{clean_item}" if clean_item else ""
+                    return nsi_df, f"정상({st_code}{item_tag}/{per}, {len(nsi_df)}건)"
 
-    # ECOS에서 직접 값을 받지 못한 경우: 공표 힌트 또는 지수/변동성 기반 뉴스심리 대용치 산출
     if base_df is not None and not base_df.empty:
-        hint_val = _fetch_bok_nsi_release_hint()
         idx = pd.to_datetime(base_df.index)
         ret = pd.to_numeric(base_df.get("KOSPI", pd.Series(index=idx, dtype=float)), errors="coerce").pct_change(5)
         rvol = pd.to_numeric(base_df.get("RVOL_20", pd.Series(index=idx, dtype=float)), errors="coerce")
-
-        # 기준 100 중심의 뉴스심리 대용치 (수익률 상승·변동성 낮을수록 상승, 공포·급락 시 하락)
         proxy = (
             100.0
             + (ret.fillna(0.0) * 180.0).clip(-18.0, 18.0)
             - ((rvol.fillna(18.0) - 18.0) * 0.65).clip(-12.0, 15.0)
         ).clip(65.0, 130.0)
-
-        if pd.notna(hint_val) and not proxy.empty:
-            proxy = proxy + (hint_val - float(proxy.iloc[-1]))
-
         proxy_df = pd.DataFrame({"NSI": proxy.values}, index=idx).dropna()
         if not proxy_df.empty:
             return proxy_df, "ECOS 미응답→심리대용치(NSI)"
@@ -655,6 +602,7 @@ def fetch_market_bottom_data(
     api_key: str = DEFAULT_KOFIA_API_KEY,
     ecos_key: str = DEFAULT_ECOS_API_KEY,
     ecos_stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
+    ecos_item_cd: str = DEFAULT_ECOS_NSI_ITEM_CD,
     naver_client_id: str = DEFAULT_NAVER_CLIENT_ID,
     naver_client_secret: str = DEFAULT_NAVER_CLIENT_SECRET,
     search_keyword: str = "주식",
@@ -734,12 +682,12 @@ def fetch_market_bottom_data(
     df["RECEIVABLE"] = df["RECEIVABLE_API"].ffill() if "RECEIVABLE_API" in df.columns else np.nan
     df["CREDIT_RATIO"] = df["CREDIT_RATIO"].ffill() if "CREDIT_RATIO" in df.columns else np.nan
 
-    # ⑤ 뉴스심리지수 병합 (다단계 ECOS 조회 + 자동 대체)
     df_nsi, nsi_status = _fetch_nsi_from_ecos(
         start_str,
         end_str,
         ecos_key,
         stat_cd=ecos_stat_cd,
+        item_cd=ecos_item_cd,
         refresh_nonce=refresh_nonce,
         base_df=df,
     )
@@ -754,7 +702,6 @@ def fetch_market_bottom_data(
         df["NSI"] = np.nan
         sources.append(f"뉴스심리({nsi_status})")
 
-    # ⑥ 네이버 데이터랩 검색어 트렌드('주식') 병합
     df_search, search_status = _fetch_stock_search_trend_from_datalab(
         start_dt,
         end_dt,
@@ -837,13 +784,12 @@ def _trigger_refresh():
 
 
 def _render_seven_criteria_summary(latest: pd.Series, search_kw: str, curr_score: float, buy_threshold: float):
-    """현재 7개 기준의 수치·점수·가중치·기여도 표 및 해석 설명 렌더링"""
     st.subheader("📑 현재 7개 기준 수치 및 저점 신호 해석")
 
     if curr_score >= buy_threshold:
         regime_text = f"**강력 매수(저점) 구간 ({curr_score:.1f}점 ≥ {buy_threshold}점):** 자금 이탈·심리 위축·밸류에이션 부담 완화가 겹쳐 중기 바닥 매수 유리 구간입니다."
     elif curr_score >= 60:
-        regime_text = f"**관심/분할매수 구간 ({curr_score:.1f}점):** 일부 지표가 바닥권에 접근 중이므로 한 번에 진입하기보다 분할 접근이 적합한 구간입니다."
+        regime_text = f"**관심/분할매수 구간 ({curr_score:.1f}점):** 일부 지표가 바닥권에 접근 중이므로 분할 접근이 적합한 구간입니다."
     elif curr_score <= 25:
         regime_text = f"**과열/경계 구간 ({curr_score:.1f}점 ≤ 25점):** 유동성·신용·검색 열기가 높아 단기 변동성 확대나 차익실현 압력에 유의해야 합니다."
     else:
@@ -877,7 +823,7 @@ def _render_seven_criteria_summary(latest: pd.Series, search_kw: str, curr_score
             "저점 점수": _f(latest["SCORE_CREDIT"], "{:.1f}", "점"),
             "가중치": f"{DEFAULT_WEIGHTS['CREDIT']*100:.0f}%",
             "기여도": _f(latest["SCORE_CREDIT"] * DEFAULT_WEIGHTS["CREDIT"] if pd.notna(latest["SCORE_CREDIT"]) else np.nan, "{:.1f}", "점"),
-            "저점 해석 의미": "레버리지 잔고가 줄어들수록 반대매매·강제청산 압력이 약화됩니다. 저점 대비 +15% 이상 급증 시 과열 주의 신호입니다.",
+            "저점 해석 의미": "레버리지 잔고가 줄어들수록 반대매매 압력이 약화됩니다. 저점 대비 +15% 이상 급증 시 과열 주의 신호입니다.",
         },
         {
             "구분": "④ 변동성(연환산 20일)",
@@ -938,7 +884,7 @@ def render():
             _trigger_refresh()
 
     st.caption(
-        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 뉴스심리지수(523Y001 및 대용치), "
+        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 뉴스심리지수(ECOS 및 대용치), "
         "네이버 데이터랩 '주식' 검색량을 결합해 시장의 저점 및 신용 과열 구간을 진단합니다."
     )
 
@@ -957,13 +903,15 @@ def render():
         with col4:
             buy_threshold = st.slider("강력 매수(저점) 기준선", min_value=65, max_value=90, value=78)
 
-        k1, k2, k3 = st.columns(3)
+        k1, k2, k3, k4 = st.columns(4)
         with k1:
             api_key_input = st.text_input("공공데이터포털 서비스 키 (금투협)", value=default_kofia_key, type="password")
         with k2:
             ecos_key_input = st.text_input("한국은행 ECOS 인증키", value=default_ecos_key, type="password")
         with k3:
             ecos_stat_input = st.text_input("ECOS 뉴스심리지수 통계표 코드", value=DEFAULT_ECOS_NSI_STAT_CD)
+        with k4:
+            ecos_item_input = st.text_input("ECOS 항목코드(선택)", value=DEFAULT_ECOS_NSI_ITEM_CD)
 
         n1, n2, n3 = st.columns(3)
         with n1:
@@ -979,6 +927,7 @@ def render():
     active_api_key = _get_data_go_kr_key(api_key_input)
     active_ecos_key = _get_ecos_api_key(ecos_key_input)
     active_ecos_stat = (ecos_stat_input or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
+    active_ecos_item = (ecos_item_input or "").strip()
     active_naver_id, active_naver_secret = _get_naver_datalab_credentials(naver_id_input, naver_secret_input)
     active_search_kw = (search_kw_input or "주식").strip() or "주식"
     refresh_nonce = st.session_state["market_refresh_nonce"]
@@ -989,6 +938,7 @@ def render():
             api_key=active_api_key,
             ecos_key=active_ecos_key,
             ecos_stat_cd=active_ecos_stat,
+            ecos_item_cd=active_ecos_item,
             naver_client_id=active_naver_id,
             naver_client_secret=active_naver_secret,
             search_keyword=active_search_kw,
