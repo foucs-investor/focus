@@ -22,7 +22,7 @@ except Exception:
     HAS_YFINANCE = False
 
 MENU_NAME = "시장분석"
-DEFAULT_KOFIA_API_KEY = "8e6163"
+DEFAULT_KOFIA_API_KEY = "8e6163d2e4f4de6c5a77fd7cd7540b9a81b425621b2ba8808b97e9570242fb73"
 
 HEADERS = {
     "User-Agent": (
