@@ -4,6 +4,8 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 from datetime import datetime, timedelta
 import plotly.graph_objects as go
@@ -22,7 +24,9 @@ except Exception:
     HAS_YFINANCE = False
 
 MENU_NAME = "시장분석"
-DEFAULT_KOFIA_API_KEY = "8e6163d2e4f4de6c5a77fd7cd7540b9a81b425621b2ba8808b97e9570242fb73"
+DEFAULT_KOFIA_API_KEY = "8e6163"
+DEFAULT_ECOS_API_KEY = ""
+ECOS_NSI_STAT_CD = "521Y001"
 
 HEADERS = {
     "User-Agent": (
@@ -32,14 +36,13 @@ HEADERS = {
     "Referer": "https://finance.naver.com/",
 }
 
-# 금융위원회_금융투자협회종합통계정보 서비스 URL 및 상세기능 엔드포인트
 KOFIA_BASE_URL = "https://apis.data.go.kr/1160100/service/GetKofiaStatisticsInfoService"
-KOFIA_CREDIT_URL = f"{KOFIA_BASE_URL}/getGrantingOfCreditBalanceInfo"       # 4) 신용공여잔고추이
-KOFIA_CAPITAL_URL = f"{KOFIA_BASE_URL}/getSecuritiesMarketTotalCapitalInfo" # 5) 증시자금추이
+KOFIA_CREDIT_URL = f"{KOFIA_BASE_URL}/getGrantingOfCreditBalanceInfo"
+KOFIA_CAPITAL_URL = f"{KOFIA_BASE_URL}/getSecuritiesMarketTotalCapitalInfo"
 
 
 def _get_data_go_kr_key(override_key: str = "") -> str:
-    """화면 입력 -> Secrets -> 환경변수 -> 기본 키 순으로 서비스키 조회"""
+    """화면 입력 -> Secrets -> 환경변수 -> 기본 키 순으로 공공데이터포털 키 조회"""
     if override_key and override_key.strip():
         return override_key.strip()
     try:
@@ -49,6 +52,19 @@ def _get_data_go_kr_key(override_key: str = "") -> str:
         pass
     env_key = os.getenv("DATA_GO_KR_API_KEY", "").strip()
     return env_key if env_key else DEFAULT_KOFIA_API_KEY
+
+
+def _get_ecos_api_key(override_key: str = "") -> str:
+    """화면 입력 -> Secrets -> 환경변수 순으로 한국은행 ECOS 인증키 조회"""
+    if override_key and override_key.strip():
+        return override_key.strip()
+    try:
+        if "BOK_ECOS_API_KEY" in st.secrets and str(st.secrets["BOK_ECOS_API_KEY"]).strip():
+            return str(st.secrets["BOK_ECOS_API_KEY"]).strip()
+    except Exception:
+        pass
+    env_key = os.getenv("BOK_ECOS_API_KEY", "").strip()
+    return env_key if env_key else DEFAULT_ECOS_API_KEY
 
 
 def _parse_num(val) -> float:
@@ -89,6 +105,67 @@ def _parse_naver_date(val: str) -> datetime | None:
         return datetime.strptime(s, "%Y-%m-%d")
     except ValueError:
         return None
+
+
+@st.cache_data(ttl=3600 * 6, show_spinner=False)
+def _fetch_nsi_from_ecos(start_str: str, end_str: str, ecos_key: str) -> pd.DataFrame:
+    """
+    한국은행 ECOS Open API(통계표 521Y001)에서 뉴스심리지수(NSI) 조회
+    """
+    if not ecos_key:
+        return pd.DataFrame(columns=["NSI"])
+
+    session = requests.Session()
+    retry_strategy = Retry(
+        total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504]
+    )
+    adapter = HTTPAdapter(max_retries=retry_strategy)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+
+    for period in ("D", "M"):
+        url = (
+            f"https://ecos.bok.or.kr/api/StatisticSearch/"
+            f"{ecos_key}/xml/kr/1/30000/{ECOS_NSI_STAT_CD}/{period}/{start_str}/{end_str}/"
+        )
+        try:
+            res = session.get(url, timeout=10)
+            res.raise_for_status()
+            xml_obj = BeautifulSoup(res.content.decode("utf-8", errors="replace"), "lxml-xml")
+            rows = xml_obj.find_all("row")
+            if not rows:
+                continue
+
+            records = []
+            for row in rows:
+                time_tag = row.find("TIME")
+                val_tag = row.find("DATA_VALUE")
+                if not time_tag or not val_tag:
+                    continue
+                t_txt = time_tag.text.strip()
+                v_num = _parse_num(val_tag.text.strip())
+                if pd.isna(v_num):
+                    continue
+
+                dt = None
+                if len(t_txt) == 8:
+                    dt = _parse_api_date(t_txt)
+                elif len(t_txt) == 6:
+                    dt = datetime.strptime(t_txt + "01", "%Y%m%d")
+                if dt:
+                    records.append({"Date": dt, "NSI": v_num})
+
+            if records:
+                return (
+                    pd.DataFrame(records)
+                    .drop_duplicates("Date")
+                    .set_index("Date")
+                    .sort_index()
+                )
+        except Exception:
+            continue
+
+    return pd.DataFrame(columns=["NSI"])
 
 
 def _build_kofia_url(endpoint_url: str, service_key: str, start_str: str, end_str: str, page_no: int = 1, num_rows: int = 1000) -> str:
@@ -170,7 +247,6 @@ def _fetch_kofia_deposit_and_credit(start_str: str, end_str: str, service_key: s
     status_parts = []
     frames = []
 
-    # 5) 증시자금추이 -> 고객예탁금(invrDpsgAmt)
     cap_items, cap_status = _fetch_kofia_paged_items(KOFIA_CAPITAL_URL, start_str, end_str, service_key)
     cap_rows = []
     for item in cap_items:
@@ -179,13 +255,10 @@ def _fetch_kofia_deposit_and_credit(start_str: str, end_str: str, service_key: s
             continue
         deposit_raw = _parse_num(item.get("invrDpsgAmt"))
         rcvbl_raw = _parse_num(item.get("brkTrdUcolMny"))
-        # 활용가이드 샘플(예: 99813821613132)은 원 단위이므로 '억원' 단위로 변환
-        deposit_억 = deposit_raw / 1e8 if pd.notna(deposit_raw) else np.nan
-        rcvbl_억 = rcvbl_raw / 1e8 if pd.notna(rcvbl_raw) else np.nan
         cap_rows.append({
             "Date": dt,
-            "DEPOSIT_API": deposit_억,
-            "RECEIVABLE_API": rcvbl_억,
+            "DEPOSIT_API": deposit_raw / 1e8 if pd.notna(deposit_raw) else np.nan,
+            "RECEIVABLE_API": rcvbl_raw / 1e8 if pd.notna(rcvbl_raw) else np.nan,
         })
     if cap_rows:
         df_cap = pd.DataFrame(cap_rows).drop_duplicates("Date").set_index("Date").sort_index()
@@ -194,7 +267,6 @@ def _fetch_kofia_deposit_and_credit(start_str: str, end_str: str, service_key: s
     else:
         status_parts.append(f"증시자금추이({cap_status})")
 
-    # 4) 신용공여잔고추이 -> 신용거래융자 전체(crdTrFingWhl)
     crd_items, crd_status = _fetch_kofia_paged_items(KOFIA_CREDIT_URL, start_str, end_str, service_key)
     crd_rows = []
     for item in crd_items:
@@ -204,11 +276,9 @@ def _fetch_kofia_deposit_and_credit(start_str: str, end_str: str, service_key: s
         credit_raw = _parse_num(item.get("crdTrFingWhl"))
         credit_kospi_raw = _parse_num(item.get("crdTrFingScrs"))
         credit_kosdaq_raw = _parse_num(item.get("crdTrFingKosdaq"))
-        # 활용가이드 샘플(예: 33337971124201)은 원 단위이므로 '억원' 단위로 변환
-        credit_억 = credit_raw / 1e8 if pd.notna(credit_raw) else np.nan
         crd_rows.append({
             "Date": dt,
-            "CREDIT_API": credit_억,
+            "CREDIT_API": credit_raw / 1e8 if pd.notna(credit_raw) else np.nan,
             "CREDIT_KOSPI_API": credit_kospi_raw / 1e8 if pd.notna(credit_kospi_raw) else np.nan,
             "CREDIT_KOSDAQ_API": credit_kosdaq_raw / 1e8 if pd.notna(credit_kosdaq_raw) else np.nan,
         })
@@ -368,7 +438,11 @@ def _fetch_index_from_yfinance(start_dt: datetime, end_dt: datetime) -> pd.DataF
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
-def fetch_market_bottom_data(years: int = 5, api_key: str = DEFAULT_KOFIA_API_KEY) -> tuple[pd.DataFrame, str]:
+def fetch_market_bottom_data(
+    years: int = 5,
+    api_key: str = DEFAULT_KOFIA_API_KEY,
+    ecos_key: str = DEFAULT_ECOS_API_KEY,
+) -> tuple[pd.DataFrame, str]:
     """시장 저점 지수 산출용 시계열 통합 수집"""
     end_dt = datetime.today()
     start_dt = end_dt - timedelta(days=365 * (years + 1))
@@ -408,7 +482,6 @@ def fetch_market_bottom_data(years: int = 5, api_key: str = DEFAULT_KOFIA_API_KE
     df["RVOL_20"] = df["RET"].rolling(20).std() * np.sqrt(252) * 100
     df["TV_MA20"] = df["KOSPI_TV"].rolling(20, min_periods=5).mean()
 
-    # 1순위: 금융위원회_금융투자협회종합통계정보 OpenAPI
     df_kofia, kofia_status = _fetch_kofia_deposit_and_credit(start_str, end_str, api_key)
     if not df_kofia.empty:
         df = df.join(df_kofia, how="left")
@@ -417,7 +490,6 @@ def fetch_market_bottom_data(years: int = 5, api_key: str = DEFAULT_KOFIA_API_KE
     has_api_deposit = "DEPOSIT_API" in df.columns and df["DEPOSIT_API"].notna().any()
     has_api_credit = "CREDIT_API" in df.columns and df["CREDIT_API"].notna().any()
 
-    # API 누락 항목이 있을 때만 네이버 table.type_1 폴백/보완
     if not (has_api_deposit and has_api_credit):
         df_naver = _fetch_deposit_credit_from_naver(start_dt, years=years)
         if not df_naver.empty:
@@ -445,6 +517,15 @@ def fetch_market_bottom_data(years: int = 5, api_key: str = DEFAULT_KOFIA_API_KE
     df["RECEIVABLE"] = df["RECEIVABLE_API"].ffill() if "RECEIVABLE_API" in df.columns else np.nan
     df["CREDIT_RATIO"] = df["CREDIT_RATIO"].ffill() if "CREDIT_RATIO" in df.columns else np.nan
 
+    # ⑤ 한국은행 ECOS 뉴스심리지수(521Y001) 병합
+    df_nsi = _fetch_nsi_from_ecos(start_str, end_str, ecos_key)
+    if not df_nsi.empty:
+        df = df.join(df_nsi, how="left")
+        df["NSI"] = df["NSI"].ffill()
+        sources.append("한은 ECOS(NSI)")
+    else:
+        df["NSI"] = np.nan
+
     return df, " / ".join(sources) if sources else "기본"
 
 
@@ -455,11 +536,12 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
 
     if weights is None:
         weights = {
-            "TV_MA20": 0.20,
-            "DEPOSIT": 0.20,
-            "CREDIT": 0.25,
-            "RVOL_20": 0.15,
-            "PBR": 0.20,
+            "TV_MA20": 0.18,
+            "DEPOSIT": 0.18,
+            "CREDIT": 0.22,
+            "RVOL_20": 0.14,
+            "PBR": 0.18,
+            "NSI": 0.10,
         }
 
     res = df.copy()
@@ -482,6 +564,8 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
     res["SCORE_CREDIT"] = _low_is_bottom(res["CREDIT"])
     res["SCORE_PBR"] = _low_is_bottom(res["PBR"])
     res["SCORE_VOL"] = _high_is_bottom(res["RVOL_20"])
+    # 뉴스심리지수(NSI): 낮을수록(100 미만 비관) 저점 근접 점수 높음
+    res["SCORE_NSI"] = _low_is_bottom(res["NSI"]) if "NSI" in res.columns else np.nan
 
     rolling_credit_min = res["CREDIT"].rolling(window, min_periods=20).min()
     res["CREDIT_FROM_MIN_PCT"] = ((res["CREDIT"] - rolling_credit_min) / rolling_credit_min) * 100.0
@@ -492,12 +576,15 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
         "CREDIT": "SCORE_CREDIT",
         "RVOL_20": "SCORE_VOL",
         "PBR": "SCORE_PBR",
+        "NSI": "SCORE_NSI",
     }
 
     weighted_sum = pd.Series(0.0, index=res.index)
     valid_weight_sum = pd.Series(0.0, index=res.index)
 
     for key, col in score_cols.items():
+        if col not in res.columns:
+            continue
         w = weights.get(key, 0.0)
         valid_mask = res[col].notna()
         weighted_sum += res[col].fillna(0.0) * w
@@ -511,13 +598,14 @@ def render():
     """app.py에서 호출하는 메인 렌더링 함수"""
     st.title(f"📊 {MENU_NAME} : 한국 증시 저점 신호 지수")
     st.caption(
-        "금융위원회_금융투자협회종합통계정보 API(증시자금추이·신용공여잔고추이) 기반 고객예탁금·신용융자 잔고와 "
-        "거래대금, 변동성, PBR을 결합해 시장의 저점 및 신용 과열 구간을 진단합니다."
+        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 한은 뉴스심리지수(NSI)를 결합해 "
+        "시장의 저점 및 신용 과열 구간을 진단합니다."
     )
 
-    default_key = _get_data_go_kr_key()
+    default_kofia_key = _get_data_go_kr_key()
+    default_ecos_key = _get_ecos_api_key()
 
-    with st.expander("⚙️ 분석 기간, 기준선 및 금투협 API 키 설정", expanded=False):
+    with st.expander("⚙️ 분석 기간, 기준선 및 API 키 설정", expanded=False):
         col1, col2, col3, col4 = st.columns(4)
         with col1:
             target_market = st.selectbox("비교 기준 지수", ["KOSPI", "KOSDAQ"], index=0)
@@ -528,17 +616,30 @@ def render():
         with col4:
             buy_threshold = st.slider("강력 매수(저점) 기준선", min_value=65, max_value=90, value=78)
 
-        api_key_input = st.text_input(
-            "공공데이터포털 서비스 키 (금융위원회_금융투자협회종합통계정보)",
-            value=default_key,
-            type="password",
-            help="활용가이드 4.1절 기준 발급받은 ServiceKey를 입력하세요. 미입력 시 설정된 기본 키를 사용합니다.",
-        )
+        k1, k2 = st.columns(2)
+        with k1:
+            api_key_input = st.text_input(
+                "공공데이터포털 서비스 키 (금투협 증시자금·신용공여)",
+                value=default_kofia_key,
+                type="password",
+            )
+        with k2:
+            ecos_key_input = st.text_input(
+                "한국은행 ECOS 인증키 (521Y001 뉴스심리지수)",
+                value=default_ecos_key,
+                type="password",
+                help="ECOS 인증키 입력 시 뉴스심리지수(NSI) 비관 점수가 통합 지수에 반영됩니다.",
+            )
 
     active_api_key = _get_data_go_kr_key(api_key_input)
+    active_ecos_key = _get_ecos_api_key(ecos_key_input)
 
-    with st.spinner("시장 지수 및 금투협 증시자금·신용공여 데이터를 불러오는 중입니다..."):
-        raw_df, data_source = fetch_market_bottom_data(years=5, api_key=active_api_key)
+    with st.spinner("시장 지수, 자금 동향 및 뉴스심리지수 데이터를 불러오는 중입니다..."):
+        raw_df, data_source = fetch_market_bottom_data(
+            years=5,
+            api_key=active_api_key,
+            ecos_key=active_ecos_key,
+        )
         full_df = calculate_bottom_index(raw_df, window=norm_window)
 
     st.caption(f"데이터 소스: {data_source}")
@@ -566,7 +667,7 @@ def render():
         )
 
     st.subheader(f"📌 현재 시장 저점 지수 진단 ({latest_date} 기준)")
-    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
 
     curr_score = float(latest["BOTTOM_INDEX"])
     diff_score = curr_score - float(prev["BOTTOM_INDEX"])
@@ -596,7 +697,8 @@ def render():
     m3.metric("② 거래대금 점수", _fmt_metric(latest["SCORE_TV"], "{:.0f}", "점"), _fmt_metric(latest["TV_MA20"] / 1e12 if pd.notna(latest["TV_MA20"]) else np.nan, "{:.1f}", "조(20일)"), delta_color="off")
     m4.metric("③ 신용잔고 점수", _fmt_metric(latest["SCORE_CREDIT"], "{:.0f}", "점"), credit_delta_str, delta_color="off")
     m5.metric("④ 변동성 점수", _fmt_metric(latest["SCORE_VOL"], "{:.0f}", "점"), _fmt_metric(latest["RVOL_20"], "{:.1f}", "%"), delta_color="off")
-    m6.metric("⑩ PBR 점수", _fmt_metric(latest["SCORE_PBR"], "{:.0f}", "점"), _fmt_metric(latest["PBR"], "{:.2f}", "배"), delta_color="off")
+    m6.metric("⑤ 뉴스심리 점수", _fmt_metric(latest["SCORE_NSI"], "{:.0f}", "점"), _fmt_metric(latest["NSI"], "{:.1f}", "pt"), delta_color="off")
+    m7.metric("⑩ PBR 점수", _fmt_metric(latest["SCORE_PBR"], "{:.0f}", "점"), _fmt_metric(latest["PBR"], "{:.2f}", "배"), delta_color="off")
 
     fig = make_subplots(
         rows=2,
@@ -690,6 +792,7 @@ def render():
             ("SCORE_TV", "② 거래대금 감소 점수"),
             ("SCORE_CREDIT", "③ 신용잔고 감소 점수"),
             ("SCORE_VOL", "④ 변동성 상승 점수"),
+            ("SCORE_NSI", "⑤ 뉴스심리 비관 점수"),
             ("SCORE_PBR", "⑩ PBR 점수"),
         ]
         for col, label in sub_items:
@@ -707,7 +810,7 @@ def render():
 
     with tab3:
         display_cols = [
-            c for c in ["KOSPI", "KOSDAQ", "BOTTOM_INDEX", "DEPOSIT", "CREDIT", "RECEIVABLE", "CREDIT_FROM_MIN_PCT", "PBR", "RVOL_20"]
+            c for c in ["KOSPI", "KOSDAQ", "BOTTOM_INDEX", "DEPOSIT", "CREDIT", "RECEIVABLE", "CREDIT_FROM_MIN_PCT", "NSI", "PBR", "RVOL_20"]
             if c in plot_df.columns and plot_df[c].notna().any()
         ]
         display_df = plot_df[display_cols].sort_index(ascending=False).head(30).copy()
@@ -720,6 +823,7 @@ def render():
             "CREDIT": "신용융자전체(억)",
             "RECEIVABLE": "위탁매매미수금(억)",
             "CREDIT_FROM_MIN_PCT": "신용바닥대비(%)",
+            "NSI": "뉴스심리지수",
             "PBR": "코스피PBR",
             "RVOL_20": "변동성(%)",
         }
@@ -733,6 +837,7 @@ def render():
             "신용융자전체(억)": "{:,.0f}",
             "위탁매매미수금(억)": "{:,.0f}",
             "신용바닥대비(%)": "{:+.1f}%",
+            "뉴스심리지수": "{:.2f}",
             "코스피PBR": "{:.2f}",
             "변동성(%)": "{:.1f}",
         }
