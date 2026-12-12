@@ -1,3 +1,4 @@
+import os
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -28,88 +29,204 @@ HEADERS = {
     "Referer": "https://finance.naver.com/",
 }
 
+# 금융위원회_금융투자협회종합통계정보 API 엔드포인트
+KOFIA_FUND_TREND_URL = (
+    "https://apis.data.go.kr/1160100/service/GetKofiaStatisticsInfoService/"
+    "getStockMarketFundTrend"
+)
 
-def _fetch_money_trend_from_naver(start_dt: datetime, years: int = 3) -> pd.DataFrame:
+
+def _get_data_go_kr_key(override_key: str = "") -> str:
+    """Secrets, 환경변수, 화면 입력 순서로 공공데이터포털 API 키 조회"""
+    if override_key and override_key.strip():
+        return override_key.strip()
+    try:
+        if "DATA_GO_KR_API_KEY" in st.secrets and str(st.secrets["DATA_GO_KR_API_KEY"]).strip():
+            return str(st.secrets["DATA_GO_KR_API_KEY"]).strip()
+    except Exception:
+        pass
+    return os.getenv("DATA_GO_KR_API_KEY", "").strip()
+
+
+def _parse_num(val) -> float:
+    """문자열/숫자 필드를 안전하게 float으로 변환"""
+    if val is None or val == "":
+        return np.nan
+    s = str(val).replace("%", "").replace("원", "").replace(",", "").strip()
+    if s in ("", "-", "N/A", "nan", "None"):
+        return np.nan
+    try:
+        return float(s)
+    except ValueError:
+        return np.nan
+
+
+def _parse_api_date(val) -> datetime | None:
+    """YYYYMMDD 또는 YYYY-MM-DD 형식 날짜 파싱"""
+    if not val:
+        return None
+    s = str(val).strip().replace(".", "-").replace("/", "-")
+    for fmt in ("%Y%m%d", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_naver_date(val: str) -> datetime | None:
+    """YY.MM.DD 또는 YYYY.MM.DD 형식 날짜 파싱"""
+    if not val:
+        return None
+    s = val.strip().replace("/", "-").replace(".", "-")
+    parts = s.split("-")
+    if len(parts) == 3 and len(parts[0]) == 2:
+        s = f"20{s}"
+    try:
+        return datetime.strptime(s, "%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+@st.cache_data(ttl=3600 * 6, show_spinner=False)
+def _fetch_deposit_from_kofia_api(start_str: str, end_str: str, service_key: str) -> pd.DataFrame:
     """
-    첨부된 신용잔고_예탁금.py의 파싱 구조를 반영한 네이버 증시자금동향 크롤러
-    - 대상 URL: https://finance.naver.com/sise/sise_deposit.nhn?&page=
-    - 추출 항목: 고객예탁금(col 1), 신용잔고(col 3), 주식형 펀드(col 5), 혼합형 펀드(col 7), 채권형 펀드(col 9)
+    금융위원회_금융투자협회종합통계정보 - 증시자금 추이 조회(getStockMarketFundTrend)
     """
-    url = "https://finance.naver.com/sise/sise_deposit.nhn?&page="
-    dictionary = {
-        "DEPOSIT": [],      # 고객예탁금
-        "CREDIT": [],       # 신용잔고
-        "EQUITY_FUND": [],  # 주식형 펀드
-        "MIXED_FUND": [],   # 혼합형 펀드
-        "BOND_FUND": [],    # 채권형 펀드
+    if not service_key:
+        return pd.DataFrame()
+
+    params = {
+        "serviceKey": service_key,
+        "resultType": "json",
+        "numOfRows": 2000,
+        "pageNo": 1,
+        "beginBasDt": start_str,
+        "endBasDt": end_str,
     }
-    keys = list(dictionary.keys())
-    date_list = []
-    mask = [0, 1, 3, 5, 7, 9]
-    max_pages = max(years * 15, 25)  # 1페이지당 약 20영업일
+
+    try:
+        res = requests.get(KOFIA_FUND_TREND_URL, params=params, timeout=10)
+        res.raise_for_status()
+        payload = res.json()
+    except Exception:
+        return pd.DataFrame()
+
+    body = payload.get("response", {}).get("body", {})
+    items = body.get("items", {}).get("item", [])
+    if isinstance(items, dict):
+        items = [items]
+    if not isinstance(items, list) or not items:
+        return pd.DataFrame()
+
+    date_keys = ["basDt", "stdDt", "trdDt", "baseDt", "dt"]
+    deposit_keys = [
+        "invrDpsgAmt", "stkMktDpsgAmt", "dpsgAmt", "cmaDpsgAmt",
+        "invstDpsgBal", "depositAmt", "stockMarketDeposit",
+    ]
+    credit_keys = ["cdtLnBal", "cdtLoanAmt", "cdtBal", "creditAmt"]
+
+    rows = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+
+        dt = None
+        for k in date_keys:
+            if k in item:
+                dt = _parse_api_date(item[k])
+                if dt:
+                    break
+        if not dt:
+            continue
+
+        deposit_val = np.nan
+        for k in deposit_keys:
+            if k in item and pd.notna(_parse_num(item[k])):
+                deposit_val = _parse_num(item[k])
+                break
+
+        credit_val = np.nan
+        for k in credit_keys:
+            if k in item and pd.notna(_parse_num(item[k])):
+                credit_val = _parse_num(item[k])
+                break
+
+        if pd.notna(deposit_val) and abs(deposit_val) > 1e9:
+            deposit_val = deposit_val / 1e8
+        if pd.notna(credit_val) and abs(credit_val) > 1e9:
+            credit_val = credit_val / 1e8
+
+        rows.append({
+            "Date": dt,
+            "DEPOSIT_API": deposit_val,
+            "CREDIT_API": credit_val,
+        })
+
+    if not rows:
+        return pd.DataFrame()
+
+    return pd.DataFrame(rows).drop_duplicates("Date").set_index("Date").sort_index()
+
+
+def _fetch_deposit_credit_from_naver(start_dt: datetime, years: int = 5) -> pd.DataFrame:
+    """
+    네이버 금융 sise_deposit.naver (table.type_1) 기반 고객예탁금·신용잔고 크롤러
+    컬럼: ["날짜", "고객예탁금", "전일대비_예탁금", "신용잔고", "전일대비_신용", "신용잔고율"]
+    """
+    base_url = "https://finance.naver.com/sise/sise_deposit.naver"
+    max_pages = max(years * 15, 25)
+    all_rows = []
 
     for page in range(1, max_pages + 1):
+        params = {"page": page} if page > 1 else None
         try:
-            res = requests.get(url + str(page), headers=HEADERS, timeout=6)
-            html = BeautifulSoup(res.content, "html.parser")
-            wrap = html.find("div", {"id": "wrap"})
-            if not wrap:
-                break
-            box = wrap.find("div", {"class": "box_type_m"})
-            if not box:
-                break
+            res = requests.get(base_url, params=params, headers=HEADERS, timeout=6)
+            res.encoding = "euc-kr"
+            soup = BeautifulSoup(res.text, "html.parser")
 
-            trs = box.find_all("tr")
+            page_rows = []
             page_oldest_dt = None
 
-            for tr in trs:
-                tds = tr.find_all("td")
-                count = 0
-                row_added_date = False
+            for tr in soup.select("table.type_1 tr"):
+                cols = [td.get_text(strip=True) for td in tr.select("td")]
+                if len(cols) >= 6 and cols[0]:
+                    dt = _parse_naver_date(cols[0])
+                    if dt is None:
+                        continue
+                    page_rows.append(cols[:6])
+                    page_oldest_dt = dt
 
-                for td in tds:
-                    txt = td.text.strip()
-                    if txt != "0" and len(txt) >= 4:
-                        if count == 0:
-                            date_str = txt.replace(".", "-")
-                            if len(date_str.split("-")[0]) == 2:
-                                date_str = f"20{date_str}"
-                            if date_str not in date_list:
-                                date_list.append(date_str)
-                                row_added_date = True
-                                try:
-                                    page_oldest_dt = datetime.strptime(date_str, "%Y-%m-%d")
-                                except ValueError:
-                                    pass
-                        elif count in mask and row_added_date:
-                            temp = int((count - 1) / 2)
-                            clean_val = txt.replace("원", "").replace(",", "").strip()
-                            try:
-                                dictionary[keys[temp]].append(float(clean_val))
-                            except ValueError:
-                                dictionary[keys[temp]].append(np.nan)
-                    count += 1
+            if not page_rows:
+                break
 
-                # 행 단위 열 개수 불일치 시 해당 행 롤백
-                if row_added_date:
-                    target_len = len(date_list)
-                    if any(len(dictionary[k]) != target_len for k in keys):
-                        date_list.pop(-1)
-                        for k in keys:
-                            if len(dictionary[k]) >= target_len:
-                                dictionary[k].pop(-1)
+            all_rows.extend(page_rows)
 
             if page_oldest_dt and page_oldest_dt < start_dt:
                 break
         except Exception:
             break
 
-    if not date_list:
-        return pd.DataFrame(columns=keys)
+    if not all_rows:
+        return pd.DataFrame(columns=["DEPOSIT", "CREDIT", "CREDIT_RATIO"])
 
-    df_money = pd.DataFrame(dictionary, index=pd.to_datetime(date_list))
-    df_money = df_money[~df_money.index.duplicated(keep="first")].sort_index()
-    return df_money
+    raw_df = pd.DataFrame(
+        all_rows,
+        columns=["날짜", "고객예탁금", "전일대비_예탁금", "신용잔고", "전일대비_신용", "신용잔고율"],
+    )
+    raw_df["Date"] = raw_df["날짜"].apply(_parse_naver_date)
+    raw_df = raw_df.dropna(subset=["Date"])
+    raw_df["DEPOSIT"] = raw_df["고객예탁금"].apply(_parse_num)
+    raw_df["CREDIT"] = raw_df["신용잔고"].apply(_parse_num)
+    raw_df["CREDIT_RATIO"] = raw_df["신용잔고율"].apply(_parse_num)
+
+    df_out = (
+        raw_df[["Date", "DEPOSIT", "CREDIT", "CREDIT_RATIO"]]
+        .drop_duplicates("Date")
+        .set_index("Date")
+        .sort_index()
+    )
+    return df_out
 
 
 def _fetch_index_from_pykrx(start_str: str, end_str: str) -> tuple[pd.DataFrame, pd.Series | None]:
@@ -196,7 +313,7 @@ def _fetch_index_from_yfinance(start_dt: datetime, end_dt: datetime) -> pd.DataF
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
-def fetch_market_bottom_data(years: int = 5) -> tuple[pd.DataFrame, str]:
+def fetch_market_bottom_data(years: int = 5, api_key: str = "") -> tuple[pd.DataFrame, str]:
     """시장 저점 지수 산출용 시계열 통합 수집"""
     end_dt = datetime.today()
     start_dt = end_dt - timedelta(days=365 * (years + 1))
@@ -224,7 +341,6 @@ def fetch_market_bottom_data(years: int = 5) -> tuple[pd.DataFrame, str]:
         if col not in df.columns:
             df[col] = np.nan
 
-    # PBR 병합 (없을 경우 500일 이격도 근사치)
     if pbr_series is not None and not pbr_series.dropna().empty:
         df = df.join(pbr_series.rename("PBR"), how="left")
         df["PBR"] = df["PBR"].ffill()
@@ -233,21 +349,39 @@ def fetch_market_bottom_data(years: int = 5) -> tuple[pd.DataFrame, str]:
         df["PBR"] = (df["KOSPI"] / kospi_base).replace([np.inf, -np.inf], np.nan)
         sources.append("PBR 근사치")
 
-    # 20일 실현변동성 및 20일 평균 거래대금
     df["RET"] = df["KOSPI"].pct_change()
     df["RVOL_20"] = df["RET"].rolling(20).std() * np.sqrt(252) * 100
     df["TV_MA20"] = df["KOSPI_TV"].rolling(20, min_periods=5).mean()
 
-    # 첨부 코드 기반 네이버 증시자금동향 병합
-    df_money = _fetch_money_trend_from_naver(start_dt, years=years)
-    if not df_money.empty:
-        df = df.join(df_money, how="left")
-        for col in ["DEPOSIT", "CREDIT", "EQUITY_FUND", "MIXED_FUND", "BOND_FUND"]:
-            df[col] = df[col].ffill()
-        sources.append("네이버 증시자금(예탁금·신용잔고)")
+    df_api = _fetch_deposit_from_kofia_api(start_str, end_str, api_key)
+    df_naver = _fetch_deposit_credit_from_naver(start_dt, years=years)
+
+    if not df_api.empty:
+        df = df.join(df_api, how="left")
+        sources.append("금투협 API(예탁금)")
+    if not df_naver.empty:
+        df = df.join(df_naver, how="left")
+        sources.append("네이버 table.type_1(예탁금·신용잔고)")
+
+    if "DEPOSIT_API" in df.columns and "DEPOSIT" in df.columns:
+        df["DEPOSIT"] = df["DEPOSIT_API"].combine_first(df["DEPOSIT"]).ffill()
+    elif "DEPOSIT_API" in df.columns:
+        df["DEPOSIT"] = df["DEPOSIT_API"].ffill()
+    elif "DEPOSIT" in df.columns:
+        df["DEPOSIT"] = df["DEPOSIT"].ffill()
     else:
-        for col in ["DEPOSIT", "CREDIT", "EQUITY_FUND", "MIXED_FUND", "BOND_FUND"]:
-            df[col] = np.nan
+        df["DEPOSIT"] = np.nan
+
+    if "CREDIT" in df.columns and "CREDIT_API" in df.columns:
+        df["CREDIT"] = df["CREDIT"].combine_first(df["CREDIT_API"]).ffill()
+    elif "CREDIT" in df.columns:
+        df["CREDIT"] = df["CREDIT"].ffill()
+    elif "CREDIT_API" in df.columns:
+        df["CREDIT"] = df["CREDIT_API"].ffill()
+    else:
+        df["CREDIT"] = np.nan
+
+    df["CREDIT_RATIO"] = df["CREDIT_RATIO"].ffill() if "CREDIT_RATIO" in df.columns else np.nan
 
     return df, " / ".join(sources) if sources else "기본"
 
@@ -287,7 +421,6 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
     res["SCORE_PBR"] = _low_is_bottom(res["PBR"])
     res["SCORE_VOL"] = _high_is_bottom(res["RVOL_20"])
 
-    # 신용잔고 바닥 대비 증가율 (%) 계산 (첨부 파일 기준: 바닥 대비 +15% 이상 시 시장 조심)
     rolling_credit_min = res["CREDIT"].rolling(window, min_periods=20).min()
     res["CREDIT_FROM_MIN_PCT"] = ((res["CREDIT"] - rolling_credit_min) / rolling_credit_min) * 100.0
 
@@ -315,9 +448,14 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
 def render():
     """app.py에서 호출하는 메인 렌더링 함수"""
     st.title(f"📊 {MENU_NAME} : 한국 증시 저점 신호 지수")
-    st.caption("고객예탁금, 신용잔고, 거래대금, 변동성, PBR을 결합해 시장의 과매도(저점) 및 신용 과열 구간을 진단합니다.")
+    st.caption(
+        "고객예탁금, 신용잔고(신용잔고율 포함), 거래대금, 변동성, PBR을 결합해 "
+        "시장의 과매도(저점) 및 신용 과열 구간을 진단합니다."
+    )
 
-    with st.expander("⚙️ 분석 기간 및 기준선 설정", expanded=False):
+    default_key = _get_data_go_kr_key()
+
+    with st.expander("⚙️ 분석 기간, 기준선 및 금투협 API 키 설정", expanded=False):
         col1, col2, col3, col4 = st.columns(4)
         with col1:
             target_market = st.selectbox("비교 기준 지수", ["KOSPI", "KOSDAQ"], index=0)
@@ -328,8 +466,17 @@ def render():
         with col4:
             buy_threshold = st.slider("강력 매수(저점) 기준선", min_value=65, max_value=90, value=78)
 
+        api_key_input = st.text_input(
+            "공공데이터포털 서비스 키 (금융위원회_금융투자협회종합통계정보)",
+            value=default_key,
+            type="password",
+            help="st.secrets['DATA_GO_KR_API_KEY'] 또는 환경변수 DATA_GO_KR_API_KEY가 설정되어 있으면 자동 적용됩니다. 미입력 시 네이버 증시자금 테이블로 자동 폴백합니다.",
+        )
+
+    active_api_key = _get_data_go_kr_key(api_key_input)
+
     with st.spinner("시장 지수 및 증시자금(예탁금·신용잔고) 데이터를 불러오는 중입니다..."):
-        raw_df, data_source = fetch_market_bottom_data(years=5)
+        raw_df, data_source = fetch_market_bottom_data(years=5, api_key=active_api_key)
         full_df = calculate_bottom_index(raw_df, window=norm_window)
 
     st.caption(f"데이터 소스: {data_source}")
@@ -349,7 +496,6 @@ def render():
     prev = plot_df.iloc[-2]
     latest_date = plot_df.index[-1].strftime("%Y-%m-%d")
 
-    # 신용잔고 바닥 대비 증가율 경고 배너 (첨부 코드 주석 기준 반영)
     credit_inc = latest.get("CREDIT_FROM_MIN_PCT", np.nan)
     if pd.notna(credit_inc) and credit_inc >= 15.0:
         st.warning(
@@ -375,7 +521,6 @@ def render():
     def _fmt_metric(val, fmt_str, suffix=""):
         return f"{fmt_str.format(val)}{suffix}" if pd.notna(val) else "N/A"
 
-    # 네이버 증시자금동향 단위는 '억원'이므로 10,000으로 나누어 '조원' 표시
     deposit_tril = latest["DEPOSIT"] / 10000 if pd.notna(latest["DEPOSIT"]) else np.nan
     credit_tril = latest["CREDIT"] / 10000 if pd.notna(latest["CREDIT"]) else np.nan
     credit_delta_str = (
@@ -391,7 +536,6 @@ def render():
     m5.metric("④ 변동성 점수", _fmt_metric(latest["SCORE_VOL"], "{:.0f}", "점"), _fmt_metric(latest["RVOL_20"], "{:.1f}", "%"), delta_color="off")
     m6.metric("⑩ PBR 점수", _fmt_metric(latest["SCORE_PBR"], "{:.0f}", "점"), _fmt_metric(latest["PBR"], "{:.2f}", "배"), delta_color="off")
 
-    # --- 메인 2단 비교 차트 ---
     fig = make_subplots(
         rows=2,
         cols=1,
@@ -448,7 +592,6 @@ def render():
     fig.update_yaxes(title_text="저점 점수 (0~100)", range=[0, 105], row=2, col=1)
     st.plotly_chart(fig, use_container_width=True)
 
-    # --- 하단 탭: 신용잔고·예탁금 직접 추이 포함 ---
     tab1, tab2, tab3 = st.tabs(["💰 신용잔고·예탁금 vs 지수", "📈 개별 신호 점수 추이", "📋 최근 일별 데이터 테이블"])
 
     with tab1:
@@ -502,8 +645,8 @@ def render():
 
     with tab3:
         display_cols = [
-            c for c in ["KOSPI", "KOSDAQ", "BOTTOM_INDEX", "DEPOSIT", "CREDIT", "CREDIT_FROM_MIN_PCT", "EQUITY_FUND", "PBR", "RVOL_20"]
-            if c in plot_df.columns
+            c for c in ["KOSPI", "KOSDAQ", "BOTTOM_INDEX", "DEPOSIT", "CREDIT", "CREDIT_RATIO", "CREDIT_FROM_MIN_PCT", "PBR", "RVOL_20"]
+            if c in plot_df.columns and plot_df[c].notna().any()
         ]
         display_df = plot_df[display_cols].sort_index(ascending=False).head(30).copy()
 
@@ -511,10 +654,10 @@ def render():
             "KOSPI": "코스피",
             "KOSDAQ": "코스닥",
             "BOTTOM_INDEX": "저점지수(점)",
-            "DEPOSIT": "예탁금(억)",
-            "CREDIT": "신용잔고(억)",
+            "DEPOSIT": "고객예탁금",
+            "CREDIT": "신용잔고",
+            "CREDIT_RATIO": "신용잔고율(%)",
             "CREDIT_FROM_MIN_PCT": "신용바닥대비(%)",
-            "EQUITY_FUND": "주식형펀드(억)",
             "PBR": "코스피PBR",
             "RVOL_20": "변동성(%)",
         }
@@ -524,10 +667,10 @@ def render():
             "코스피": "{:,.2f}",
             "코스닥": "{:,.2f}",
             "저점지수(점)": "{:.1f}",
-            "예탁금(억)": "{:,.0f}",
-            "신용잔고(억)": "{:,.0f}",
+            "고객예탁금": "{:,.0f}",
+            "신용잔고": "{:,.0f}",
+            "신용잔고율(%)": "{:.2f}%",
             "신용바닥대비(%)": "{:+.1f}%",
-            "주식형펀드(억)": "{:,.0f}",
             "코스피PBR": "{:.2f}",
             "변동성(%)": "{:.1f}",
         }
