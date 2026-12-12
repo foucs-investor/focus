@@ -24,9 +24,10 @@ except Exception:
     HAS_YFINANCE = False
 
 MENU_NAME = "시장분석"
-DEFAULT_KOFIA_API_KEY = "8e6163d2e4f4de6c5a77fd7cd7540b9a81b425621b2ba8808b97e9570242fb73"
-DEFAULT_ECOS_API_KEY = "V2U5JDCVDL40A0G5DSC3"
-ECOS_NSI_DATA_DICT = {"523Y001": "뉴스심리지수"}
+DEFAULT_KOFIA_API_KEY = "8e6163"
+DEFAULT_ECOS_API_KEY = "V2"
+DEFAULT_ECOS_NSI_STAT_CD = "523Y001"
+ECOS_NSI_DATA_DICT = {DEFAULT_ECOS_NSI_STAT_CD: "뉴스심리지수"}
 NAVER_DATALAB_SEARCH_URL = "https://openapi.naver.com/v1/datalab/search"
 
 HEADERS = {
@@ -135,7 +136,7 @@ def _parse_naver_date(val: str) -> datetime | None:
 
 
 def _get_ecos_product(key: str, stat_cd: str, period: str, start_date: str, end_date: str):
-    """첨부 코드 기반 한국은행 ECOS API XML row 조회(재시도 포함)"""
+    """한국은행 ECOS API XML row 조회(재시도 포함)"""
     url = (
         f"http://ecos.bok.or.kr/api/StatisticSearch/"
         f"{key}/xml/kr/1/30000/{stat_cd}/{period}/{start_date}/{end_date}/"
@@ -158,30 +159,33 @@ def _get_ecos_product(key: str, stat_cd: str, period: str, start_date: str, end_
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
-def _fetch_nsi_from_ecos(start_str: str, end_str: str, ecos_key: str) -> tuple[pd.DataFrame, str]:
-    """첨부 코드(521Y001, D 주기) 구조를 활용한 뉴스심리지수(NSI) 조회"""
+def _fetch_nsi_from_ecos(
+    start_str: str,
+    end_str: str,
+    ecos_key: str,
+    stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
+) -> tuple[pd.DataFrame, str]:
+    """통계표 코드(기본 523Y001, D 주기)를 활용한 뉴스심리지수(NSI) 조회"""
     clean_key = (ecos_key or "").strip()
+    clean_stat = (stat_cd or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
     if not clean_key:
         return pd.DataFrame(columns=["NSI"]), "ECOS 키 없음"
 
-    result_list = []
-    for stat_cd in ECOS_NSI_DATA_DICT.keys():
-        rows = _get_ecos_product(clean_key, stat_cd, "D", start_str, end_str)
-        if not rows:
-            continue
-        for row in rows:
-            info_list = []
-            for tag_name in [
-                "STAT_CODE", "STAT_NAME", "ITEM_CODE1", "ITEM_NAME1",
-                "ITEM_CODE2", "ITEM_NAME2", "ITEM_CODE3", "ITEM_NAME3",
-                "UNIT_NAME", "TIME", "DATA_VALUE",
-            ]:
-                tag = row.find(tag_name)
-                info_list.append(tag.text if tag else "")
-            result_list.append(info_list)
+    rows = _get_ecos_product(clean_key, clean_stat, "D", start_str, end_str)
+    if not rows:
+        return pd.DataFrame(columns=["NSI"]), f"{clean_stat} 조회 결과 없음"
 
-    if not result_list:
-        return pd.DataFrame(columns=["NSI"]), "조회 결과 없음"
+    result_list = []
+    for row in rows:
+        info_list = []
+        for tag_name in [
+            "STAT_CODE", "STAT_NAME", "ITEM_CODE1", "ITEM_NAME1",
+            "ITEM_CODE2", "ITEM_NAME2", "ITEM_CODE3", "ITEM_NAME3",
+            "UNIT_NAME", "TIME", "DATA_VALUE",
+        ]:
+            tag = row.find(tag_name)
+            info_list.append(tag.text if tag else "")
+        result_list.append(info_list)
 
     df = pd.DataFrame(
         result_list,
@@ -196,7 +200,7 @@ def _fetch_nsi_from_ecos(start_str: str, end_str: str, ecos_key: str) -> tuple[p
     df["값"] = pd.to_numeric(df["값"], errors="coerce")
     df = df.dropna(subset=["시점", "값"])
     if df.empty:
-        return pd.DataFrame(columns=["NSI"]), "유효 수치 없음"
+        return pd.DataFrame(columns=["NSI"]), f"{clean_stat} 유효 수치 없음"
 
     df["시점"] = df["시점"].dt.tz_localize(None)
     nsi_df = (
@@ -206,7 +210,7 @@ def _fetch_nsi_from_ecos(start_str: str, end_str: str, ecos_key: str) -> tuple[p
         .set_index("Date")
         .sort_index()
     )
-    return nsi_df, f"정상({len(nsi_df)}건)"
+    return nsi_df, f"정상({clean_stat}, {len(nsi_df)}건)"
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
@@ -558,11 +562,14 @@ def fetch_market_bottom_data(
     years: int = 5,
     api_key: str = DEFAULT_KOFIA_API_KEY,
     ecos_key: str = DEFAULT_ECOS_API_KEY,
+    ecos_stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
     naver_client_id: str = "",
     naver_client_secret: str = "",
     search_keyword: str = "주식",
+    refresh_nonce: int = 0,
 ) -> tuple[pd.DataFrame, str]:
     """시장 저점 지수 산출용 시계열 통합 수집"""
+    _ = refresh_nonce
     end_dt = datetime.today()
     start_dt = end_dt - timedelta(days=365 * (years + 1))
     start_str = start_dt.strftime("%Y%m%d")
@@ -636,8 +643,8 @@ def fetch_market_bottom_data(
     df["RECEIVABLE"] = df["RECEIVABLE_API"].ffill() if "RECEIVABLE_API" in df.columns else np.nan
     df["CREDIT_RATIO"] = df["CREDIT_RATIO"].ffill() if "CREDIT_RATIO" in df.columns else np.nan
 
-    # ⑤ 한은 ECOS 뉴스심리지수(521Y001) 병합
-    df_nsi, nsi_status = _fetch_nsi_from_ecos(start_str, end_str, ecos_key)
+    # ⑤ 한은 ECOS 뉴스심리지수 병합
+    df_nsi, nsi_status = _fetch_nsi_from_ecos(start_str, end_str, ecos_key, stat_cd=ecos_stat_cd)
     if not df_nsi.empty:
         combined_idx = df.index.union(df_nsi.index).sort_values()
         df = df.reindex(combined_idx)
@@ -705,7 +712,6 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
     res["SCORE_PBR"] = _low_is_bottom(res["PBR"])
     res["SCORE_VOL"] = _high_is_bottom(res["RVOL_20"])
     res["SCORE_NSI"] = _low_is_bottom(res["NSI"]) if "NSI" in res.columns else np.nan
-    # '주식' 검색량이 낮을수록 저점 근접 점수 높음
     res["SCORE_SEARCH"] = _low_is_bottom(res["SEARCH_RATIO"]) if "SEARCH_RATIO" in res.columns else np.nan
 
     rolling_credit_min = res["CREDIT"].rolling(window, min_periods=20).min()
@@ -736,11 +742,28 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
     return res
 
 
+def _trigger_refresh():
+    """캐시를 초기화하고 재조회 논스를 증가시켜 화면을 갱신"""
+    st.cache_data.clear()
+    st.session_state["market_refresh_nonce"] = st.session_state.get("market_refresh_nonce", 0) + 1
+    st.rerun()
+
+
 def render():
     """app.py에서 호출하는 메인 렌더링 함수"""
-    st.title(f"📊 {MENU_NAME} : 한국 증시 저점 신호 지수")
+    if "market_refresh_nonce" not in st.session_state:
+        st.session_state["market_refresh_nonce"] = 0
+
+    head_left, head_right = st.columns([6, 1])
+    with head_left:
+        st.title(f"📊 {MENU_NAME} : 한국 증시 저점 신호 지수")
+    with head_right:
+        st.write("")
+        if st.button("🔄 새로고침", key="top_refresh_btn", use_container_width=True):
+            _trigger_refresh()
+
     st.caption(
-        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 한은 뉴스심리지수(NSI), "
+        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 한은 뉴스심리지수(523Y001), "
         "네이버 데이터랩 '주식' 검색량을 결합해 시장의 저점 및 신용 과열 구간을 진단합니다."
     )
 
@@ -759,7 +782,7 @@ def render():
         with col4:
             buy_threshold = st.slider("강력 매수(저점) 기준선", min_value=65, max_value=90, value=78)
 
-        k1, k2 = st.columns(2)
+        k1, k2, k3 = st.columns(3)
         with k1:
             api_key_input = st.text_input(
                 "공공데이터포털 서비스 키 (금투협)",
@@ -768,9 +791,15 @@ def render():
             )
         with k2:
             ecos_key_input = st.text_input(
-                "한국은행 ECOS 인증키 (521Y001 뉴스심리지수)",
+                "한국은행 ECOS 인증키",
                 value=default_ecos_key,
                 type="password",
+            )
+        with k3:
+            ecos_stat_input = st.text_input(
+                "ECOS 뉴스심리지수 통계표 코드",
+                value=DEFAULT_ECOS_NSI_STAT_CD,
+                help="변경된 뉴스심리지수(실험적 통계) 기본 코드 523Y001을 사용합니다.",
             )
 
         n1, n2, n3 = st.columns(3)
@@ -793,19 +822,26 @@ def render():
                 help="기본값 '주식'. 통합검색어 트렌드 상대 지수(0~100)를 조회합니다.",
             )
 
+        if st.button("🔄 설정 적용 및 데이터 새로고침", key="panel_refresh_btn"):
+            _trigger_refresh()
+
     active_api_key = _get_data_go_kr_key(api_key_input)
     active_ecos_key = _get_ecos_api_key(ecos_key_input)
+    active_ecos_stat = (ecos_stat_input or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
     active_naver_id, active_naver_secret = _get_naver_datalab_credentials(naver_id_input, naver_secret_input)
     active_search_kw = (search_kw_input or "주식").strip() or "주식"
+    refresh_nonce = st.session_state["market_refresh_nonce"]
 
     with st.spinner("시장 지수, 자금 동향, 뉴스심리지수 및 네이버 데이터랩 검색량을 불러오는 중입니다..."):
         raw_df, data_source = fetch_market_bottom_data(
             years=5,
             api_key=active_api_key,
             ecos_key=active_ecos_key,
+            ecos_stat_cd=active_ecos_stat,
             naver_client_id=active_naver_id,
             naver_client_secret=active_naver_secret,
             search_keyword=active_search_kw,
+            refresh_nonce=refresh_nonce,
         )
         full_df = calculate_bottom_index(raw_df, window=norm_window)
 
