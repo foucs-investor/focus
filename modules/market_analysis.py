@@ -27,6 +27,7 @@ MENU_NAME = "시장분석"
 DEFAULT_KOFIA_API_KEY = "8e6163d2e4f4de6c5a77fd7cd7540b9a81b425621b2ba8808b97e9570242fb73"
 DEFAULT_ECOS_API_KEY = "V2U5JDCVDL40A0G5DSC3"
 ECOS_NSI_DATA_DICT = {"523Y001": "뉴스심리지수"}
+NAVER_DATALAB_SEARCH_URL = "https://openapi.naver.com/v1/datalab/search"
 
 HEADERS = {
     "User-Agent": (
@@ -65,6 +66,32 @@ def _get_ecos_api_key(override_key: str = "") -> str:
         pass
     env_key = os.getenv("BOK_ECOS_API_KEY", "").strip()
     return env_key if env_key else DEFAULT_ECOS_API_KEY
+
+
+def _get_naver_datalab_credentials(override_id: str = "", override_secret: str = "") -> tuple[str, str]:
+    """화면 입력 -> Secrets -> 환경변수 순으로 네이버 데이터랩 API 인증정보 조회"""
+    client_id = (override_id or "").strip()
+    client_secret = (override_secret or "").strip()
+
+    if not client_id:
+        try:
+            if "NAVER_CLIENT_ID" in st.secrets:
+                client_id = str(st.secrets["NAVER_CLIENT_ID"]).strip()
+        except Exception:
+            pass
+    if not client_id:
+        client_id = os.getenv("NAVER_CLIENT_ID", "").strip()
+
+    if not client_secret:
+        try:
+            if "NAVER_CLIENT_SECRET" in st.secrets:
+                client_secret = str(st.secrets["NAVER_CLIENT_SECRET"]).strip()
+        except Exception:
+            pass
+    if not client_secret:
+        client_secret = os.getenv("NAVER_CLIENT_SECRET", "").strip()
+
+    return client_id, client_secret
 
 
 def _parse_num(val) -> float:
@@ -180,6 +207,81 @@ def _fetch_nsi_from_ecos(start_str: str, end_str: str, ecos_key: str) -> tuple[p
         .sort_index()
     )
     return nsi_df, f"정상({len(nsi_df)}건)"
+
+
+@st.cache_data(ttl=3600 * 6, show_spinner=False)
+def _fetch_stock_search_trend_from_datalab(
+    start_dt: datetime,
+    end_dt: datetime,
+    client_id: str,
+    client_secret: str,
+    keyword: str = "주식",
+) -> tuple[pd.DataFrame, str]:
+    """
+    네이버 데이터랩 통합검색어 트렌드 API(POST /v1/datalab/search)로
+    주제어 '주식'의 일간 상대 검색량(ratio)을 조회합니다.
+    """
+    cid = (client_id or "").strip()
+    csec = (client_secret or "").strip()
+    kw = (keyword or "주식").strip() or "주식"
+
+    if not cid or not csec:
+        return pd.DataFrame(columns=["SEARCH_RATIO"]), "키 미입력"
+
+    headers = {
+        "X-Naver-Client-Id": cid,
+        "X-Naver-Client-Secret": csec,
+        "Content-Type": "application/json",
+    }
+
+    records = []
+    cur_start = max(start_dt, datetime(2016, 1, 1))
+    final_end = end_dt
+
+    while cur_start <= final_end:
+        cur_end = min(cur_start + timedelta(days=364), final_end)
+        payload = {
+            "startDate": cur_start.strftime("%Y-%m-%d"),
+            "endDate": cur_end.strftime("%Y-%m-%d"),
+            "timeUnit": "date",
+            "keywordGroups": [
+                {
+                    "groupName": kw,
+                    "keywords": [kw],
+                }
+            ],
+        }
+        try:
+            res = requests.post(NAVER_DATALAB_SEARCH_URL, headers=headers, json=payload, timeout=10)
+            if res.status_code != 200:
+                if not records:
+                    return pd.DataFrame(columns=["SEARCH_RATIO"]), f"HTTP {res.status_code}"
+                break
+            data = res.json()
+            results = data.get("results", [])
+            if results and isinstance(results, list):
+                for pt in results[0].get("data", []):
+                    dt = _parse_api_date(pt.get("period"))
+                    ratio_val = _parse_num(pt.get("ratio"))
+                    if dt and pd.notna(ratio_val):
+                        records.append({"Date": dt, "SEARCH_RATIO": ratio_val})
+        except Exception as exc:
+            if not records:
+                return pd.DataFrame(columns=["SEARCH_RATIO"]), f"오류({type(exc).__name__})"
+            break
+
+        cur_start = cur_end + timedelta(days=1)
+
+    if not records:
+        return pd.DataFrame(columns=["SEARCH_RATIO"]), "데이터 없음"
+
+    df_search = (
+        pd.DataFrame(records)
+        .drop_duplicates("Date")
+        .set_index("Date")
+        .sort_index()
+    )
+    return df_search, f"정상('{kw}', {len(df_search)}건)"
 
 
 def _build_kofia_url(endpoint_url: str, service_key: str, start_str: str, end_str: str, page_no: int = 1, num_rows: int = 1000) -> str:
@@ -456,6 +558,9 @@ def fetch_market_bottom_data(
     years: int = 5,
     api_key: str = DEFAULT_KOFIA_API_KEY,
     ecos_key: str = DEFAULT_ECOS_API_KEY,
+    naver_client_id: str = "",
+    naver_client_secret: str = "",
+    search_keyword: str = "주식",
 ) -> tuple[pd.DataFrame, str]:
     """시장 저점 지수 산출용 시계열 통합 수집"""
     end_dt = datetime.today()
@@ -544,6 +649,22 @@ def fetch_market_bottom_data(
         df["NSI"] = np.nan
         sources.append(f"한은 ECOS NSI({nsi_status})")
 
+    # ⑥ 네이버 데이터랩 검색어 트렌드('주식') 병합
+    df_search, search_status = _fetch_stock_search_trend_from_datalab(
+        start_dt,
+        end_dt,
+        naver_client_id,
+        naver_client_secret,
+        keyword=search_keyword,
+    )
+    if not df_search.empty:
+        df = df.join(df_search, how="left")
+        df["SEARCH_RATIO"] = df["SEARCH_RATIO"].ffill()
+        sources.append(f"네이버 데이터랩({search_status})")
+    else:
+        df["SEARCH_RATIO"] = np.nan
+        sources.append(f"네이버 데이터랩({search_status})")
+
     return df, " / ".join(sources) if sources else "기본"
 
 
@@ -554,12 +675,13 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
 
     if weights is None:
         weights = {
-            "TV_MA20": 0.18,
-            "DEPOSIT": 0.18,
-            "CREDIT": 0.22,
-            "RVOL_20": 0.14,
-            "PBR": 0.18,
-            "NSI": 0.10,
+            "TV_MA20": 0.16,
+            "DEPOSIT": 0.16,
+            "CREDIT": 0.20,
+            "RVOL_20": 0.13,
+            "PBR": 0.17,
+            "NSI": 0.08,
+            "SEARCH_RATIO": 0.10,
         }
 
     res = df.copy()
@@ -583,6 +705,8 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
     res["SCORE_PBR"] = _low_is_bottom(res["PBR"])
     res["SCORE_VOL"] = _high_is_bottom(res["RVOL_20"])
     res["SCORE_NSI"] = _low_is_bottom(res["NSI"]) if "NSI" in res.columns else np.nan
+    # '주식' 검색량이 낮을수록 저점 근접 점수 높음
+    res["SCORE_SEARCH"] = _low_is_bottom(res["SEARCH_RATIO"]) if "SEARCH_RATIO" in res.columns else np.nan
 
     rolling_credit_min = res["CREDIT"].rolling(window, min_periods=20).min()
     res["CREDIT_FROM_MIN_PCT"] = ((res["CREDIT"] - rolling_credit_min) / rolling_credit_min) * 100.0
@@ -594,6 +718,7 @@ def calculate_bottom_index(df: pd.DataFrame, window: int = 500, weights: dict = 
         "RVOL_20": "SCORE_VOL",
         "PBR": "SCORE_PBR",
         "NSI": "SCORE_NSI",
+        "SEARCH_RATIO": "SCORE_SEARCH",
     }
 
     weighted_sum = pd.Series(0.0, index=res.index)
@@ -615,12 +740,13 @@ def render():
     """app.py에서 호출하는 메인 렌더링 함수"""
     st.title(f"📊 {MENU_NAME} : 한국 증시 저점 신호 지수")
     st.caption(
-        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 한은 뉴스심리지수(NSI)를 결합해 "
-        "시장의 저점 및 신용 과열 구간을 진단합니다."
+        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 한은 뉴스심리지수(NSI), "
+        "네이버 데이터랩 '주식' 검색량을 결합해 시장의 저점 및 신용 과열 구간을 진단합니다."
     )
 
     default_kofia_key = _get_data_go_kr_key()
     default_ecos_key = _get_ecos_api_key()
+    default_naver_id, default_naver_secret = _get_naver_datalab_credentials()
 
     with st.expander("⚙️ 분석 기간, 기준선 및 API 키 설정", expanded=False):
         col1, col2, col3, col4 = st.columns(4)
@@ -645,17 +771,41 @@ def render():
                 "한국은행 ECOS 인증키 (521Y001 뉴스심리지수)",
                 value=default_ecos_key,
                 type="password",
-                help="ECOS 인증키를 입력하거나 기본 키로 조회합니다.",
+            )
+
+        n1, n2, n3 = st.columns(3)
+        with n1:
+            naver_id_input = st.text_input(
+                "네이버 데이터랩 Client ID",
+                value=default_naver_id,
+                type="password",
+            )
+        with n2:
+            naver_secret_input = st.text_input(
+                "네이버 데이터랩 Client Secret",
+                value=default_naver_secret,
+                type="password",
+            )
+        with n3:
+            search_kw_input = st.text_input(
+                "데이터랩 검색어 주제어",
+                value="주식",
+                help="기본값 '주식'. 통합검색어 트렌드 상대 지수(0~100)를 조회합니다.",
             )
 
     active_api_key = _get_data_go_kr_key(api_key_input)
     active_ecos_key = _get_ecos_api_key(ecos_key_input)
+    active_naver_id, active_naver_secret = _get_naver_datalab_credentials(naver_id_input, naver_secret_input)
+    active_search_kw = (search_kw_input or "주식").strip() or "주식"
 
-    with st.spinner("시장 지수, 자금 동향 및 뉴스심리지수 데이터를 불러오는 중입니다..."):
+    with st.spinner("시장 지수, 자금 동향, 뉴스심리지수 및 네이버 데이터랩 검색량을 불러오는 중입니다..."):
         raw_df, data_source = fetch_market_bottom_data(
             years=5,
             api_key=active_api_key,
             ecos_key=active_ecos_key,
+            naver_client_id=active_naver_id,
+            naver_client_secret=active_naver_secret,
+            search_keyword=active_search_kw,
         )
         full_df = calculate_bottom_index(raw_df, window=norm_window)
 
@@ -684,7 +834,7 @@ def render():
         )
 
     st.subheader(f"📌 현재 시장 저점 지수 진단 ({latest_date} 기준)")
-    m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
+    m1, m2, m3, m4, m5, m6, m7, m8 = st.columns(8)
 
     curr_score = float(latest["BOTTOM_INDEX"])
     diff_score = curr_score - float(prev["BOTTOM_INDEX"])
@@ -715,7 +865,8 @@ def render():
     m4.metric("③ 신용잔고 점수", _fmt_metric(latest["SCORE_CREDIT"], "{:.0f}", "점"), credit_delta_str, delta_color="off")
     m5.metric("④ 변동성 점수", _fmt_metric(latest["SCORE_VOL"], "{:.0f}", "점"), _fmt_metric(latest["RVOL_20"], "{:.1f}", "%"), delta_color="off")
     m6.metric("⑤ 뉴스심리 점수", _fmt_metric(latest["SCORE_NSI"], "{:.0f}", "점"), _fmt_metric(latest["NSI"], "{:.1f}", "pt"), delta_color="off")
-    m7.metric("⑩ PBR 점수", _fmt_metric(latest["SCORE_PBR"], "{:.0f}", "점"), _fmt_metric(latest["PBR"], "{:.2f}", "배"), delta_color="off")
+    m7.metric(f"⑥ {active_search_kw}검색 점수", _fmt_metric(latest["SCORE_SEARCH"], "{:.0f}", "점"), _fmt_metric(latest["SEARCH_RATIO"], "{:.1f}", "지수"), delta_color="off")
+    m8.metric("⑩ PBR 점수", _fmt_metric(latest["SCORE_PBR"], "{:.0f}", "점"), _fmt_metric(latest["PBR"], "{:.2f}", "배"), delta_color="off")
 
     fig = make_subplots(
         rows=2,
@@ -810,6 +961,7 @@ def render():
             ("SCORE_CREDIT", "③ 신용잔고 감소 점수"),
             ("SCORE_VOL", "④ 변동성 상승 점수"),
             ("SCORE_NSI", "⑤ 뉴스심리 비관 점수"),
+            ("SCORE_SEARCH", f"⑥ '{active_search_kw}' 검색량 감소 점수"),
             ("SCORE_PBR", "⑩ PBR 점수"),
         ]
         for col, label in sub_items:
@@ -827,7 +979,7 @@ def render():
 
     with tab3:
         display_cols = [
-            c for c in ["KOSPI", "KOSDAQ", "BOTTOM_INDEX", "DEPOSIT", "CREDIT", "RECEIVABLE", "CREDIT_FROM_MIN_PCT", "NSI", "PBR", "RVOL_20"]
+            c for c in ["KOSPI", "KOSDAQ", "BOTTOM_INDEX", "DEPOSIT", "CREDIT", "RECEIVABLE", "CREDIT_FROM_MIN_PCT", "NSI", "SEARCH_RATIO", "PBR", "RVOL_20"]
             if c in plot_df.columns and plot_df[c].notna().any()
         ]
         display_df = plot_df[display_cols].sort_index(ascending=False).head(30).copy()
@@ -841,6 +993,7 @@ def render():
             "RECEIVABLE": "위탁매매미수금(억)",
             "CREDIT_FROM_MIN_PCT": "신용바닥대비(%)",
             "NSI": "뉴스심리지수",
+            "SEARCH_RATIO": f"{active_search_kw}검색지수",
             "PBR": "코스피PBR",
             "RVOL_20": "변동성(%)",
         }
@@ -855,6 +1008,7 @@ def render():
             "위탁매매미수금(억)": "{:,.0f}",
             "신용바닥대비(%)": "{:+.1f}%",
             "뉴스심리지수": "{:.2f}",
+            f"{active_search_kw}검색지수": "{:.2f}",
             "코스피PBR": "{:.2f}",
             "변동성(%)": "{:.1f}",
         }
