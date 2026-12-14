@@ -959,6 +959,159 @@ def _render_seven_criteria_summary(latest: pd.Series, search_kw: str, curr_score
         )
 
 
+def _render_bottom_vs_index_tab(plot_df: pd.DataFrame, default_market: str, buy_threshold: float):
+    c_left, c_right, c_info = st.columns([2, 2, 3])
+    with c_left:
+        mode_options = ["KOSPI", "KOSDAQ", "KOSPI + KOSDAQ"]
+        default_idx = mode_options.index(default_market) if default_market in mode_options else 0
+        compare_mode = st.selectbox("비교 지수 선택", mode_options, index=default_idx, key="tab0_compare_mode")
+    with c_right:
+        sell_threshold = st.slider("과열/매도 경계선 (점 이하)", min_value=10, max_value=45, value=25, step=1, key="tab0_sell_threshold")
+    with c_info:
+        curr_val = float(plot_df["BOTTOM_INDEX"].iloc[-1])
+        if curr_val >= buy_threshold:
+            guide = f"🟢 **매수 우위 구간 ({curr_val:.1f}점 ≥ {buy_threshold}점):** 바닥/공포 신호 누적 구간"
+        elif curr_val <= sell_threshold:
+            guide = f"🔴 **매도/차익실현 경계 ({curr_val:.1f}점 ≤ {sell_threshold}점):** 유동성·심리 과열 주의"
+        else:
+            guide = f"⚪ **관망/추세 추종 구간 ({curr_val:.1f}점):** {sell_threshold}점~{buy_threshold}점 사이 중립 영역"
+        st.markdown("<div style='padding-top: 28px;'>" + guide + "</div>", unsafe_allow_html=True)
+
+    primary_col = "KOSDAQ" if compare_mode == "KOSDAQ" else "KOSPI"
+    if primary_col not in plot_df.columns or plot_df[primary_col].isna().all():
+        primary_col = "KOSPI" if "KOSPI" in plot_df.columns else "KOSDAQ"
+
+    fig_cmp = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.07,
+        row_heights=[0.56, 0.44],
+        subplot_titles=(
+            f"{compare_mode} 지수 추이 및 통합저점 지수 기반 매수·매도 시그널",
+            f"통합저점 지수 (0~100점) — 매수선 {buy_threshold}점 / 과열매도 경계선 {sell_threshold}점",
+        ),
+    )
+
+    if compare_mode in ("KOSPI", "KOSPI + KOSDAQ") and "KOSPI" in plot_df.columns and plot_df["KOSPI"].notna().any():
+        fig_cmp.add_trace(
+            go.Scatter(
+                x=plot_df.index,
+                y=plot_df["KOSPI"],
+                name="KOSPI",
+                line=dict(color="#38bdf8", width=2),
+            ),
+            row=1,
+            col=1,
+            secondary_y=False if compare_mode == "KOSPI + KOSDAQ" else None,
+        )
+
+    if compare_mode in ("KOSDAQ", "KOSPI + KOSDAQ") and "KOSDAQ" in plot_df.columns and plot_df["KOSDAQ"].notna().any():
+        use_sec = compare_mode == "KOSPI + KOSDAQ"
+        fig_cmp.add_trace(
+            go.Scatter(
+                x=plot_df.index,
+                y=plot_df["KOSDAQ"],
+                name="KOSDAQ",
+                line=dict(color="#a78bfa", width=1.9, dash="solid" if compare_mode == "KOSDAQ" else "dot"),
+            ),
+            row=1,
+            col=1,
+            secondary_y=True if use_sec else None,
+        )
+
+    buy_mask = plot_df["BOTTOM_INDEX"] >= buy_threshold
+    sell_mask = plot_df["BOTTOM_INDEX"] <= sell_threshold
+
+    if buy_mask.any():
+        buy_pts = plot_df[buy_mask]
+        fig_cmp.add_trace(
+            go.Scatter(
+                x=buy_pts.index,
+                y=buy_pts[primary_col],
+                mode="markers",
+                name=f"저점 매수 신호 (≥{buy_threshold}점)",
+                marker=dict(color="#22c55e", size=7, symbol="triangle-up"),
+            ),
+            row=1,
+            col=1,
+        )
+
+    if sell_mask.any():
+        sell_pts = plot_df[sell_mask]
+        fig_cmp.add_trace(
+            go.Scatter(
+                x=sell_pts.index,
+                y=sell_pts[primary_col],
+                mode="markers",
+                name=f"과열 매도 경계 (≤{sell_threshold}점)",
+                marker=dict(color="#ef4444", size=7, symbol="triangle-down"),
+            ),
+            row=1,
+            col=1,
+        )
+
+    fig_cmp.add_trace(
+        go.Scatter(
+            x=plot_df.index,
+            y=plot_df["BOTTOM_INDEX"],
+            name="통합저점 지수",
+            line=dict(color="#f59e0b", width=2),
+            fill="tozeroy",
+            fillcolor="rgba(245, 158, 11, 0.14)",
+        ),
+        row=2,
+        col=1,
+    )
+    fig_cmp.add_hline(
+        y=buy_threshold,
+        line_dash="dash",
+        line_color="#22c55e",
+        annotation_text=f"저점 매수선 ({buy_threshold}점)",
+        row=2,
+        col=1,
+    )
+    fig_cmp.add_hline(
+        y=sell_threshold,
+        line_dash="dot",
+        line_color="#ef4444",
+        annotation_text=f"과열 매도경계선 ({sell_threshold}점)",
+        row=2,
+        col=1,
+    )
+
+    fig_cmp.update_layout(
+        height=620,
+        template="plotly_dark",
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        margin=dict(l=20, r=20, t=55, b=20),
+    )
+    fig_cmp.update_yaxes(title_text=f"{primary_col} 지수 (pt)", row=1, col=1)
+    fig_cmp.update_yaxes(title_text="통합저점 지수 (0~100점)", range=[0, 105], row=2, col=1)
+    st.plotly_chart(fig_cmp, use_container_width=True)
+
+    s1, s2, s3 = st.columns(3)
+    buy_days = int(buy_mask.sum())
+    sell_days = int(sell_mask.sum())
+    last_buy_str = plot_df.index[buy_mask].max().strftime("%Y-%m-%d") if buy_mask.any() else "해당 기간 없음"
+    last_sell_str = plot_df.index[sell_mask].max().strftime("%Y-%m-%d") if sell_mask.any() else "해당 기간 없음"
+
+    s1.metric("선택 기간 저점 매수 신호일", f"{buy_days}일", f"최근 발생: {last_buy_str}", delta_color="off")
+    s2.metric("선택 기간 과열 매도경계일", f"{sell_days}일", f"최근 발생: {last_sell_str}", delta_color="off")
+    s3.metric(
+        f"현재 {primary_col} / 저점지수",
+        f"{plot_df[primary_col].iloc[-1]:,.2f} pt",
+        f"저점지수 {plot_df['BOTTOM_INDEX'].iloc[-1]:.1f}점",
+        delta_color="off",
+    )
+
+    st.caption(
+        "💡 활용 팁: 통합저점 지수가 높을수록(≥매수선) 공포·자금위축·저평가에 따른 분할매수 관점, "
+        "낮을수록(≤과열매도경계선) 유동성·신용·관심 과열에 따른 비중축소·차익실현 점검 관점으로 함께 보세요."
+    )
+
+
 def render():
     if "market_refresh_nonce" not in st.session_state:
         st.session_state["market_refresh_nonce"] = 0
@@ -1121,7 +1274,15 @@ def render():
     fig.update_yaxes(title_text="저점 점수 (0~100)", range=[0, 105], row=2, col=1)
     st.plotly_chart(fig, use_container_width=True)
 
-    tab1, tab2, tab3 = st.tabs(["💰 신용잔고·예탁금 vs 지수", "📈 개별 신호 점수 추이", "📋 최근 일별 데이터 테이블"])
+    tab_cmp, tab1, tab2, tab3 = st.tabs([
+        "🎯 저점지수 vs 지수(매수·매도)",
+        "💰 신용잔고·예탁금 vs 지수",
+        "📈 개별 신호 점수 추이",
+        "📋 최근 일별 데이터 테이블",
+    ])
+
+    with tab_cmp:
+        _render_bottom_vs_index_tab(plot_df, target_market, buy_threshold)
 
     with tab1:
         fig_money = make_subplots(specs=[[{"secondary_y": True}]])
