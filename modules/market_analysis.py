@@ -960,28 +960,45 @@ def _render_seven_criteria_summary(latest: pd.Series, search_kw: str, curr_score
         )
 
 
-def _find_recent_crossovers(df: pd.DataFrame, lhs: pd.Series, rhs: pd.Series | float, direction: str = "up") -> pd.Timestamp | None:
-    """lhs가 rhs를 상향('up') 또는 하향('down') 돌파한 가장 최근 날짜 반환"""
-    if isinstance(rhs, (int, float)):
-        rhs_s = pd.Series(float(rhs), index=lhs.index)
-    else:
-        rhs_s = rhs
-
-    valid = lhs.notna() & rhs_s.notna()
+def _detect_recent_ma_breakouts(
+    price_full: pd.Series,
+    ma_full: pd.Series,
+    vol_full: pd.Series,
+    plot_index: pd.Index,
+    vol_avg_window: int = 20,
+    vol_mult_min: float = 2.0,
+) -> list[dict]:
+    """
+    13_rs.py 스타일 최근 돌파 탐지:
+    직전 봉 종가가 이평선 아래(<)였다가 현재 봉 종가가 이평선 위로(>=) 상향 돌파하며,
+    직전 N일(기본 20일) 평균 거래량/거래대금 대비 배수를 산출(기본 2.0배 이상 강조).
+    """
+    valid = price_full.notna() & ma_full.notna()
     if valid.sum() < 2:
-        return None
+        return []
 
-    l_v = lhs[valid]
-    r_v = rhs_s[valid]
-    prev_l, prev_r = l_v.shift(1), r_v.shift(1)
+    p = price_full[valid]
+    m = ma_full[valid]
+    v = vol_full.reindex(p.index)
+    v_avg20 = v.shift(1).rolling(vol_avg_window, min_periods=5).mean()
 
-    if direction == "up":
-        crossed = (prev_l < prev_r) & (l_v >= r_v)
-    else:
-        crossed = (prev_l > prev_r) & (l_v <= r_v)
+    prev_p, prev_m = p.shift(1), m.shift(1)
+    cross_mask = (prev_p < prev_m) & (p >= m)
+    hit_dates = [dt for dt in p.index[cross_mask] if dt in plot_index]
 
-    hit_dates = l_v.index[crossed]
-    return hit_dates[-1] if len(hit_dates) > 0 else None
+    events: list[dict] = []
+    for dt in hit_dates:
+        vol_ratio = np.nan
+        if pd.notna(v.loc[dt]) and pd.notna(v_avg20.loc[dt]) and v_avg20.loc[dt] > 0:
+            vol_ratio = float(v.loc[dt] / v_avg20.loc[dt])
+        events.append({
+            "date": dt,
+            "price": float(p.loc[dt]),
+            "ma": float(m.loc[dt]),
+            "vol_ratio": vol_ratio,
+            "strong_vol": bool(pd.notna(vol_ratio) and vol_ratio >= vol_mult_min),
+        })
+    return events
 
 
 def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, default_market: str, buy_threshold: float):
@@ -1003,7 +1020,6 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
     if target_idx not in full_df.columns or full_df[target_idx].isna().all():
         target_idx = "KOSPI"
 
-    # 전체 시계열 기준으로 50일/200일 이평선 계산 후 plot_df 구간에 슬라이싱
     idx_full = pd.to_numeric(full_df[target_idx], errors="coerce")
     ma50_full = idx_full.rolling(50, min_periods=20).mean()
     ma200_full = idx_full.rolling(200, min_periods=60).mean()
@@ -1014,12 +1030,43 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
     bottom_plot = pd.to_numeric(plot_df["BOTTOM_INDEX"], errors="coerce")
 
     vol_col = "KOSPI_TV" if target_idx == "KOSPI" else "KOSDAQ_TV"
-    vol_series = pd.to_numeric(plot_df[vol_col], errors="coerce") if vol_col in plot_df.columns else pd.Series(np.nan, index=plot_df.index)
-    if vol_series.isna().all() and "KOSPI_TV" in plot_df.columns:
-        vol_series = pd.to_numeric(plot_df["KOSPI_TV"], errors="coerce")
-        vol_label = "거래대금 (원, KOSPI)"
+    vol_full = pd.to_numeric(full_df[vol_col], errors="coerce") if vol_col in full_df.columns else pd.Series(np.nan, index=full_df.index)
+    if vol_full.isna().all() and "KOSPI_TV" in full_df.columns:
+        vol_full = pd.to_numeric(full_df["KOSPI_TV"], errors="coerce")
+        vol_label = "거래대금 (조원, KOSPI)"
     else:
-        vol_label = f"거래대금 (원, {target_idx})"
+        vol_label = f"거래대금 (조원, {target_idx})"
+    vol_plot = vol_full.reindex(plot_df.index)
+
+    # 최근 돌파 탐지 (50일선 / 200일선 상향 돌파 + 직전 20일 평균 대비 거래량/거래대금 배수)
+    breakouts_50 = _detect_recent_ma_breakouts(idx_full, ma50_full, vol_full, plot_df.index, vol_avg_window=20, vol_mult_min=2.0)
+    breakouts_200 = _detect_recent_ma_breakouts(idx_full, ma200_full, vol_full, plot_df.index, vol_avg_window=20, vol_mult_min=2.0)
+
+    latest_50 = breakouts_50[-1] if breakouts_50 else None
+    latest_200 = breakouts_200[-1] if breakouts_200 else None
+
+    # 상단 돌파 배지 요약
+    b1, b2 = st.columns(2)
+    with b1:
+        if latest_50:
+            r50 = f"{latest_50['vol_ratio']:.2f}배" if pd.notna(latest_50["vol_ratio"]) else "N/A"
+            tag50 = "🔥 2.0배↑ 거래급증 돌파" if latest_50["strong_vol"] else "▲ 상향 돌파"
+            st.info(
+                f"**{tag50} · {target_idx} 50일선** — 돌파 일자: `{latest_50['date'].strftime('%Y-%m-%d')}` | "
+                f"지수 `{latest_50['price']:,.2f}pt` | 직전 20일 평균 대비 거래량/대금 `{r50}`"
+            )
+        else:
+            st.caption(f"조회 기간 내 {target_idx} 50일선 상향 돌파 이력이 없습니다.")
+    with b2:
+        if latest_200:
+            r200 = f"{latest_200['vol_ratio']:.2f}배" if pd.notna(latest_200["vol_ratio"]) else "N/A"
+            tag200 = "🔥 2.0배↑ 거래급증 돌파" if latest_200["strong_vol"] else "▲ 상향 돌파"
+            st.info(
+                f"**{tag200} · {target_idx} 200일선** — 돌파 일자: `{latest_200['date'].strftime('%Y-%m-%d')}` | "
+                f"지수 `{latest_200['price']:,.2f}pt` | 직전 20일 평균 대비 거래량/대금 `{r200}`"
+            )
+        else:
+            st.caption(f"조회 기간 내 {target_idx} 200일선 상향 돌파 이력이 없습니다.")
 
     fig_cmp = make_subplots(
         rows=2,
@@ -1069,6 +1116,53 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
         secondary_y=False,
     )
 
+    # 최근 돌파 삼각형 마커(▲) 및 수직 점선 가이드
+    if breakouts_50:
+        fig_cmp.add_trace(
+            go.Scatter(
+                x=[ev["date"] for ev in breakouts_50],
+                y=[ev["price"] for ev in breakouts_50],
+                mode="markers",
+                name="50일선 상향돌파 (▲)",
+                marker=dict(color="#facc15", size=9, symbol="triangle-up", line=dict(color="#111827", width=1)),
+                text=[
+                    f"50일선 돌파 ({ev['date'].strftime('%Y-%m-%d')}) | 거래배수: {ev['vol_ratio']:.2f}배"
+                    if pd.notna(ev["vol_ratio"])
+                    else f"50일선 돌파 ({ev['date'].strftime('%Y-%m-%d')})"
+                    for ev in breakouts_50
+                ],
+                hoverinfo="text+y",
+            ),
+            row=1,
+            col=1,
+            secondary_y=False,
+        )
+        for ev in breakouts_50[-3:]:
+            fig_cmp.add_vline(x=ev["date"], line_dash="dot", line_color="rgba(250, 204, 21, 0.45)", line_width=1)
+
+    if breakouts_200:
+        fig_cmp.add_trace(
+            go.Scatter(
+                x=[ev["date"] for ev in breakouts_200],
+                y=[ev["price"] for ev in breakouts_200],
+                mode="markers",
+                name="200일선 상향돌파 (▲)",
+                marker=dict(color="#22c55e", size=11, symbol="triangle-up", line=dict(color="#111827", width=1)),
+                text=[
+                    f"200일선 돌파 ({ev['date'].strftime('%Y-%m-%d')}) | 거래배수: {ev['vol_ratio']:.2f}배"
+                    if pd.notna(ev["vol_ratio"])
+                    else f"200일선 돌파 ({ev['date'].strftime('%Y-%m-%d')})"
+                    for ev in breakouts_200
+                ],
+                hoverinfo="text+y",
+            ),
+            row=1,
+            col=1,
+            secondary_y=False,
+        )
+        for ev in breakouts_200[-3:]:
+            fig_cmp.add_vline(x=ev["date"], line_dash="dot", line_color="rgba(34, 197, 94, 0.55)", line_width=1.2)
+
     # 보조축(row=1, secondary_y=True): 통합저점 지수 (역축: 0~100점 반전)
     fig_cmp.add_trace(
         go.Scatter(
@@ -1082,9 +1176,9 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
         secondary_y=True,
     )
 
-    # 하단 패널(row=2): 거래량/거래대금
-    if vol_series.notna().any():
-        vol_tril = vol_series / 1e12
+    # 하단 패널(row=2): 거래대금/거래량
+    if vol_plot.notna().any():
+        vol_tril = vol_plot / 1e12
         bar_colors = np.where(idx_plot.diff().fillna(0) >= 0, "rgba(239, 68, 68, 0.65)", "rgba(59, 130, 246, 0.65)")
         fig_cmp.add_trace(
             go.Bar(
@@ -1117,39 +1211,28 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
     fig_cmp.update_yaxes(title_text="거래대금 (조원)", row=2, col=1)
     st.plotly_chart(fig_cmp, use_container_width=True)
 
-    # 최근 돌파 지점 요약
-    st.markdown("#### 🔎 최근 주요 돌파 지점")
-    cross_specs = [
-        ("저점 매수선 상향 돌파", _find_recent_crossovers(plot_df, bottom_plot, buy_threshold, "up"), f"저점지수 ≥ {buy_threshold}점"),
-        ("과열 매도선 하향 돌파", _find_recent_crossovers(plot_df, bottom_plot, sell_threshold, "down"), f"저점지수 ≤ {sell_threshold}점"),
-        (f"{target_idx} 50일선 상향 돌파", _find_recent_crossovers(plot_df, idx_plot, ma50_plot, "up"), "지수 ≥ 50일선"),
-        (f"{target_idx} 50일선 하향 돌파", _find_recent_crossovers(plot_df, idx_plot, ma50_plot, "down"), "지수 ≤ 50일선"),
-        (f"{target_idx} 200일선 상향 돌파", _find_recent_crossovers(plot_df, idx_plot, ma200_plot, "up"), "지수 ≥ 200일선"),
-        (f"{target_idx} 200일선 하향 돌파", _find_recent_crossovers(plot_df, idx_plot, ma200_plot, "down"), "지수 ≤ 200일선"),
-    ]
-
-    breakout_rows = []
-    for label, dt_hit, cond_txt in cross_specs:
-        if dt_hit is not None and dt_hit in plot_df.index:
-            hit_idx_val = idx_plot.loc[dt_hit]
-            hit_bot_val = bottom_plot.loc[dt_hit]
-            breakout_rows.append({
-                "돌파 구분": label,
-                "돌파 기준": cond_txt,
-                "최근 돌파 일자": dt_hit.strftime("%Y-%m-%d"),
-                f"당시 {target_idx}": f"{hit_idx_val:,.2f} pt" if pd.notna(hit_idx_val) else "-",
-                "당시 통합저점지수": f"{hit_bot_val:.1f} 점" if pd.notna(hit_bot_val) else "-",
-            })
-        else:
-            breakout_rows.append({
-                "돌파 구분": label,
-                "돌파 기준": cond_txt,
-                "최근 돌파 일자": "조회 기간 내 없음",
-                f"당시 {target_idx}": "-",
-                "당시 통합저점지수": "-",
+    # 최근 돌파 이력 표 (최신순)
+    st.markdown("#### 🔎 최근 이평선 상향 돌파 이력 (20일 평균 대비 거래량/대금 배수)")
+    combined_rows = []
+    for ma_name, ev_list in [(f"{target_idx} 50일선", breakouts_50), (f"{target_idx} 200일선", breakouts_200)]:
+        for ev in ev_list:
+            dt = ev["date"]
+            bot_v = bottom_plot.loc[dt] if dt in bottom_plot.index else np.nan
+            combined_rows.append({
+                "돌파 일자": dt.strftime("%Y-%m-%d"),
+                "기준선": ma_name,
+                "돌파 지수": f"{ev['price']:,.2f} pt",
+                "이평선 값": f"{ev['ma']:,.2f} pt",
+                "20일 평균 대비": f"{ev['vol_ratio']:.2f}배" if pd.notna(ev["vol_ratio"]) else "N/A",
+                "강도": "🔥 2.0배↑ 급증" if ev["strong_vol"] else "▲ 일반 돌파",
+                "당시 통합저점지수": f"{bot_v:.1f} 점" if pd.notna(bot_v) else "-",
             })
 
-    st.dataframe(pd.DataFrame(breakout_rows), use_container_width=True, hide_index=True)
+    if combined_rows:
+        combined_rows.sort(key=lambda r: r["돌파 일자"], reverse=True)
+        st.dataframe(pd.DataFrame(combined_rows[:12]), use_container_width=True, hide_index=True)
+    else:
+        st.caption("선택한 조회 기간 내 50일선·200일선 상향 돌파가 발생하지 않았습니다.")
 
 
 def render():
