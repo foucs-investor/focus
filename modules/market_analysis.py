@@ -27,9 +27,9 @@ except Exception:
 MENU_NAME = "시장분석"
 DEFAULT_KOFIA_API_KEY = "8e6163d2e4f4de6c5a77fd7cd7540b9a81b425621b2ba8808b97e9570242fb73"
 DEFAULT_ECOS_API_KEY = "V2U5JDCVDL40A0G5DSC3"
-DEFAULT_ECOS_NSI_STAT_CD = "523Y001"
-DEFAULT_ECOS_NSI_ITEM_CD = ""
-FALLBACK_ECOS_NSI_CODES = ["523Y001", "522Y001", "521Y001"]
+DEFAULT_ECOS_NSI_STAT_CD = "AUTO"
+DEFAULT_ECOS_NSI_ITEM_CD = "A001"
+FALLBACK_ECOS_NSI_CODES = ["523Y001", "522Y001", "521Y001", "524Y001", "525Y001", "901Y009"]
 DEFAULT_NAVER_CLIENT_ID = "b0IWGOne3WaxxRJD4tV_"
 DEFAULT_NAVER_CLIENT_SECRET = "YOyQkfImmL"
 NAVER_DATALAB_SEARCH_URL = "https://openapi.naver.com/v1/datalab/search"
@@ -166,6 +166,52 @@ def _build_retry_session() -> requests.Session:
     return session
 
 
+@st.cache_data(ttl=3600 * 12, show_spinner=False)
+def _discover_ecos_nsi_stat_codes(api_key: str) -> list[str]:
+    """ECOS StatisticTableList API에서 '뉴스심리지수' 통계표 코드를 자동 탐색"""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return []
+
+    discovered: list[str] = []
+    session = _build_retry_session()
+    start_idx = 1
+    page_size = 1000
+
+    for _ in range(5):
+        end_idx = start_idx + page_size - 1
+        url = f"https://ecos.bok.or.kr/api/StatisticTableList/{clean_key}/json/kr/{start_idx}/{end_idx}/"
+        try:
+            res = session.get(url, timeout=10)
+            res.raise_for_status()
+            payload = res.json()
+            block = payload.get("StatisticTableList", {})
+            rows = block.get("row", [])
+            if isinstance(rows, dict):
+                rows = [rows]
+            if not isinstance(rows, list) or not rows:
+                break
+
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                stat_name = str(r.get("STAT_NAME", ""))
+                stat_code = str(r.get("STAT_CODE", "")).strip()
+                srch_yn = str(r.get("SRCH_YN", "Y")).strip().upper()
+                if "뉴스심리" in stat_name and stat_code and srch_yn != "N":
+                    if stat_code not in discovered:
+                        discovered.append(stat_code)
+
+            total_cnt = int(block.get("list_total_count", len(rows)))
+            if end_idx >= total_cnt or len(rows) < page_size:
+                break
+            start_idx += page_size
+        except Exception:
+            break
+
+    return discovered
+
+
 def fetch_ecos_nsi_series(
     api_key: str,
     stat_code: str,
@@ -174,39 +220,72 @@ def fetch_ecos_nsi_series(
     end_date: str,
     item_code1: str = "",
 ) -> pd.DataFrame:
-    """ECOS StatisticSearch JSON API 호출 후 TIME, DATA_VALUE DataFrame 반환"""
+    """ECOS StatisticSearch JSON API 전체 페이징 호출 후 TIME, DATA_VALUE DataFrame 반환"""
     clean_key = (api_key or "").strip()
     clean_stat = (stat_code or "").strip()
     clean_item = (item_code1 or "").strip()
     if not clean_key or not clean_stat:
         return pd.DataFrame(columns=["TIME", "DATA_VALUE"])
 
-    base = (
-        f"https://ecos.bok.or.kr/api/StatisticSearch/"
-        f"{clean_key}/json/kr/1/1000/{clean_stat}/{period}/{start_date}/{end_date}"
-    )
-    url = f"{base}/{clean_item}" if clean_item else base
-
     session = _build_retry_session()
-    try:
-        res = session.get(url, timeout=8)
-        res.raise_for_status()
-        payload = res.json()
-        rows = payload.get("StatisticSearch", {}).get("row", [])
-        if isinstance(rows, dict):
-            rows = [rows]
-        if not isinstance(rows, list) or not rows:
-            return pd.DataFrame(columns=["TIME", "DATA_VALUE"])
+    all_rows: list[dict] = []
+    start_idx = 1
+    page_size = 1000
 
-        df = pd.DataFrame(rows)
-        if "TIME" not in df.columns or "DATA_VALUE" not in df.columns:
-            return pd.DataFrame(columns=["TIME", "DATA_VALUE"])
+    for _ in range(15):
+        end_idx = start_idx + page_size - 1
+        base = (
+            f"https://ecos.bok.or.kr/api/StatisticSearch/"
+            f"{clean_key}/json/kr/{start_idx}/{end_idx}/{clean_stat}/{period}/{start_date}/{end_date}"
+        )
+        url = f"{base}/{clean_item}" if clean_item else base
 
-        df["DATA_VALUE"] = pd.to_numeric(df["DATA_VALUE"], errors="coerce")
-        df = df.dropna(subset=["TIME", "DATA_VALUE"])
-        return df[["TIME", "DATA_VALUE"]]
-    except Exception:
+        try:
+            res = session.get(url, timeout=10)
+            res.raise_for_status()
+            payload = res.json()
+            if "RESULT" in payload and not payload.get("StatisticSearch"):
+                break
+            block = payload.get("StatisticSearch", {})
+            rows = block.get("row", [])
+            if isinstance(rows, dict):
+                rows = [rows]
+            if not isinstance(rows, list) or not rows:
+                break
+
+            all_rows.extend([r for r in rows if isinstance(r, dict)])
+            total_cnt = int(block.get("list_total_count", len(all_rows)))
+            if end_idx >= total_cnt or len(rows) < page_size:
+                break
+            start_idx += page_size
+        except Exception:
+            break
+
+    if not all_rows:
         return pd.DataFrame(columns=["TIME", "DATA_VALUE"])
+
+    df = pd.DataFrame(all_rows)
+    if "TIME" not in df.columns or "DATA_VALUE" not in df.columns:
+        return pd.DataFrame(columns=["TIME", "DATA_VALUE"])
+
+    if "ITEM_CODE1" in df.columns and not clean_item:
+        nsi_rows = df[df["ITEM_CODE1"].astype(str).str.strip() == "A001"]
+        if not nsi_rows.empty:
+            df = nsi_rows
+
+    df["DATA_VALUE"] = pd.to_numeric(df["DATA_VALUE"], errors="coerce")
+    df = df.dropna(subset=["TIME", "DATA_VALUE"])
+    return df[["TIME", "DATA_VALUE"]]
+
+
+def _build_item_candidates(item_cd: str) -> list[str]:
+    raw = (item_cd or "").strip()
+    candidates = [raw, DEFAULT_ECOS_NSI_ITEM_CD, ""]
+    deduped: list[str] = []
+    for c in candidates:
+        if c not in deduped:
+            deduped.append(c)
+    return deduped
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
@@ -221,36 +300,49 @@ def _fetch_nsi_from_ecos(
 ) -> tuple[pd.DataFrame, str]:
     _ = refresh_nonce
     clean_key = (ecos_key or "").strip()
-    primary_stat = (stat_cd or DEFAULT_ECOS_NSI_STAT_CD).strip() or DEFAULT_ECOS_NSI_STAT_CD
-    clean_item = (item_cd or "").strip()
+    raw_stat = (stat_cd or "").strip()
 
     s_dt = _parse_api_date(start_str) or (datetime.today() - timedelta(days=365 * 3))
     e_dt = _parse_api_date(end_str) or datetime.today()
 
-    candidate_stats = [primary_stat] + [c for c in FALLBACK_ECOS_NSI_CODES if c != primary_stat]
+    auto_codes = _discover_ecos_nsi_stat_codes(clean_key) if clean_key else []
+    candidate_stats: list[str] = []
+    if raw_stat and raw_stat.upper() != "AUTO":
+        candidate_stats.append(raw_stat)
+    for code in [*auto_codes, *FALLBACK_ECOS_NSI_CODES]:
+        if code and code not in candidate_stats:
+            candidate_stats.append(code)
+
+    item_candidates = _build_item_candidates(item_cd)
     periods = ["D", "W", "M"]
 
     if clean_key:
         for st_code in candidate_stats:
-            for per in periods:
-                raw_df = fetch_ecos_nsi_series(
-                    api_key=clean_key,
-                    stat_code=st_code,
-                    period=per,
-                    start_date=s_dt.strftime("%Y%m%d"),
-                    end_date=e_dt.strftime("%Y%m%d"),
-                    item_code1=clean_item,
-                )
-                if raw_df.empty:
-                    continue
-                parsed = pd.DataFrame({
-                    "Date": raw_df["TIME"].apply(_parse_api_date),
-                    "NSI": pd.to_numeric(raw_df["DATA_VALUE"], errors="coerce"),
-                }).dropna(subset=["Date", "NSI"])
-                if not parsed.empty:
-                    nsi_df = parsed.drop_duplicates("Date").set_index("Date").sort_index()
-                    item_tag = f":{clean_item}" if clean_item else ""
-                    return nsi_df, f"정상({st_code}{item_tag}/{per}, {len(nsi_df)}건)"
+            for item_cand in item_candidates:
+                for per in periods:
+                    raw_df = fetch_ecos_nsi_series(
+                        api_key=clean_key,
+                        stat_code=st_code,
+                        period=per,
+                        start_date=s_dt.strftime("%Y%m%d"),
+                        end_date=e_dt.strftime("%Y%m%d"),
+                        item_code1=item_cand,
+                    )
+                    if raw_df.empty:
+                        continue
+                    parsed = pd.DataFrame({
+                        "Date": raw_df["TIME"].apply(_parse_api_date),
+                        "NSI": pd.to_numeric(raw_df["DATA_VALUE"], errors="coerce"),
+                    }).dropna(subset=["Date", "NSI"])
+                    parsed = parsed.drop_duplicates("Date").set_index("Date").sort_index()
+                    if len(parsed) >= 2:
+                        latest_dt_str = parsed.index.max().strftime("%Y-%m-%d")
+                        latest_val = float(parsed["NSI"].iloc[-1])
+                        item_tag = f":{item_cand}" if item_cand else ":ALL"
+                        return (
+                            parsed,
+                            f"정상({st_code}{item_tag}/{per}, {len(parsed)}건, 최신 {latest_dt_str}={latest_val:.2f})",
+                        )
 
     if base_df is not None and not base_df.empty:
         idx = pd.to_datetime(base_df.index)
@@ -689,14 +781,10 @@ def fetch_market_bottom_data(
         stat_cd=ecos_stat_cd,
         item_cd=ecos_item_cd,
         refresh_nonce=refresh_nonce,
-        base_df=df,
+        base_df=None,
     )
     if not df_nsi.empty:
-        combined_idx = df.index.union(df_nsi.index).sort_values()
-        df = df.reindex(combined_idx)
-        df = df.join(df_nsi, how="left")
-        df["NSI"] = df["NSI"].ffill().bfill()
-        df = df.loc[df["KOSPI"].notna() | df["KOSDAQ"].notna()]
+        df["NSI"] = df_nsi["NSI"].reindex(df.index).ffill(limit=5)
         sources.append(f"뉴스심리({nsi_status})")
     else:
         df["NSI"] = np.nan
@@ -884,7 +972,7 @@ def render():
             _trigger_refresh()
 
     st.caption(
-        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 뉴스심리지수(ECOS 및 대용치), "
+        "고객예탁금, 신용융자 잔고, 거래대금, 변동성, PBR, 뉴스심리지수(ECOS), "
         "네이버 데이터랩 '주식' 검색량을 결합해 시장의 저점 및 신용 과열 구간을 진단합니다."
     )
 
@@ -909,9 +997,9 @@ def render():
         with k2:
             ecos_key_input = st.text_input("한국은행 ECOS 인증키", value=default_ecos_key, type="password")
         with k3:
-            ecos_stat_input = st.text_input("ECOS 뉴스심리지수 통계표 코드", value=DEFAULT_ECOS_NSI_STAT_CD)
+            ecos_stat_input = st.text_input("ECOS 뉴스심리지수 통계표 코드 (AUTO=자동탐색)", value=DEFAULT_ECOS_NSI_STAT_CD)
         with k4:
-            ecos_item_input = st.text_input("ECOS 항목코드(선택)", value=DEFAULT_ECOS_NSI_ITEM_CD)
+            ecos_item_input = st.text_input("ECOS 항목코드", value=DEFAULT_ECOS_NSI_ITEM_CD)
 
         n1, n2, n3 = st.columns(3)
         with n1:
@@ -1009,7 +1097,7 @@ def render():
     m3.metric("② 거래대금 점수", _fmt_metric(latest["SCORE_TV"], "{:.0f}", "점"), _fmt_metric(latest["TV_MA20"] / 1e12 if pd.notna(latest["TV_MA20"]) else np.nan, "{:.1f}", "조(20일)"), delta_color="off")
     m4.metric("③ 신용잔고 점수", _fmt_metric(latest["SCORE_CREDIT"], "{:.0f}", "점"), credit_delta_str, delta_color="off")
     m5.metric("④ 변동성 점수", _fmt_metric(latest["SCORE_VOL"], "{:.0f}", "점"), _fmt_metric(latest["RVOL_20"], "{:.1f}", "%"), delta_color="off")
-    m6.metric("⑤ 뉴스심리 점수", nsi_score_display, _fmt_metric(latest_nsi_val, "{:.1f}", "pt"), delta_color="off")
+    m6.metric("⑤ 뉴스심리 점수", nsi_score_display, _fmt_metric(latest_nsi_val, "{:.2f}", "pt"), delta_color="off")
     m7.metric(f"⑥ {active_search_kw}검색 점수", _fmt_metric(latest["SCORE_SEARCH"], "{:.0f}", "점"), _fmt_metric(latest["SEARCH_RATIO"], "{:.1f}", "지수"), delta_color="off")
     m8.metric("⑩ PBR 점수", _fmt_metric(latest["SCORE_PBR"], "{:.0f}", "점"), _fmt_metric(latest["PBR"], "{:.2f}", "배"), delta_color="off")
 
