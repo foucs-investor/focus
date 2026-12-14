@@ -662,6 +662,365 @@ def _write_single_rank_sheet(
         ws.column_dimensions[col_letter].width = col_widths.get(c_idx, 11)
 
 
+def _write_sector_stats_sheet(
+    ws,
+    sheet_dfs_by_label: dict[str, pd.DataFrame],
+    mode: str,
+    sort_metric: str,
+    display_limit: int,
+) -> None:
+    """
+    금융투자 ~ 합계 시트 각각의 실제 출력 자료를 바탕으로
+    업종별 종목 수·비중 매트릭스 및 시트별 TOP 5 업종 요약을 '통계' 시트에 기록합니다.
+    """
+    counts_by_sheet: dict[str, pd.Series] = {}
+    totals_by_sheet: dict[str, int] = {}
+    all_sectors: set[str] = set()
+
+    for label in SHEET_ORDER_ALL:
+        s_df = sheet_dfs_by_label.get(label)
+        if s_df is None or s_df.empty or ("종목 기본정보", "업종") not in s_df.columns:
+            counts_by_sheet[label] = pd.Series(dtype=int)
+            totals_by_sheet[label] = 0
+            continue
+        sec_s = s_df[("종목 기본정보", "업종")].astype(str).str.strip().replace("", "미분류")
+        vc = sec_s.value_counts()
+        counts_by_sheet[label] = vc
+        totals_by_sheet[label] = int(len(s_df))
+        all_sectors.update(vc.index.tolist())
+
+    if not all_sectors:
+        ws.cell(row=1, column=1, value="업종별 통계를 집계할 데이터가 없습니다.")
+        return
+
+    rows_data: list[dict] = []
+    for sec in all_sectors:
+        per_sheet = {lbl: int(counts_by_sheet[lbl].get(sec, 0)) for lbl in SHEET_ORDER_ALL}
+        inv_sum = sum(per_sheet[inv] for inv in INVESTOR_ORDER)
+        present_sheets = sum(1 for lbl in SHEET_ORDER_ALL if per_sheet[lbl] > 0)
+        rows_data.append({
+            "업종": sec,
+            **per_sheet,
+            "5투자자_누적": inv_sum,
+            "출현시트수": present_sheets,
+        })
+
+    rows_data.sort(
+        key=lambda r: (-r["합계"], -r["5투자자_누적"], -r["출현시트수"], r["업종"])
+    )
+
+    # 각 시트별 상위 3개 업종 강조 임계값 계산
+    top3_cutoff: dict[str, int | None] = {}
+    for lbl in SHEET_ORDER_ALL:
+        pos_vals = sorted({int(r[lbl]) for r in rows_data if r[lbl] > 0}, reverse=True)
+        top3_cutoff[lbl] = pos_vals[min(2, len(pos_vals) - 1)] if pos_vals else None
+
+    ws.freeze_panes = "C5"
+
+    thin_side = Side(border_style="thin", color="CBD5E1")
+    med_divider = Side(border_style="medium", color="475569")
+    total_cols = 16
+
+    # 1행: 메인 타이틀 배너
+    ws.row_dimensions[1].height = 26
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols)
+    banner_fill = PatternFill(start_color="EFF6FF", end_color="EFF6FF", fill_type="solid")
+    banner_font = Font(name="맑은 고딕", size=11, bold=True, color="1E3A8A")
+    title_str = (
+        f"[업종별 통계] 투자자별 {mode} ({sort_metric} 기준 · 스팩/스택 제외 · "
+        f"시트별 최대 {display_limit:,}개 기준)"
+    )
+    for c_idx in range(1, total_cols + 1):
+        cell = ws.cell(row=1, column=c_idx)
+        if c_idx == 1:
+            cell.value = title_str
+        cell.fill = banner_fill
+        cell.font = banner_font
+        cell.alignment = Alignment(horizontal="left", vertical="center")
+        cell.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    # 2행: 집계 기준 안내
+    ws.row_dimensions[2].height = 20
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=total_cols)
+    sub_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    sub_font = Font(name="맑은 고딕", size=9.5, color="334155")
+    sub_str = (
+        f"집계 시트: 금융투자 · 투신 · 사모 · 연기금 · 외국인 · 합계  |  "
+        f"전체 고유 업종: {len(rows_data):,}개  |  "
+        f"정렬 기준: 합계 시트 종목 수 → 5개 투자자 누적 → 출현 시트 수 내림차순"
+    )
+    for c_idx in range(1, total_cols + 1):
+        cell = ws.cell(row=2, column=c_idx)
+        if c_idx == 1:
+            cell.value = sub_str
+        cell.fill = sub_fill
+        cell.font = sub_font
+        cell.alignment = Alignment(horizontal="left", vertical="center")
+        cell.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=med_divider)
+
+    # 3행: 그룹 헤더
+    group_specs = [
+        (1, 2, "업종 구분", "164E63"),
+        (3, 8, "시트별 업종 종목 수 (개)", "0F766E"),
+        (9, 10, "종합 집계", "334155"),
+        (11, 16, "시트별 업종 비중 (%)", "15803D"),
+    ]
+    ws.row_dimensions[3].height = 24
+    for start_col, end_col, g_title, hex_bg in group_specs:
+        ws.merge_cells(start_row=3, start_column=start_col, end_row=3, end_column=end_col)
+        g_fill = PatternFill(start_color=hex_bg, end_color=hex_bg, fill_type="solid")
+        g_font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
+        for c_idx in range(start_col, end_col + 1):
+            cell = ws.cell(row=3, column=c_idx)
+            if c_idx == start_col:
+                cell.value = g_title
+            cell.fill = g_fill
+            cell.font = g_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = Border(
+                left=med_divider if c_idx in {3, 9, 11} else thin_side,
+                right=thin_side,
+                top=thin_side,
+                bottom=thin_side,
+            )
+
+    # 4행: 세부 컬럼 헤더
+    sub_headers = [
+        "순위",
+        "업종",
+        *SHEET_ORDER_ALL,
+        "5투자자 누적",
+        "출현시트(/6)",
+        *[f"{lbl}(%)" for lbl in SHEET_ORDER_ALL],
+    ]
+    ws.row_dimensions[4].height = 22
+    for c_idx, h_text in enumerate(sub_headers, start=1):
+        cell = ws.cell(row=4, column=c_idx, value=h_text)
+        if c_idx <= 8:
+            bg_hex = "1E293B"
+        elif c_idx <= 10:
+            bg_hex = "475569"
+        else:
+            bg_hex = "1D4ED8"
+        cell.fill = PatternFill(start_color=bg_hex, end_color=bg_hex, fill_type="solid")
+        cell.font = Font(name="맑은 고딕", size=9.5, bold=True, color="FFFFFF")
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = Border(
+            left=med_divider if c_idx in {3, 9, 11} else thin_side,
+            right=thin_side,
+            top=thin_side,
+            bottom=med_divider,
+        )
+
+    body_font = Font(name="맑은 고딕", size=10, color="111827")
+    bold_body_font = Font(name="맑은 고딕", size=10, bold=True, color="111827")
+    muted_font = Font(name="맑은 고딕", size=10, color="94A3B8")
+    top_fill = PatternFill(start_color="FEF9C3", end_color="FEF9C3", fill_type="solid")
+    top_font = Font(name="맑은 고딕", size=10, bold=True, color="B91C1C")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    total_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    total_font = Font(name="맑은 고딕", size=10, bold=True, color="0F172A")
+
+    # 5행~: 업종별 본문 데이터
+    for idx_r, row_dict in enumerate(rows_data, start=1):
+        r_num = 4 + idx_r
+        ws.row_dimensions[r_num].height = 20
+
+        counts_vals = [int(row_dict[lbl]) for lbl in SHEET_ORDER_ALL]
+        ratio_vals = [
+            (int(row_dict[lbl]) / totals_by_sheet[lbl]) if totals_by_sheet[lbl] > 0 else 0.0
+            for lbl in SHEET_ORDER_ALL
+        ]
+        row_values = [
+            idx_r,
+            row_dict["업종"],
+            *counts_vals,
+            int(row_dict["5투자자_누적"]),
+            int(row_dict["출현시트수"]),
+            *ratio_vals,
+        ]
+
+        for c_idx, val in enumerate(row_values, start=1):
+            cell = ws.cell(row=r_num, column=c_idx, value=val)
+            cell.font = body_font
+            if r_num % 2 == 0:
+                cell.fill = zebra_fill
+            cell.border = Border(
+                left=med_divider if c_idx in {3, 9, 11} else thin_side,
+                right=thin_side,
+                top=thin_side,
+                bottom=thin_side,
+            )
+
+            if c_idx == 1:
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.number_format = "#,##0"
+            elif c_idx == 2:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+                cell.font = bold_body_font
+            elif 3 <= c_idx <= 8:
+                lbl = SHEET_ORDER_ALL[c_idx - 3]
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.number_format = "#,##0"
+                cutoff = top3_cutoff.get(lbl)
+                if val == 0:
+                    cell.font = muted_font
+                elif cutoff is not None and val >= cutoff:
+                    cell.fill = top_fill
+                    cell.font = top_font
+            elif c_idx in {9, 10}:
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.number_format = "#,##0"
+                cell.font = bold_body_font if val > 0 else muted_font
+            else:
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                cell.number_format = "0.0%"
+                if val == 0:
+                    cell.font = muted_font
+
+    # 총계 행
+    total_row = 5 + len(rows_data)
+    ws.row_dimensions[total_row].height = 22
+    total_inv_sum = sum(totals_by_sheet[inv] for inv in INVESTOR_ORDER)
+    total_row_vals = [
+        "",
+        "합계 (총 종목 수)",
+        *[totals_by_sheet[lbl] for lbl in SHEET_ORDER_ALL],
+        total_inv_sum,
+        f"{len(rows_data)}개 업종",
+        *[1.0 if totals_by_sheet[lbl] > 0 else 0.0 for lbl in SHEET_ORDER_ALL],
+    ]
+    for c_idx, val in enumerate(total_row_vals, start=1):
+        cell = ws.cell(row=total_row, column=c_idx, value=val)
+        cell.fill = total_fill
+        cell.font = total_font
+        cell.border = Border(
+            left=med_divider if c_idx in {3, 9, 11} else thin_side,
+            right=thin_side,
+            top=med_divider,
+            bottom=med_divider,
+        )
+        if c_idx == 2:
+            cell.alignment = Alignment(horizontal="left", vertical="center")
+        elif 3 <= c_idx <= 9:
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.number_format = "#,##0"
+        elif c_idx == 10:
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+        elif c_idx >= 11:
+            cell.alignment = Alignment(horizontal="right", vertical="center")
+            cell.number_format = "0.0%"
+        else:
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    # 하단 보조 표: 시트별 상위 업종 TOP 5 요약 (A~P 16열 구조에 맞춰 병합 배치)
+    summary_title_row = total_row + 3
+    ws.row_dimensions[summary_title_row].height = 24
+    ws.merge_cells(start_row=summary_title_row, start_column=1, end_row=summary_title_row, end_column=total_cols)
+    for c_idx in range(1, total_cols + 1):
+        cell = ws.cell(row=summary_title_row, column=c_idx)
+        if c_idx == 1:
+            cell.value = "📌 시트별 상위 업종 TOP 5 요약 (금융투자 → 합계)"
+        cell.fill = PatternFill(start_color="164E63", end_color="164E63", fill_type="solid")
+        cell.font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
+        cell.alignment = Alignment(horizontal="left", vertical="center")
+        cell.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    summary_hdr_row = summary_title_row + 1
+    ws.row_dimensions[summary_hdr_row].height = 22
+    summary_col_specs = [
+        (1, 2, "시트명"),
+        (3, 3, "종목 수"),
+        (4, 4, "고유 업종"),
+        (5, 6, "1위 업종"),
+        (7, 8, "2위 업종"),
+        (9, 10, "3위 업종"),
+        (11, 12, "4위 업종"),
+        (13, 14, "5위 업종"),
+        (15, 16, "TOP 5 합계 비중"),
+    ]
+    for sc, ec, h_lbl in summary_col_specs:
+        if ec > sc:
+            ws.merge_cells(start_row=summary_hdr_row, start_column=sc, end_row=summary_hdr_row, end_column=ec)
+        for c_idx in range(sc, ec + 1):
+            cell = ws.cell(row=summary_hdr_row, column=c_idx)
+            if c_idx == sc:
+                cell.value = h_lbl
+            cell.fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+            cell.font = Font(name="맑은 고딕", size=9.5, bold=True, color="FFFFFF")
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=med_divider)
+
+    for s_offset, lbl in enumerate(SHEET_ORDER_ALL, start=1):
+        r_num = summary_hdr_row + s_offset
+        ws.row_dimensions[r_num].height = 22
+        vc = counts_by_sheet[lbl]
+        tot_n = totals_by_sheet[lbl]
+        top5_items = list(vc.head(5).items())
+        top5_cnt_sum = sum(int(cnt) for _, cnt in top5_items)
+        top5_ratio = (top5_cnt_sum / tot_n) if tot_n > 0 else 0.0
+
+        top5_strs: list[str] = []
+        for idx_t in range(5):
+            if idx_t < len(top5_items):
+                sec_name, sec_cnt = top5_items[idx_t]
+                sec_pct = (int(sec_cnt) / tot_n * 100.0) if tot_n > 0 else 0.0
+                top5_strs.append(f"{sec_name} ({int(sec_cnt)}개, {sec_pct:.1f}%)")
+            else:
+                top5_strs.append("-")
+
+        row_blocks = [
+            (1, 2, lbl, "center", None, bold_body_font),
+            (3, 3, tot_n, "center", "#,##0", body_font),
+            (4, 4, int(len(vc)), "center", "#,##0", body_font),
+            (5, 6, top5_strs[0], "left", None, top_font if top5_strs[0] != "-" else muted_font),
+            (7, 8, top5_strs[1], "left", None, body_font if top5_strs[1] != "-" else muted_font),
+            (9, 10, top5_strs[2], "left", None, body_font if top5_strs[2] != "-" else muted_font),
+            (11, 12, top5_strs[3], "left", None, body_font if top5_strs[3] != "-" else muted_font),
+            (13, 14, top5_strs[4], "left", None, body_font if top5_strs[4] != "-" else muted_font),
+            (15, 16, top5_ratio, "center", "0.0%", bold_body_font),
+        ]
+        for sc, ec, val, h_align, num_fmt, fnt in row_blocks:
+            if ec > sc:
+                ws.merge_cells(start_row=r_num, start_column=sc, end_row=r_num, end_column=ec)
+            for c_idx in range(sc, ec + 1):
+                cell = ws.cell(row=r_num, column=c_idx)
+                if c_idx == sc:
+                    cell.value = val
+                cell.font = fnt
+                if lbl == "합계":
+                    cell.fill = total_fill
+                elif r_num % 2 == 0:
+                    cell.fill = zebra_fill
+                if sc == 5 and top5_strs[0] != "-" and lbl != "합계":
+                    cell.fill = top_fill
+                cell.alignment = Alignment(horizontal=h_align, vertical="center", wrap_text=True)
+                if num_fmt:
+                    cell.number_format = num_fmt
+                cell.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    col_widths = {
+        1: 8,
+        2: 24,
+        3: 11,
+        4: 11,
+        5: 12,
+        6: 12,
+        7: 12,
+        8: 12,
+        9: 13,
+        10: 12,
+        11: 12,
+        12: 12,
+        13: 12,
+        14: 12,
+        15: 12,
+        16: 12,
+    }
+    for c_idx, width in col_widths.items():
+        ws.column_dimensions[get_column_letter(c_idx)].width = width
+
+
 def _export_multi_sheet_xlsx(
     investor_dfs: dict[str, pd.DataFrame],
     base_info_df: pd.DataFrame | None,
@@ -672,14 +1031,17 @@ def _export_multi_sheet_xlsx(
 ) -> bytes:
     """
     단일 엑셀 워크북에 시트 순서대로 생성 (스팩/스택 종목 제외 후 각 시트별 출력갯수만큼 채움):
-    1) 금융투자, 2) 투신, 3) 사모, 4) 연기금, 5) 외국인, 6) 합계
+    1) 통계 (금융투자~합계 업종별 통계 집계),
+    2) 금융투자, 3) 투신, 4) 사모, 5) 연기금, 6) 외국인, 7) 합계
     """
     wb = openpyxl.Workbook()
-    default_ws = wb.active
+    stats_ws = wb.active
+    stats_ws.title = "통계"
 
-    for idx, sheet_label in enumerate(SHEET_ORDER_ALL):
-        ws = default_ws if idx == 0 else wb.create_sheet(title=sheet_label)
-        ws.title = sheet_label
+    sheet_dfs_by_label: dict[str, pd.DataFrame] = {}
+
+    for sheet_label in SHEET_ORDER_ALL:
+        ws = wb.create_sheet(title=sheet_label)
 
         sheet_df, m_map = _build_rank_dataframe(
             investor_dfs=investor_dfs,
@@ -691,10 +1053,20 @@ def _export_multi_sheet_xlsx(
         )
         if sheet_df.empty:
             ws.cell(row=1, column=1, value=f"[{sheet_label}] 집계할 데이터가 없습니다.")
+            sheet_dfs_by_label[sheet_label] = pd.DataFrame()
             continue
 
         sliced_sheet_df = _select_top_non_spac_rows(sheet_df, m_map, display_limit)
+        sheet_dfs_by_label[sheet_label] = sliced_sheet_df
         _write_single_rank_sheet(ws, sliced_sheet_df, mode=mode, sheet_label=sheet_label)
+
+    _write_sector_stats_sheet(
+        ws=stats_ws,
+        sheet_dfs_by_label=sheet_dfs_by_label,
+        mode=mode,
+        sort_metric=sort_metric,
+        display_limit=display_limit,
+    )
 
     buf = BytesIO()
     wb.save(buf)
@@ -2142,7 +2514,7 @@ def render():
         st.caption(f"**섹터별 통계:** {sector_stats_str}")
     with col_btn:
         st.download_button(
-            label=f"📥 {xlsx_filename} 다운로드 (6개 시트)",
+            label=f"📥 {xlsx_filename} 다운로드 (통계 포함 7개 시트)",
             data=xlsx_bytes,
             file_name=xlsx_filename,
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
