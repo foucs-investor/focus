@@ -2,7 +2,6 @@ from datetime import datetime, timedelta
 import html
 import io
 import json
-import os
 from pathlib import Path
 import re
 import urllib.parse
@@ -14,9 +13,10 @@ from openpyxl import load_workbook
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-import requests
 import streamlit as st
 import yfinance as yf
+
+from firebase_store import is_firebase_configured, load_from_firebase, save_to_firebase
 
 # ==============================================================================
 # 1. 메뉴명 정의 (자동 로더 인식용)
@@ -30,11 +30,10 @@ DEFAULT_CLIENT_SECRET = "YOyQkfImmL"
 
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
 
-# 08_company_blogs.py 공유 저장소 설정 (must_read_blogs.json)
+# Firebase Realtime Database 노드 경로 및 로컬 백업 경로 (08_company_blogs.py 공유)
+FIREBASE_BLOGS_NODE_PATH = "company_blogs"
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_FILE = DATA_DIR / "company_blogs.json"
-NAVIGATOR_GIST_FILENAME = "must_read_blogs.json"
-GITHUB_API_BASE = "https://api.github.com"
 
 STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
     "1단계 (바닥/기초)": {
@@ -66,38 +65,8 @@ STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
 
 
 # ==============================================================================
-# 1-2. must_read_blogs.json (Gist / 로컬) 연동 및 블로그 주소 중복 체크
+# 1-2. Firebase (company_blogs) / 로컬 백업 연동 및 블로그 주소 중복 체크
 # ==============================================================================
-def _get_secret_or_env(key: str, default: str = "") -> str:
-    try:
-        if hasattr(st, "secrets") and key in st.secrets:
-            val = str(st.secrets[key]).strip()
-            if val:
-                return val
-    except Exception:
-        pass
-    env_val = str(os.environ.get(key, "")).strip()
-    return env_val if env_val else default
-
-
-def _get_gist_config() -> tuple[str, str, str]:
-    token = _get_secret_or_env("NAVIGATOR_GITHUB_TOKEN", "")
-    gist_id = _get_secret_or_env("NAVIGATOR_GIST_ID", "")
-    filename = (
-        _get_secret_or_env("NAVIGATOR_GIST_FILENAME", NAVIGATOR_GIST_FILENAME)
-        or NAVIGATOR_GIST_FILENAME
-    )
-    return token, gist_id, filename
-
-
-def _github_headers(token: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-
-
 def _load_local_must_read_blogs() -> list[dict]:
     if not DATA_FILE.exists():
         return []
@@ -118,103 +87,25 @@ def _save_local_must_read_blogs(blogs: list[dict]) -> None:
         pass
 
 
-def _parse_blogs_json_text(raw_text: str) -> list[dict]:
-    parsed = json.loads(raw_text)
-    if isinstance(parsed, list):
-        return parsed
-    if isinstance(parsed, dict) and isinstance(parsed.get("blogs"), list):
-        return parsed["blogs"]
+def _parse_blogs_payload(raw_data: object) -> list[dict]:
+    if isinstance(raw_data, list):
+        return [x for x in raw_data if isinstance(x, dict)]
+    if isinstance(raw_data, dict):
+        if isinstance(raw_data.get("blogs"), list):
+            return [x for x in raw_data["blogs"] if isinstance(x, dict)]
+        return [v for v in raw_data.values() if isinstance(v, dict)]
     return []
 
 
-def _fetch_must_read_from_gist(
-    token: str, gist_id: str, filename: str
-) -> tuple[bool, list[dict]]:
-    if not gist_id:
-        return False, []
-    headers = (
-        _github_headers(token)
-        if token
-        else {"Accept": "application/vnd.github+json"}
-    )
-    try:
-        resp = requests.get(
-            f"{GITHUB_API_BASE}/gists/{gist_id}", headers=headers, timeout=15
-        )
-        if resp.status_code != 200:
-            return False, []
-        payload = resp.json()
-        files = payload.get("files") or {}
-        target_file = files.get(filename)
-        if not target_file:
-            for f_obj in files.values():
-                if isinstance(f_obj, dict) and f_obj.get("filename") == filename:
-                    target_file = f_obj
-                    break
-        if not target_file:
-            return True, []
-        content = target_file.get("content")
-        if content is None and target_file.get("raw_url"):
-            raw_resp = requests.get(target_file["raw_url"], timeout=15)
-            raw_resp.raise_for_status()
-            content = raw_resp.text
-        if not content or not str(content).strip():
-            return True, []
-        return True, _parse_blogs_json_text(str(content))
-    except Exception:
-        return False, []
-
-
-def _push_must_read_to_gist(
-    blogs: list[dict], token: str, gist_id: str, filename: str
-) -> tuple[bool, str, str]:
-    if not token:
-        return False, gist_id, "NAVIGATOR_GITHUB_TOKEN이 없어 로컬 백업에만 저장되었습니다."
-    serialized = json.dumps(blogs, ensure_ascii=False, indent=2)
-    headers = _github_headers(token)
-    try:
-        if gist_id:
-            resp = requests.patch(
-                f"{GITHUB_API_BASE}/gists/{gist_id}",
-                headers=headers,
-                json={"files": {filename: {"content": serialized}}},
-                timeout=15,
-            )
-            if resp.status_code in (200, 201):
-                return True, gist_id, ""
-            return False, gist_id, f"Gist 업데이트 실패 (HTTP {resp.status_code})"
-
-        create_resp = requests.post(
-            f"{GITHUB_API_BASE}/gists",
-            headers=headers,
-            json={
-                "description": "Company Interest Blogs Storage",
-                "public": False,
-                "files": {filename: {"content": serialized}},
-            },
-            timeout=15,
-        )
-        if create_resp.status_code in (200, 201):
-            created_id = str(create_resp.json().get("id", "")).strip()
-            msg = (
-                f"새 Gist가 생성되었습니다 (`NAVIGATOR_GIST_ID = \"{created_id}\"`)."
-                if created_id
-                else "새 Gist가 생성되었습니다."
-            )
-            return True, created_id, msg
-        return False, gist_id, f"Gist 생성 실패 (HTTP {create_resp.status_code})"
-    except Exception as exc:
-        return False, gist_id, f"Gist 저장 오류: {exc}"
-
-
 def _load_must_read_blogs(force_refresh: bool = False) -> list[dict]:
-    token, gist_id, filename = _get_gist_config()
+    firebase_ready = is_firebase_configured()
     if force_refresh or "company_blogs_cache" not in st.session_state:
-        if gist_id:
-            ok, gist_blogs = _fetch_must_read_from_gist(token, gist_id, filename)
-            if ok:
-                st.session_state["company_blogs_cache"] = gist_blogs
-                _save_local_must_read_blogs(gist_blogs)
+        if firebase_ready:
+            remote_raw = load_from_firebase(FIREBASE_BLOGS_NODE_PATH, default=[])
+            if remote_raw is not None:
+                fb_blogs = _parse_blogs_payload(remote_raw)
+                st.session_state["company_blogs_cache"] = fb_blogs
+                _save_local_must_read_blogs(fb_blogs)
             else:
                 st.session_state["company_blogs_cache"] = _load_local_must_read_blogs()
         else:
@@ -225,11 +116,14 @@ def _load_must_read_blogs(force_refresh: bool = False) -> list[dict]:
 def _save_must_read_blogs(blogs: list[dict]) -> tuple[bool, str]:
     st.session_state["company_blogs_cache"] = blogs
     _save_local_must_read_blogs(blogs)
-    token, gist_id, filename = _get_gist_config()
-    ok, updated_id, msg = _push_must_read_to_gist(blogs, token, gist_id, filename)
-    if updated_id and updated_id != gist_id:
-        os.environ["NAVIGATOR_GIST_ID"] = updated_id
-    return ok, msg
+
+    if not is_firebase_configured():
+        return False, "FIREBASE_DB_URL이 설정되지 않아 로컬 백업에만 저장되었습니다."
+
+    ok, msg = save_to_firebase(FIREBASE_BLOGS_NODE_PATH, blogs)
+    if ok:
+        return True, f"Firebase ({FIREBASE_BLOGS_NODE_PATH}) 저장 완료"
+    return False, f"로컬 저장 완료 / {msg}"
 
 
 def _extract_blog_root_key(raw_url: str) -> str:
@@ -263,7 +157,7 @@ def _save_recommended_blogs(
     company_name: str, selected_rows: list[dict]
 ) -> tuple[list[str], list[str], str]:
     """
-    체크된 블로그 행들을 기존 must_read_blogs.json과 비교해
+    체크된 블로그 행들을 기존 Firebase(company_blogs) 목록과 비교해
     중복 주소(블로그 홈 기준)는 건너뛰고 신규 항목만 저장합니다.
     반환: (저장된_목록, 이미_등록된_목록, 추가안내메시지)
     """
@@ -1341,7 +1235,7 @@ def _render_search_results_section(search_state: dict) -> None:
     if "naver_rec_feedback" in st.session_state:
         fb = st.session_state.pop("naver_rec_feedback")
         for msg in fb.get("added", []):
-            st.success(f"✅ `must_read_blogs.json` 저장 완료: {msg}")
+            st.success(f"✅ Firebase (`{FIREBASE_BLOGS_NODE_PATH}`) 저장 완료: {msg}")
         for dup in fb.get("duplicates", []):
             st.warning(f"⚠️ 이미 등록된 블로그 주소입니다(등록 생략): {dup}")
         if fb.get("extra_msg"):
@@ -1385,7 +1279,7 @@ def _render_search_results_section(search_state: dict) -> None:
         st.subheader(f"📋 수집 결과 목록 ({len(result_df)}건)")
         st.caption(
             f"조회 기간: {start_str} ~ {end_str} · `추천링크` 체크 후 저장하면 "
-            f"`must_read_blogs.json`에 기업명(`{resolved_name or clean_kw}`)과 블로그 주소가 저장됩니다."
+            f"Firebase (`{FIREBASE_BLOGS_NODE_PATH}`)에 기업명(`{resolved_name or clean_kw}`)과 블로그 주소가 저장됩니다."
         )
 
         editor_df = result_df.copy()
@@ -1406,7 +1300,7 @@ def _render_search_results_section(search_state: dict) -> None:
                 ),
                 "추천링크": st.column_config.CheckboxColumn(
                     "추천링크",
-                    help="체크한 항목을 must_read_blogs.json에 저장합니다.",
+                    help="체크한 항목을 Firebase(company_blogs)에 저장합니다.",
                     default=False,
                     width="small",
                 ),
@@ -1415,7 +1309,7 @@ def _render_search_results_section(search_state: dict) -> None:
         )
 
         if st.button(
-            "💾 체크한 추천링크 저장 (must_read_blogs.json)",
+            "💾 체크한 추천링크 저장 (Firebase)",
             type="primary",
             use_container_width=True,
             key=f"save_rec_blogs_btn_{search_state['search_id']}",
