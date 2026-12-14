@@ -2216,6 +2216,5 @@ def render():
                     use_container_width=True,
                     key=f"nav_plotly_chart_{sel_code}_{chart_tf}",
                 )
-```[cite: 4]
 
 
