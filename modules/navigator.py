@@ -2218,13 +2218,4 @@ def render():
                 )
 ```[cite: 4]
 
-### 적용 및 확인 방법
-1. `app.py`와 같은 최상위 폴더에 `firebase_store.py`를 두고, `modules/navigator.py`를 위 전체 코드로 교체합니다[cite: 4].
-2. 앱을 실행한 뒤 **navigator** 메뉴에서 기업과 태그를 1건 저장합니다[cite: 4].
-3. Firebase 콘솔의 **Realtime Database → 데이터** 탭에 `navigator_tags` 노드가 생성되었는지 확인한 뒤, 앱을 재실행해도 저장된 항목이 그대로 나타나는지 확인합니다.
 
-<ElicitationsGroup message="다음 진행 방향을 골라 주세요:">
-  <Elicitation label="다른 메뉴 연동 예시 보기" query="다른 메뉴에서도 firebase_store.py를 불러와 서로 다른 구조로 저장하는 예시 보여줘."/>
-  <Elicitation label="보안 규칙 설정 방법 보기" query="Firebase Realtime Database 보안 규칙을 어떻게 설정해야 하는지 알려줘."/>
-  <Elicitation label="저장 상태 표시 확인" query="앱을 재실행했는데 로컬 캐시로 뜨거나 데이터가 안 보이면 무엇부터 확인해야 해?"/>
-</ElicitationsGroup>
