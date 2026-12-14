@@ -627,8 +627,9 @@ def _fetch_index_from_pykrx(start_str: str, end_str: str) -> tuple[pd.DataFrame,
     try:
         kosdaq = stock.get_index_ohlcv(start_str, end_str, "2001")
         if kosdaq is not None and not kosdaq.empty and "종가" in kosdaq.columns:
-            kosdaq_sub = kosdaq[["종가"]].copy()
-            kosdaq_sub.columns = ["KOSDAQ"]
+            cols = ["종가"] + (["거래대금"] if "거래대금" in kosdaq.columns else [])
+            kosdaq_sub = kosdaq[cols].copy()
+            kosdaq_sub.columns = ["KOSDAQ"] + (["KOSDAQ_TV"] if len(cols) > 1 else [])
             kosdaq_sub.index = pd.to_datetime(kosdaq_sub.index)
             df_out = kosdaq_sub if df_out.empty else df_out.join(kosdaq_sub, how="outer")
     except Exception:
@@ -650,7 +651,7 @@ def _fetch_index_from_yfinance(start_dt: datetime, end_dt: datetime) -> pd.DataF
         return pd.DataFrame()
 
     frames = []
-    tickers = {"^KS11": ("KOSPI", "KOSPI_TV"), "^KQ11": ("KOSDAQ", None)}
+    tickers = {"^KS11": ("KOSPI", "KOSPI_TV"), "^KQ11": ("KOSDAQ", "KOSDAQ_TV")}
 
     for symbol, (close_col, vol_col) in tickers.items():
         try:
@@ -723,7 +724,7 @@ def fetch_market_bottom_data(
     df.index = pd.to_datetime(df.index)
     df = df.sort_index()
 
-    for col in ["KOSPI", "KOSDAQ", "KOSPI_TV"]:
+    for col in ["KOSPI", "KOSDAQ", "KOSPI_TV", "KOSDAQ_TV"]:
         if col not in df.columns:
             df[col] = np.nan
 
@@ -959,12 +960,34 @@ def _render_seven_criteria_summary(latest: pd.Series, search_kw: str, curr_score
         )
 
 
-def _render_bottom_vs_index_tab(plot_df: pd.DataFrame, default_market: str, buy_threshold: float):
+def _find_recent_crossovers(df: pd.DataFrame, lhs: pd.Series, rhs: pd.Series | float, direction: str = "up") -> pd.Timestamp | None:
+    """lhs가 rhs를 상향('up') 또는 하향('down') 돌파한 가장 최근 날짜 반환"""
+    if isinstance(rhs, (int, float)):
+        rhs_s = pd.Series(float(rhs), index=lhs.index)
+    else:
+        rhs_s = rhs
+
+    valid = lhs.notna() & rhs_s.notna()
+    if valid.sum() < 2:
+        return None
+
+    l_v = lhs[valid]
+    r_v = rhs_s[valid]
+    prev_l, prev_r = l_v.shift(1), r_v.shift(1)
+
+    if direction == "up":
+        crossed = (prev_l < prev_r) & (l_v >= r_v)
+    else:
+        crossed = (prev_l > prev_r) & (l_v <= r_v)
+
+    hit_dates = l_v.index[crossed]
+    return hit_dates[-1] if len(hit_dates) > 0 else None
+
+
+def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, default_market: str, buy_threshold: float):
     c_left, c_right, c_info = st.columns([2, 2, 3])
     with c_left:
-        mode_options = ["KOSPI", "KOSDAQ", "KOSPI + KOSDAQ"]
-        default_idx = mode_options.index(default_market) if default_market in mode_options else 0
-        compare_mode = st.selectbox("비교 지수 선택", mode_options, index=default_idx, key="tab0_compare_mode")
+        target_idx = st.selectbox("비교 기준 지수", ["KOSPI", "KOSDAQ"], index=0 if default_market == "KOSPI" else 1, key="tab0_idx_select")
     with c_right:
         sell_threshold = st.slider("과열/매도 경계선 (점 이하)", min_value=10, max_value=45, value=25, step=1, key="tab0_sell_threshold")
     with c_info:
@@ -977,139 +1000,148 @@ def _render_bottom_vs_index_tab(plot_df: pd.DataFrame, default_market: str, buy_
             guide = f"⚪ **관망/추세 추종 구간 ({curr_val:.1f}점):** {sell_threshold}점~{buy_threshold}점 사이 중립 영역"
         st.markdown("<div style='padding-top: 28px;'>" + guide + "</div>", unsafe_allow_html=True)
 
-    primary_col = "KOSDAQ" if compare_mode == "KOSDAQ" else "KOSPI"
-    if primary_col not in plot_df.columns or plot_df[primary_col].isna().all():
-        primary_col = "KOSPI" if "KOSPI" in plot_df.columns else "KOSDAQ"
+    if target_idx not in full_df.columns or full_df[target_idx].isna().all():
+        target_idx = "KOSPI"
+
+    # 전체 시계열 기준으로 50일/200일 이평선 계산 후 plot_df 구간에 슬라이싱
+    idx_full = pd.to_numeric(full_df[target_idx], errors="coerce")
+    ma50_full = idx_full.rolling(50, min_periods=20).mean()
+    ma200_full = idx_full.rolling(200, min_periods=60).mean()
+
+    idx_plot = idx_full.reindex(plot_df.index)
+    ma50_plot = ma50_full.reindex(plot_df.index)
+    ma200_plot = ma200_full.reindex(plot_df.index)
+    bottom_plot = pd.to_numeric(plot_df["BOTTOM_INDEX"], errors="coerce")
+
+    vol_col = "KOSPI_TV" if target_idx == "KOSPI" else "KOSDAQ_TV"
+    vol_series = pd.to_numeric(plot_df[vol_col], errors="coerce") if vol_col in plot_df.columns else pd.Series(np.nan, index=plot_df.index)
+    if vol_series.isna().all() and "KOSPI_TV" in plot_df.columns:
+        vol_series = pd.to_numeric(plot_df["KOSPI_TV"], errors="coerce")
+        vol_label = "거래대금 (원, KOSPI)"
+    else:
+        vol_label = f"거래대금 (원, {target_idx})"
 
     fig_cmp = make_subplots(
         rows=2,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.07,
-        row_heights=[0.56, 0.44],
+        vertical_spacing=0.08,
+        row_heights=[0.72, 0.28],
+        specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
         subplot_titles=(
-            f"{compare_mode} 지수 추이 및 통합저점 지수 기반 매수·매도 시그널",
-            f"통합저점 지수 (0~100점) — 매수선 {buy_threshold}점 / 과열매도 경계선 {sell_threshold}점",
+            f"{target_idx} 지수(기본축, 50·200일선 실선) vs 통합저점 지수(보조축)",
+            vol_label,
         ),
     )
 
-    if compare_mode in ("KOSPI", "KOSPI + KOSDAQ") and "KOSPI" in plot_df.columns and plot_df["KOSPI"].notna().any():
-        fig_cmp.add_trace(
-            go.Scatter(
-                x=plot_df.index,
-                y=plot_df["KOSPI"],
-                name="KOSPI",
-                line=dict(color="#38bdf8", width=2),
-            ),
-            row=1,
-            col=1,
-            secondary_y=False if compare_mode == "KOSPI + KOSDAQ" else None,
-        )
-
-    if compare_mode in ("KOSDAQ", "KOSPI + KOSDAQ") and "KOSDAQ" in plot_df.columns and plot_df["KOSDAQ"].notna().any():
-        use_sec = compare_mode == "KOSPI + KOSDAQ"
-        fig_cmp.add_trace(
-            go.Scatter(
-                x=plot_df.index,
-                y=plot_df["KOSDAQ"],
-                name="KOSDAQ",
-                line=dict(color="#a78bfa", width=1.9, dash="solid" if compare_mode == "KOSDAQ" else "dot"),
-            ),
-            row=1,
-            col=1,
-            secondary_y=True if use_sec else None,
-        )
-
-    buy_mask = plot_df["BOTTOM_INDEX"] >= buy_threshold
-    sell_mask = plot_df["BOTTOM_INDEX"] <= sell_threshold
-
-    if buy_mask.any():
-        buy_pts = plot_df[buy_mask]
-        fig_cmp.add_trace(
-            go.Scatter(
-                x=buy_pts.index,
-                y=buy_pts[primary_col],
-                mode="markers",
-                name=f"저점 매수 신호 (≥{buy_threshold}점)",
-                marker=dict(color="#22c55e", size=7, symbol="triangle-up"),
-            ),
-            row=1,
-            col=1,
-        )
-
-    if sell_mask.any():
-        sell_pts = plot_df[sell_mask]
-        fig_cmp.add_trace(
-            go.Scatter(
-                x=sell_pts.index,
-                y=sell_pts[primary_col],
-                mode="markers",
-                name=f"과열 매도 경계 (≤{sell_threshold}점)",
-                marker=dict(color="#ef4444", size=7, symbol="triangle-down"),
-            ),
-            row=1,
-            col=1,
-        )
-
+    # 기본축(row=1, secondary_y=False): 지수 및 50일·200일 이동평균선(실선)
     fig_cmp.add_trace(
         go.Scatter(
             x=plot_df.index,
-            y=plot_df["BOTTOM_INDEX"],
-            name="통합저점 지수",
-            line=dict(color="#f59e0b", width=2),
-            fill="tozeroy",
-            fillcolor="rgba(245, 158, 11, 0.14)",
+            y=idx_plot,
+            name=f"{target_idx} 지수",
+            line=dict(color="#38bdf8", width=2.2, dash="solid"),
         ),
-        row=2,
+        row=1,
         col=1,
+        secondary_y=False,
     )
-    fig_cmp.add_hline(
-        y=buy_threshold,
-        line_dash="dash",
-        line_color="#22c55e",
-        annotation_text=f"저점 매수선 ({buy_threshold}점)",
-        row=2,
+    fig_cmp.add_trace(
+        go.Scatter(
+            x=plot_df.index,
+            y=ma50_plot,
+            name=f"{target_idx} 50일선",
+            line=dict(color="#facc15", width=1.6, dash="solid"),
+        ),
+        row=1,
         col=1,
+        secondary_y=False,
     )
-    fig_cmp.add_hline(
-        y=sell_threshold,
-        line_dash="dot",
-        line_color="#ef4444",
-        annotation_text=f"과열 매도경계선 ({sell_threshold}점)",
-        row=2,
+    fig_cmp.add_trace(
+        go.Scatter(
+            x=plot_df.index,
+            y=ma200_plot,
+            name=f"{target_idx} 200일선",
+            line=dict(color="#c084fc", width=1.7, dash="solid"),
+        ),
+        row=1,
         col=1,
+        secondary_y=False,
     )
 
+    # 보조축(row=1, secondary_y=True): 통합저점 지수 (0~100점)
+    fig_cmp.add_trace(
+        go.Scatter(
+            x=plot_df.index,
+            y=bottom_plot,
+            name="통합저점 지수 (보조축)",
+            line=dict(color="#f97316", width=1.9, dash="solid"),
+        ),
+        row=1,
+        col=1,
+        secondary_y=True,
+    )
+
+    # 하단 패널(row=2): 거래량/거래대금
+    if vol_series.notna().any():
+        vol_tril = vol_series / 1e12
+        bar_colors = np.where(idx_plot.diff().fillna(0) >= 0, "rgba(239, 68, 68, 0.65)", "rgba(59, 130, 246, 0.65)")
+        fig_cmp.add_trace(
+            go.Bar(
+                x=plot_df.index,
+                y=vol_tril,
+                name="거래대금 (조원)",
+                marker=dict(color=bar_colors),
+            ),
+            row=2,
+            col=1,
+        )
+
     fig_cmp.update_layout(
-        height=620,
+        height=680,
         template="plotly_dark",
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         margin=dict(l=20, r=20, t=55, b=20),
     )
-    fig_cmp.update_yaxes(title_text=f"{primary_col} 지수 (pt)", row=1, col=1)
-    fig_cmp.update_yaxes(title_text="통합저점 지수 (0~100점)", range=[0, 105], row=2, col=1)
+    fig_cmp.update_yaxes(title_text=f"{target_idx} 지수 (pt)", row=1, col=1, secondary_y=False)
+    fig_cmp.update_yaxes(title_text="통합저점 지수 (0~100점)", range=[0, 105], row=1, col=1, secondary_y=True, showgrid=False)
+    fig_cmp.update_yaxes(title_text="거래대금 (조원)", row=2, col=1)
     st.plotly_chart(fig_cmp, use_container_width=True)
 
-    s1, s2, s3 = st.columns(3)
-    buy_days = int(buy_mask.sum())
-    sell_days = int(sell_mask.sum())
-    last_buy_str = plot_df.index[buy_mask].max().strftime("%Y-%m-%d") if buy_mask.any() else "해당 기간 없음"
-    last_sell_str = plot_df.index[sell_mask].max().strftime("%Y-%m-%d") if sell_mask.any() else "해당 기간 없음"
+    # 최근 돌파 지점 요약
+    st.markdown("#### 🔎 최근 주요 돌파 지점")
+    cross_specs = [
+        ("저점 매수선 상향 돌파", _find_recent_crossovers(plot_df, bottom_plot, buy_threshold, "up"), f"저점지수 ≥ {buy_threshold}점"),
+        ("과열 매도선 하향 돌파", _find_recent_crossovers(plot_df, bottom_plot, sell_threshold, "down"), f"저점지수 ≤ {sell_threshold}점"),
+        (f"{target_idx} 50일선 상향 돌파", _find_recent_crossovers(plot_df, idx_plot, ma50_plot, "up"), "지수 ≥ 50일선"),
+        (f"{target_idx} 50일선 하향 돌파", _find_recent_crossovers(plot_df, idx_plot, ma50_plot, "down"), "지수 ≤ 50일선"),
+        (f"{target_idx} 200일선 상향 돌파", _find_recent_crossovers(plot_df, idx_plot, ma200_plot, "up"), "지수 ≥ 200일선"),
+        (f"{target_idx} 200일선 하향 돌파", _find_recent_crossovers(plot_df, idx_plot, ma200_plot, "down"), "지수 ≤ 200일선"),
+    ]
 
-    s1.metric("선택 기간 저점 매수 신호일", f"{buy_days}일", f"최근 발생: {last_buy_str}", delta_color="off")
-    s2.metric("선택 기간 과열 매도경계일", f"{sell_days}일", f"최근 발생: {last_sell_str}", delta_color="off")
-    s3.metric(
-        f"현재 {primary_col} / 저점지수",
-        f"{plot_df[primary_col].iloc[-1]:,.2f} pt",
-        f"저점지수 {plot_df['BOTTOM_INDEX'].iloc[-1]:.1f}점",
-        delta_color="off",
-    )
+    breakout_rows = []
+    for label, dt_hit, cond_txt in cross_specs:
+        if dt_hit is not None and dt_hit in plot_df.index:
+            hit_idx_val = idx_plot.loc[dt_hit]
+            hit_bot_val = bottom_plot.loc[dt_hit]
+            breakout_rows.append({
+                "돌파 구분": label,
+                "돌파 기준": cond_txt,
+                "최근 돌파 일자": dt_hit.strftime("%Y-%m-%d"),
+                f"당시 {target_idx}": f"{hit_idx_val:,.2f} pt" if pd.notna(hit_idx_val) else "-",
+                "당시 통합저점지수": f"{hit_bot_val:.1f} 점" if pd.notna(hit_bot_val) else "-",
+            })
+        else:
+            breakout_rows.append({
+                "돌파 구분": label,
+                "돌파 기준": cond_txt,
+                "최근 돌파 일자": "조회 기간 내 없음",
+                f"당시 {target_idx}": "-",
+                "당시 통합저점지수": "-",
+            })
 
-    st.caption(
-        "💡 활용 팁: 통합저점 지수가 높을수록(≥매수선) 공포·자금위축·저평가에 따른 분할매수 관점, "
-        "낮을수록(≤과열매도경계선) 유동성·신용·관심 과열에 따른 비중축소·차익실현 점검 관점으로 함께 보세요."
-    )
+    st.dataframe(pd.DataFrame(breakout_rows), use_container_width=True, hide_index=True)
 
 
 def render():
@@ -1282,7 +1314,7 @@ def render():
     ])
 
     with tab_cmp:
-        _render_bottom_vs_index_tab(plot_df, target_market, buy_threshold)
+        _render_bottom_vs_index_tab(full_df, plot_df, target_market, buy_threshold)
 
     with tab1:
         fig_money = make_subplots(specs=[[{"secondary_y": True}]])
