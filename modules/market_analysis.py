@@ -1029,7 +1029,7 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
         row_heights=[0.72, 0.28],
         specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
         subplot_titles=(
-            f"{target_idx} 지수(기본축, 50·200일선 실선) vs 통합저점 지수(보조축)",
+            f"{target_idx} 지수(기본축, 50·200일선 실선) vs 통합저점 지수(보조축·역축)",
             vol_label,
         ),
     )
@@ -1069,12 +1069,12 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
         secondary_y=False,
     )
 
-    # 보조축(row=1, secondary_y=True): 통합저점 지수 (0~100점)
+    # 보조축(row=1, secondary_y=True): 통합저점 지수 (역축: 0~100점 반전)
     fig_cmp.add_trace(
         go.Scatter(
             x=plot_df.index,
             y=bottom_plot,
-            name="통합저점 지수 (보조축)",
+            name="통합저점 지수 (보조축·역축)",
             line=dict(color="#f97316", width=1.9, dash="solid"),
         ),
         row=1,
@@ -1105,7 +1105,15 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
         margin=dict(l=20, r=20, t=55, b=20),
     )
     fig_cmp.update_yaxes(title_text=f"{target_idx} 지수 (pt)", row=1, col=1, secondary_y=False)
-    fig_cmp.update_yaxes(title_text="통합저점 지수 (0~100점)", range=[0, 105], row=1, col=1, secondary_y=True, showgrid=False)
+    fig_cmp.update_yaxes(
+        title_text="통합저점 지수 (역축, 0~100점)",
+        range=[105, 0],
+        autorange="reversed",
+        row=1,
+        col=1,
+        secondary_y=True,
+        showgrid=False,
+    )
     fig_cmp.update_yaxes(title_text="거래대금 (조원)", row=2, col=1)
     st.plotly_chart(fig_cmp, use_container_width=True)
 
