@@ -1,7 +1,6 @@
 from datetime import datetime
 from io import BytesIO
 import json
-import os
 from pathlib import Path
 import urllib.parse
 from zoneinfo import ZoneInfo
@@ -9,64 +8,22 @@ from zoneinfo import ZoneInfo
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 import pandas as pd
-import requests
 import streamlit as st
+
+from firebase_store import is_firebase_configured, load_from_firebase, save_to_firebase
 
 # 사이드바 라디오 버튼에 표시될 메뉴명
 MENU_NAME = "기업별 관심 블로그"
+
+# Firebase Realtime Database 노드 경로 (navigator_tags와 분리)
+FIREBASE_NODE_PATH = "company_blogs"
 
 # 데이터 저장 경로 (로컬 캐시/백업용 - 컨테이너 재시작 시 휘발될 수 있음)
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_FILE = DATA_DIR / "company_blogs.json"
 KST = ZoneInfo("Asia/Seoul")
 
-# GitHub Gist 영속 저장 설정
-NAVIGATOR_GIST_FILENAME = "must_read_blogs.json"
-GITHUB_API_BASE = "https://api.github.com"
-
 EXCEL_COLUMNS = ["기업명", "제목", "블로그 URL", "메모", "등록일시"]
-
-
-def _get_secret_or_env(key: str, default: str = "") -> str:
-    """세션 런타임값 -> Streamlit secrets -> 환경변수 순으로 설정값을 읽습니다."""
-    runtime_key = f"_runtime_{key}"
-    try:
-        if runtime_key in st.session_state:
-            r_val = str(st.session_state[runtime_key]).strip()
-            if r_val:
-                return r_val
-    except Exception:
-        pass
-
-    try:
-        if hasattr(st, "secrets") and key in st.secrets:
-            val = str(st.secrets[key]).strip()
-            if val:
-                return val
-    except Exception:
-        pass
-
-    env_val = str(os.environ.get(key, "")).strip()
-    return env_val if env_val else default
-
-
-def _get_gist_config() -> tuple[str, str, str]:
-    """(NAVIGATOR_GITHUB_TOKEN, NAVIGATOR_GIST_ID, NAVIGATOR_GIST_FILENAME) 반환"""
-    token = _get_secret_or_env("NAVIGATOR_GITHUB_TOKEN", "")
-    gist_id = _get_secret_or_env("NAVIGATOR_GIST_ID", "")
-    filename = (
-        _get_secret_or_env("NAVIGATOR_GIST_FILENAME", NAVIGATOR_GIST_FILENAME)
-        or NAVIGATOR_GIST_FILENAME
-    )
-    return token, gist_id, filename
-
-
-def _github_headers(token: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
 
 
 def _load_local_blogs() -> list[dict]:
@@ -92,183 +49,70 @@ def _save_local_blogs(blogs: list[dict]) -> None:
         pass
 
 
-def _parse_blogs_json_text(raw_text: str) -> list[dict]:
-    parsed = json.loads(raw_text)
-    if isinstance(parsed, list):
-        return [x for x in parsed if isinstance(x, dict)]
-    if isinstance(parsed, dict) and isinstance(parsed.get("blogs"), list):
-        return [x for x in parsed["blogs"] if isinstance(x, dict)]
+def _parse_blogs_payload(raw_data: object) -> list[dict]:
+    """Firebase 또는 JSON에서 읽어온 데이터를 리스트[dict] 형태로 정규화합니다."""
+    if isinstance(raw_data, list):
+        return [x for x in raw_data if isinstance(x, dict)]
+    if isinstance(raw_data, dict):
+        if isinstance(raw_data.get("blogs"), list):
+            return [x for x in raw_data["blogs"] if isinstance(x, dict)]
+        return [v for v in raw_data.values() if isinstance(v, dict)]
     return []
-
-
-def _fetch_blogs_from_gist(
-    token: str, gist_id: str, filename: str
-) -> tuple[bool, list[dict], str]:
-    """GitHub Gist에서 must_read_blogs.json 내용을 조회합니다."""
-    if not gist_id:
-        return False, [], "NAVIGATOR_GIST_ID가 설정되지 않았습니다."
-
-    headers = (
-        _github_headers(token)
-        if token
-        else {"Accept": "application/vnd.github+json"}
-    )
-    try:
-        resp = requests.get(
-            f"{GITHUB_API_BASE}/gists/{gist_id}", headers=headers, timeout=15
-        )
-        if resp.status_code != 200:
-            return (
-                False,
-                [],
-                f"Gist 조회 실패 (HTTP {resp.status_code}): {resp.text[:200]}",
-            )
-
-        payload = resp.json()
-        files = payload.get("files") or {}
-        target_file = files.get(filename)
-
-        if not target_file:
-            for f_obj in files.values():
-                if isinstance(f_obj, dict) and f_obj.get("filename") == filename:
-                    target_file = f_obj
-                    break
-
-        if not target_file:
-            return True, [], ""
-
-        content = target_file.get("content")
-        # Gist 파일이 크거나 truncated 된 경우 raw_url로 전체 본문 조회
-        if (content is None or target_file.get("truncated")) and target_file.get(
-            "raw_url"
-        ):
-            raw_resp = requests.get(target_file["raw_url"], timeout=15)
-            raw_resp.raise_for_status()
-            content = raw_resp.text
-
-        if not content or not str(content).strip():
-            return True, [], ""
-
-        return True, _parse_blogs_json_text(str(content)), ""
-    except Exception as e:
-        return False, [], f"Gist 조회 중 오류 발생: {e}"
-
-
-def _push_blogs_to_gist(
-    blogs: list[dict],
-    token: str,
-    gist_id: str,
-    filename: str,
-) -> tuple[bool, str, str]:
-    """
-    GitHub Gist에 must_read_blogs.json을 저장합니다.
-    gist_id가 없으면 새 Gist를 생성하고 새 gist_id를 반환합니다.
-    반환: (성공여부, 갱신된 gist_id, 안내/오류 메시지)
-    """
-    if not token:
-        return (
-            False,
-            gist_id,
-            "NAVIGATOR_GITHUB_TOKEN이 없어 로컬 저장만 수행했습니다. Streamlit 재시작 시 초기화될 수 있습니다.",
-        )
-
-    serialized = json.dumps(blogs, ensure_ascii=False, indent=2)
-    headers = _github_headers(token)
-
-    try:
-        if gist_id:
-            resp = requests.patch(
-                f"{GITHUB_API_BASE}/gists/{gist_id}",
-                headers=headers,
-                json={"files": {filename: {"content": serialized}}},
-                timeout=15,
-            )
-            if resp.status_code in (200, 201):
-                return True, gist_id, ""
-            return (
-                False,
-                gist_id,
-                f"Gist 업데이트 실패 (HTTP {resp.status_code}): {resp.text[:200]}",
-            )
-
-        create_resp = requests.post(
-            f"{GITHUB_API_BASE}/gists",
-            headers=headers,
-            json={
-                "description": "Company Interest Blogs Storage",
-                "public": False,
-                "files": {filename: {"content": serialized}},
-            },
-            timeout=15,
-        )
-        if create_resp.status_code in (200, 201):
-            created_id = str(create_resp.json().get("id", "")).strip()
-            msg = (
-                f"새 Gist가 생성되었습니다 (`NAVIGATOR_GIST_ID = \"{created_id}\"`). "
-                f"Streamlit 재시작 후에도 유지되도록 `.streamlit/secrets.toml` 또는 환경변수에 등록해 주세요."
-                if created_id
-                else "새 Gist가 생성되었습니다."
-            )
-            return True, created_id, msg
-        return (
-            False,
-            gist_id,
-            f"Gist 생성 실패 (HTTP {create_resp.status_code}): {create_resp.text[:200]}",
-        )
-    except Exception as e:
-        return False, gist_id, f"Gist 저장 중 오류 발생: {e}"
 
 
 def _load_blogs(force_refresh: bool = False) -> list[dict]:
     """
     저장된 기업별 관심 블로그 목록을 불러옵니다.
-    - gist_id가 있으면 매 초기화 시 Gist(must_read_blogs.json)에서 최신 데이터를 우선 로드합니다.
-    - Gist 조회 실패 시 기존 캐시 또는 로컬 백업을 폴백으로 사용합니다.
+    - Firebase 설정 시 매 초기화 또는 새로고침 시 Firebase Realtime Database에서 우선 로드합니다.
+    - Firebase 조회 실패 시 캐시 또는 로컬 백업을 폴백으로 사용합니다.
     """
-    token, gist_id, filename = _get_gist_config()
+    firebase_ready = is_firebase_configured()
 
     if force_refresh or "company_blogs_cache" not in st.session_state:
-        if gist_id:
-            ok, gist_blogs, err_msg = _fetch_blogs_from_gist(token, gist_id, filename)
-            if ok:
-                st.session_state["company_blogs_cache"] = gist_blogs
-                st.session_state["company_blogs_source"] = "gist"
-                _save_local_blogs(gist_blogs)
+        if firebase_ready:
+            remote_raw = load_from_firebase(FIREBASE_NODE_PATH, default=[])
+            if remote_raw is not None:
+                fb_blogs = _parse_blogs_payload(remote_raw)
+                st.session_state["company_blogs_cache"] = fb_blogs
+                st.session_state["company_blogs_source"] = "firebase"
+                st.session_state["company_blogs_msg"] = f"Firebase 동기화 활성 ({FIREBASE_NODE_PATH})"
+                _save_local_blogs(fb_blogs)
             else:
                 local_blogs = _load_local_blogs()
                 st.session_state["company_blogs_cache"] = local_blogs
                 st.session_state["company_blogs_source"] = "local_fallback"
-                st.warning(f"{err_msg} — 로컬 백업 데이터를 불러옵니다.")
+                st.session_state["company_blogs_msg"] = "Firebase 조회 실패 — 로컬 백업 캐시 사용 중"
         else:
             local_blogs = _load_local_blogs()
             st.session_state["company_blogs_cache"] = local_blogs
             st.session_state["company_blogs_source"] = "local_only"
+            st.session_state["company_blogs_msg"] = "Firebase 미설정 — 로컬 저장소 사용 중"
 
     return list(st.session_state.get("company_blogs_cache") or [])
 
 
 def _save_blogs(blogs: list[dict]) -> None:
-    """목록을 세션·로컬 백업 및 GitHub Gist(must_read_blogs.json)에 저장합니다."""
+    """목록을 세션·로컬 백업 및 Firebase Realtime Database에 저장합니다."""
     st.session_state["company_blogs_cache"] = blogs
     _save_local_blogs(blogs)
 
-    token, gist_id, filename = _get_gist_config()
-    ok, updated_gist_id, info_msg = _push_blogs_to_gist(
-        blogs, token, gist_id, filename
-    )
-
-    if updated_gist_id and updated_gist_id != gist_id:
-        st.session_state["_runtime_NAVIGATOR_GIST_ID"] = updated_gist_id
-        os.environ["NAVIGATOR_GIST_ID"] = updated_gist_id
-        st.session_state["company_blogs_source"] = "gist"
-    elif ok:
-        st.session_state["company_blogs_source"] = "gist"
-
-    if info_msg:
-        st.info(info_msg)
-    if not ok and token:
+    if not is_firebase_configured():
+        st.session_state["company_blogs_source"] = "local_only"
+        st.session_state["company_blogs_msg"] = "FIREBASE_DB_URL 미설정 (로컬만 저장됨)"
         st.warning(
-            "GitHub Gist 동기화에 실패했습니다. 현재 세션/로컬에는 반영되었으나 재시작 시 유실될 수 있습니다."
+            "FIREBASE_DB_URL이 설정되지 않아 로컬에만 저장되었습니다. 앱 재실행 시 초기화될 수 있습니다."
+        )
+        return
+
+    ok, msg = save_to_firebase(FIREBASE_NODE_PATH, blogs)
+    if ok:
+        st.session_state["company_blogs_source"] = "firebase"
+        st.session_state["company_blogs_msg"] = msg
+    else:
+        st.session_state["company_blogs_source"] = "local_fallback"
+        st.session_state["company_blogs_msg"] = f"로컬 저장 완료 / {msg}"
+        st.warning(
+            f"{msg} — 현재 세션/로컬에는 반영되었으나 Firebase 연결 상태를 확인해 주세요."
         )
 
 
@@ -465,61 +309,26 @@ def _parse_uploaded_blogs_excel(
     return parsed_items, warnings
 
 
-def _render_persistence_settings(token: str, gist_id: str, filename: str) -> None:
-    """재시작 시 초기화 방지를 위한 저장소 상태 및 Gist 설정 도구를 렌더링합니다."""
-    source_label = {
-        "gist": "GitHub Gist 동기화됨",
-        "local_fallback": "로컬 백업 폴백(Gist 조회 실패)",
-        "local_only": "로컬 전용(Gist 미설정 - 재시작 시 초기화 위험)",
-    }.get(st.session_state.get("company_blogs_source", ""), "확인 중")
+def _render_persistence_status() -> None:
+    """재시작 시 초기화 방지를 위한 Firebase 저장소 상태 및 수동 새로고침 버튼을 렌더링합니다."""
+    status_msg = st.session_state.get("company_blogs_msg", "확인 중")
+    source_key = st.session_state.get("company_blogs_source", "")
 
-    st.caption(
-        f"저장소 상태: **{source_label}** · Gist ID `{gist_id or '미설정'}` · "
-        f"파일 `{filename}` · 토큰 `{'설정됨' if token else '미설정'}`"
-    )
-
-    if not token or not gist_id:
-        st.warning(
-            "Streamlit 재시작 시에도 값이 유지되려면 영구 환경변수 또는 `.streamlit/secrets.toml`에 "
-            "`NAVIGATOR_GITHUB_TOKEN`과 `NAVIGATOR_GIST_ID`를 고정해 두는 것이 안전합니다."
+    c_stat, c_btn = st.columns([7.5, 2.5])
+    with c_stat:
+        st.caption(
+            f"저장소 상태: **{status_msg}** · Firebase 경로 `{FIREBASE_NODE_PATH}` · 로컬 백업 `{DATA_FILE}`"
         )
+    with c_btn:
+        if st.button("🔄 Firebase 다시 불러오기", key="reload_from_firebase_blogs_btn", use_container_width=True):
+            _load_blogs(force_refresh=True)
+            st.rerun()
 
-    with st.expander("⚙️ 영구 저장(GitHub Gist) 설정 및 동기화", expanded=False):
-        c_btn1, c_btn2 = st.columns([1.2, 2.8])
-        with c_btn1:
-            if st.button("🔄 Gist에서 다시 불러오기", key="reload_from_gist_btn"):
-                _load_blogs(force_refresh=True)
-                st.rerun()
-        with c_btn2:
-            st.caption(
-                "아래 입력란에 Gist ID를 입력해 현재 세션에 즉시 연결할 수 있습니다. "
-                "영구 유지하려면 `secrets.toml` 또는 서버 환경변수에도 동일하게 등록하세요."
-            )
-
-        with st.form("gist_runtime_config_form"):
-            input_gist_id = st.text_input(
-                "NAVIGATOR_GIST_ID",
-                value=gist_id,
-                placeholder="예: a1b2c3d4e5f6...",
-            )
-            input_token = st.text_input(
-                "NAVIGATOR_GITHUB_TOKEN (선택 - 현재 세션 적용용)",
-                value=token,
-                type="password",
-                placeholder="gist 권한이 있는 GitHub Personal Access Token",
-            )
-            if st.form_submit_button("적용 및 Gist 불러오기"):
-                clean_gid = input_gist_id.strip()
-                clean_tok = input_token.strip()
-                st.session_state["_runtime_NAVIGATOR_GIST_ID"] = clean_gid
-                if clean_gid:
-                    os.environ["NAVIGATOR_GIST_ID"] = clean_gid
-                if clean_tok:
-                    st.session_state["_runtime_NAVIGATOR_GITHUB_TOKEN"] = clean_tok
-                    os.environ["NAVIGATOR_GITHUB_TOKEN"] = clean_tok
-                _load_blogs(force_refresh=True)
-                st.success("Gist 설정을 적용하고 데이터를 불러왔습니다.")
-                st.rerun()
+    if source_key == "local_only":
+        st.warning(
+            "Streamlit Cloud 재실행·슬립 복귀 시 로컬 파일이 초기화될 수 있습니다. "
+            "Secrets에 `FIREBASE_DB_URL`이 설정되어 있는지 확인해 주세요."
+        )
 
 
 def _render_excel_import_section(blogs: list[dict]) -> None:
@@ -529,7 +338,7 @@ def _render_excel_import_section(blogs: list[dict]) -> None:
     ):
         st.caption(
             "다운로드한 엑셀 파일(`기업별_읽어야할_블로그_오늘날짜.xlsx`)을 업로드하면 "
-            "목록에 반영하고 GitHub Gist에도 저장합니다."
+            "목록에 반영하고 Firebase에도 저장합니다."
         )
         import_mode = st.radio(
             "가져오기 방식",
@@ -748,13 +557,11 @@ def render():
 
     st.markdown("## 📝 기업별 관심 블로그 관리 및 조회")
     st.caption(
-        f"기업명과 관련 블로그 URL을 등록하고, GitHub Gist (`{NAVIGATOR_GIST_FILENAME}`) 및 엑셀 파일로 관리합니다."
+        f"기업명과 관련 블로그 URL을 등록하고, Firebase (`{FIREBASE_NODE_PATH}`) 및 엑셀 파일로 관리합니다."
     )
 
-    token, gist_id, filename = _get_gist_config()
-    _render_persistence_settings(token, gist_id, filename)
-
     blogs = _load_blogs()
+    _render_persistence_status()
 
     # 1. 신규 블로그 등록 & 엑셀 업로드 가져오기
     _render_add_form(blogs)
