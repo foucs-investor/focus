@@ -1,7 +1,6 @@
 # modules/navigator.py
 from datetime import datetime
 from io import BytesIO
-import base64
 import json
 import os
 from pathlib import Path
@@ -20,8 +19,11 @@ import requests
 import streamlit as st
 import yfinance as yf
 
+from firebase_store import is_firebase_configured, load_from_firebase, save_to_firebase
+
 # 사이드바 라디오 버튼에 표시될 메뉴명
 MENU_NAME = "navigator"
+FIREBASE_NODE_PATH = "navigator_tags"
 KST = ZoneInfo("Asia/Seoul")
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
 
@@ -99,158 +101,8 @@ FALLBACK_KR_STOCKS: list[dict[str, str]] = [
 
 
 # ==============================================================================
-# 외부 영구 저장소 (GitHub Gist / Repo) & 로컬 JSON 로드/세이브
+# Firebase 영구 저장소 & 로컬 JSON 캐시 로드/세이브
 # ==============================================================================
-def _get_secret_or_env(key: str) -> str:
-    runtime_key = f"_runtime_{key}"
-    try:
-        if runtime_key in st.session_state and st.session_state[runtime_key]:
-            return str(st.session_state[runtime_key]).strip()
-    except Exception:
-        pass
-    try:
-        if key in st.secrets and st.secrets[key]:
-            return str(st.secrets[key]).strip()
-        for sec_val in st.secrets.values():
-            if hasattr(sec_val, "get") and sec_val.get(key):
-                return str(sec_val.get(key)).strip()
-    except Exception:
-        pass
-    return str(os.environ.get(key) or "").strip()
-
-
-def _get_cloud_storage_config() -> dict[str, str]:
-    token = _get_secret_or_env("NAVIGATOR_GITHUB_TOKEN") or _get_secret_or_env("GITHUB_TOKEN")
-    gist_id = _get_secret_or_env("NAVIGATOR_GIST_ID")
-    gist_filename = _get_secret_or_env("NAVIGATOR_GIST_FILENAME") or "navigator_tags.json"
-    repo = _get_secret_or_env("NAVIGATOR_GITHUB_REPO")
-    repo_path = _get_secret_or_env("NAVIGATOR_GITHUB_PATH") or "data/navigator_tags.json"
-    branch = _get_secret_or_env("NAVIGATOR_GITHUB_BRANCH") or "main"
-    return {
-        "token": token,
-        "gist_id": gist_id,
-        "gist_filename": gist_filename,
-        "repo": repo,
-        "repo_path": repo_path,
-        "branch": branch,
-    }
-
-
-def _gh_headers(token: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-
-
-def _load_from_github(cfg: dict[str, str]) -> list[dict] | None:
-    token = cfg.get("token", "")
-    if not token:
-        return None
-
-    # 1) GitHub Gist 우선 조회
-    if cfg.get("gist_id"):
-        try:
-            url = f"https://api.github.com/gists/{cfg['gist_id']}"
-            resp = requests.get(url, headers=_gh_headers(token), timeout=10)
-            resp.raise_for_status()
-            files = resp.json().get("files") or {}
-            fname = cfg.get("gist_filename") or "navigator_tags.json"
-            target_file = files.get(fname) or next(iter(files.values()), None)
-            if isinstance(target_file, dict):
-                content = target_file.get("content")
-                if (content is None or target_file.get("truncated")) and target_file.get("raw_url"):
-                    raw_resp = requests.get(target_file["raw_url"], timeout=10)
-                    raw_resp.raise_for_status()
-                    content = raw_resp.text
-                if isinstance(content, str) and content.strip():
-                    parsed = json.loads(content)
-                    if isinstance(parsed, list):
-                        return parsed
-                elif isinstance(content, str) and not content.strip():
-                    return []
-        except Exception:
-            return None
-
-    # 2) GitHub Repository 파일 조회
-    if cfg.get("repo"):
-        try:
-            url = f"https://api.github.com/repos/{cfg['repo']}/contents/{cfg['repo_path']}"
-            resp = requests.get(
-                url,
-                headers=_gh_headers(token),
-                params={"ref": cfg.get("branch", "main")},
-                timeout=10,
-            )
-            if resp.status_code == 404:
-                return []
-            resp.raise_for_status()
-            content_b64 = resp.json().get("content", "")
-            if content_b64:
-                decoded = base64.b64decode(content_b64).decode("utf-8")
-                parsed = json.loads(decoded)
-                if isinstance(parsed, list):
-                    return parsed
-        except Exception:
-            return None
-
-    return None
-
-
-def _save_to_github(cfg: dict[str, str], payload_json: str) -> tuple[bool, str, str]:
-    token = cfg.get("token", "")
-    if not token:
-        return False, "", "외부 저장소 미설정 (재시작 시 로컬 파일이 초기화될 수 있습니다)"
-
-    # 1) GitHub Gist 저장
-    if cfg.get("gist_id"):
-        try:
-            fname = cfg.get("gist_filename") or "navigator_tags.json"
-            url = f"https://api.github.com/gists/{cfg['gist_id']}"
-            resp = requests.patch(
-                url,
-                headers=_gh_headers(token),
-                json={"files": {fname: {"content": payload_json}}},
-                timeout=10,
-            )
-            resp.raise_for_status()
-            return True, cfg["gist_id"], "GitHub Gist 영구 저장 완료"
-        except Exception as e:
-            return False, cfg.get("gist_id", ""), f"Gist 저장 실패: {e}"
-
-    # 2) GitHub Repository 파일 저장
-    if cfg.get("repo"):
-        try:
-            url = f"https://api.github.com/repos/{cfg['repo']}/contents/{cfg['repo_path']}"
-            branch = cfg.get("branch", "main")
-            sha = None
-            get_resp = requests.get(
-                url,
-                headers=_gh_headers(token),
-                params={"ref": branch},
-                timeout=10,
-            )
-            if get_resp.status_code == 200:
-                sha = get_resp.json().get("sha")
-
-            body: dict = {
-                "message": f"chore(navigator): update tags ({datetime.now(KST).strftime('%Y-%m-%d %H:%M')})",
-                "content": base64.b64encode(payload_json.encode("utf-8")).decode("ascii"),
-                "branch": branch,
-            }
-            if sha:
-                body["sha"] = sha
-
-            put_resp = requests.put(url, headers=_gh_headers(token), json=body, timeout=10)
-            put_resp.raise_for_status()
-            return True, "", "GitHub 저장소 영구 저장 완료"
-        except Exception as e:
-            return False, "", f"GitHub 저장소 저장 실패: {e}"
-
-    return False, "", "외부 저장소 미설정 (재시작 시 로컬 파일이 초기화될 수 있습니다)"
-
-
 def _ensure_storage_dir() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -295,37 +147,40 @@ def _normalize_record_list(raw_list: list) -> list[dict]:
 
 def _load_records() -> tuple[list[dict], str]:
     _ensure_storage_dir()
-    cfg = _get_cloud_storage_config()
-    remote_raw = _load_from_github(cfg)
+    firebase_ready = is_firebase_configured()
 
-    if remote_raw is not None:
-        cleaned_remote = _normalize_record_list(remote_raw)
-        try:
-            STORAGE_FILE.write_text(
-                json.dumps(cleaned_remote, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
-        return cleaned_remote, "GitHub 클라우드 동기화 활성"
+    if firebase_ready:
+        remote_raw = load_from_firebase(FIREBASE_NODE_PATH, default=[])
+        if isinstance(remote_raw, dict):
+            remote_raw = [v for v in remote_raw.values() if isinstance(v, dict)]
+        if isinstance(remote_raw, list):
+            cleaned_remote = _normalize_record_list(remote_raw)
+            try:
+                STORAGE_FILE.write_text(
+                    json.dumps(cleaned_remote, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+            return cleaned_remote, f"Firebase 클라우드 동기화 활성 ({FIREBASE_NODE_PATH})"
 
     if STORAGE_FILE.exists():
         try:
             raw = json.loads(STORAGE_FILE.read_text(encoding="utf-8"))
             if isinstance(raw, list):
                 status = (
-                    "로컬 저장소 (외부 저장소 미설정 - 앱 재실행 시 초기화 주의)"
-                    if not (cfg.get("gist_id") or cfg.get("repo"))
-                    else "로컬 캐시 (클라우드 연결 확인 필요)"
+                    "로컬 저장소 (Firebase 미설정 - 재실행 시 초기화 주의)"
+                    if not firebase_ready
+                    else "로컬 캐시 (Firebase 연결 확인 필요)"
                 )
                 return _normalize_record_list(raw), status
         except Exception:
             pass
 
     status = (
-        "로컬 저장소 (외부 저장소 미설정 - 앱 재실행 시 초기화 주의)"
-        if not (cfg.get("gist_id") or cfg.get("repo"))
-        else "GitHub 클라우드 연결됨 (빈 데이터)"
+        "로컬 저장소 (Firebase 미설정 - 재실행 시 초기화 주의)"
+        if not firebase_ready
+        else f"Firebase 클라우드 연결됨 ({FIREBASE_NODE_PATH} · 빈 데이터)"
     )
     return [], status
 
@@ -338,12 +193,11 @@ def _save_records(records: list[dict]) -> str:
     except Exception:
         pass
 
-    cfg = _get_cloud_storage_config()
-    _, updated_gid, msg = _save_to_github(cfg, payload)
-    if updated_gid and updated_gid != cfg.get("gist_id"):
-        st.session_state["_runtime_NAVIGATOR_GIST_ID"] = updated_gid
-        os.environ["NAVIGATOR_GIST_ID"] = updated_gid
-    return msg
+    if not is_firebase_configured():
+        return "로컬 저장소만 반영됨 (FIREBASE_DB_URL 미설정)"
+
+    ok, msg = save_to_firebase(FIREBASE_NODE_PATH, records)
+    return msg if ok else f"로컬 저장 완료 / {msg}"
 
 
 def _parse_multi_items(raw_text: str) -> list[str]:
@@ -1514,7 +1368,7 @@ def render():
     with col_title:
         st.markdown("## 🧭 기업별 태그 & 투자아이디어 Navigator")
         st.caption(
-            f"저장 상태: **{storage_status}** | 로컬 경로: `{STORAGE_FILE}` | 등록 기업: **{len(records)}개**"
+            f"저장 상태: **{storage_status}** | 로컬 캐시: `{STORAGE_FILE}` | 등록 기업: **{len(records)}개**"
         )
     with col_dl:
         st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
@@ -1530,10 +1384,10 @@ def render():
             key="nav_download_xlsx_btn",
         )
 
-    if "외부 저장소 미설정" in storage_status:
+    if "Firebase 미설정" in storage_status:
         st.warning(
             "Streamlit Cloud 재실행·슬립 복귀 시 로컬 파일이 초기화될 수 있습니다. "
-            "영구 보관을 원하시면 Secrets에 `NAVIGATOR_GITHUB_TOKEN` + `NAVIGATOR_GIST_ID`를 설정하거나, "
+            "영구 보관을 원하시면 Secrets에 `FIREBASE_DB_URL`을 설정하거나, "
             "우측 상단 버튼으로 **엑셀 파일(.xlsx)**을 백업해 두세요."
         )
 
@@ -2362,4 +2216,15 @@ def render():
                     use_container_width=True,
                     key=f"nav_plotly_chart_{sel_code}_{chart_tf}",
                 )
-st.write("DB 주소:", st.secrets.get("FIREBASE_DB_URL"))
+```[cite: 4]
+
+### 적용 및 확인 방법
+1. `app.py`와 같은 최상위 폴더에 `firebase_store.py`를 두고, `modules/navigator.py`를 위 전체 코드로 교체합니다[cite: 4].
+2. 앱을 실행한 뒤 **navigator** 메뉴에서 기업과 태그를 1건 저장합니다[cite: 4].
+3. Firebase 콘솔의 **Realtime Database → 데이터** 탭에 `navigator_tags` 노드가 생성되었는지 확인한 뒤, 앱을 재실행해도 저장된 항목이 그대로 나타나는지 확인합니다.
+
+<ElicitationsGroup message="다음 진행 방향을 골라 주세요:">
+  <Elicitation label="다른 메뉴 연동 예시 보기" query="다른 메뉴에서도 firebase_store.py를 불러와 서로 다른 구조로 저장하는 예시 보여줘."/>
+  <Elicitation label="보안 규칙 설정 방법 보기" query="Firebase Realtime Database 보안 규칙을 어떻게 설정해야 하는지 알려줘."/>
+  <Elicitation label="저장 상태 표시 확인" query="앱을 재실행했는데 로컬 캐시로 뜨거나 데이터가 안 보이면 무엇부터 확인해야 해?"/>
+</ElicitationsGroup>
