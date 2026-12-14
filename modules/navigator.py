@@ -128,6 +128,12 @@ def _normalize_record_list(raw_list: list) -> list[dict]:
             or item.get("주요가격 급등락 원인")
             or ""
         ).strip()
+        bm_val = str(
+            item.get("bm")
+            or item.get("business_model")
+            or item.get("BM")
+            or ""
+        ).strip()
         cleaned.append({
             "id": str(item.get("id") or f"{code}_{name}"),
             "code": code,
@@ -138,6 +144,7 @@ def _normalize_record_list(raw_list: list) -> list[dict]:
             "tag_descriptions": [str(d).strip() for d in tag_descs if str(d).strip()],
             "schedule": str(item.get("schedule") or "").strip(),
             "idea": str(item.get("idea") or "").strip(),
+            "bm": bm_val,
             "spike_reason": spike_val,
             "peers": str(item.get("peers") or "").strip(),
             "updated_at": str(item.get("updated_at") or ""),
@@ -1077,6 +1084,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         "태그 설명",
         "일정",
         "투자아이디어",
+        "BM",
         "주요가격 급등락 원인",
         "PEERS",
         "FnGuide",
@@ -1109,6 +1117,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         descs_str = "\n".join(rec.get("tag_descriptions", []))
         sched_val = str(rec.get("schedule") or "").strip()
         idea_val = str(rec.get("idea") or "").strip()
+        bm_val = str(rec.get("bm") or "").strip()
         spike_val = str(rec.get("spike_reason") or "").strip()
         peers_val = str(rec.get("peers") or "").strip()
         updated_val = str(rec.get("updated_at") or "").strip()
@@ -1119,6 +1128,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             descs_str.count("\n") + 1 if descs_str else 1,
             sched_val.count("\n") + 1 if sched_val else 1,
             idea_val.count("\n") + 1 if idea_val else 1,
+            bm_val.count("\n") + 1 if bm_val else 1,
             spike_val.count("\n") + 1 if spike_val else 1,
             peers_val.count("\n") + 1 if peers_val else 1,
         )
@@ -1133,6 +1143,7 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             descs_str,
             sched_val,
             idea_val,
+            bm_val,
             spike_val,
             peers_val,
             f"FnGuide-{name_val}" if code_val else "-",
@@ -1149,11 +1160,11 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             if c_idx == 1:
                 cell.alignment = Alignment(horizontal="center", vertical="top")
                 cell.number_format = "@"
-            elif c_idx in {2, 3, 4, 12}:
+            elif c_idx in {2, 3, 4, 13}:
                 cell.alignment = Alignment(horizontal="left", vertical="top")
-            elif c_idx in {5, 6, 7, 8, 9, 10}:
+            elif c_idx in {5, 6, 7, 8, 9, 10, 11}:
                 cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
-            elif c_idx == 11:
+            elif c_idx == 12:
                 cell.alignment = Alignment(horizontal="left", vertical="top")
                 if fg_url:
                     cell.hyperlink = fg_url
@@ -1169,9 +1180,10 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         7: 32,
         8: 40,
         9: 38,
-        10: 30,
-        11: 20,
+        10: 38,
+        11: 30,
         12: 20,
+        13: 20,
     }
     for c_idx, w in col_widths.items():
         ws.column_dimensions[get_column_letter(c_idx)].width = w
@@ -1216,6 +1228,8 @@ def _parse_uploaded_xlsx_records(
             col_map["schedule"] = col
         elif c_norm in {"투자아이디어", "아이디어", "메모", "idea"}:
             col_map["idea"] = col
+        elif c_norm in {"bm", "비즈니스모델", "수익모델", "business_model", "businessmodel"}:
+            col_map["bm"] = col
         elif c_norm in {"주요가격급등락원인", "급등락원인", "가격급등락원인", "spike_reason", "price_driver"}:
             col_map["spike_reason"] = col
         elif c_norm in {"peers", "peer", "피어", "피어그룹", "경쟁사"}:
@@ -1258,6 +1272,7 @@ def _parse_uploaded_xlsx_records(
         raw_descs = str(row[col_map["tag_descriptions"]]).strip() if "tag_descriptions" in col_map else ""
         raw_sched = str(row[col_map["schedule"]]).strip() if "schedule" in col_map else ""
         raw_idea = str(row[col_map["idea"]]).strip() if "idea" in col_map else ""
+        raw_bm = str(row[col_map["bm"]]).strip() if "bm" in col_map else ""
         raw_spike = str(row[col_map["spike_reason"]]).strip() if "spike_reason" in col_map else ""
         raw_peers = str(row[col_map["peers"]]).strip() if "peers" in col_map else ""
         raw_upd = str(row[col_map["updated_at"]]).strip() if "updated_at" in col_map else ""
@@ -1273,6 +1288,7 @@ def _parse_uploaded_xlsx_records(
             "tag_descriptions": _parse_multiline_items(raw_descs),
             "schedule": raw_sched,
             "idea": raw_idea,
+            "bm": raw_bm,
             "spike_reason": raw_spike,
             "peers": raw_peers,
             "updated_at": raw_upd or now_str,
@@ -1325,6 +1341,8 @@ def _merge_or_replace_records(
                 cur["schedule"] = inc["schedule"]
             if inc.get("idea"):
                 cur["idea"] = inc["idea"]
+            if inc.get("bm"):
+                cur["bm"] = inc["bm"]
             if inc.get("spike_reason"):
                 cur["spike_reason"] = inc["spike_reason"]
             if inc.get("peers"):
@@ -1495,6 +1513,7 @@ def render():
         init_descs = "\n".join(editing_rec.get("tag_descriptions", [])) if editing_rec else ""
         init_schedule = editing_rec.get("schedule", "") if editing_rec else ""
         init_idea = editing_rec.get("idea", "") if editing_rec else ""
+        init_bm = editing_rec.get("bm", "") if editing_rec else ""
         init_spike = editing_rec.get("spike_reason", "") if editing_rec else ""
         init_peers = editing_rec.get("peers", "") if editing_rec else ""
 
@@ -1519,7 +1538,9 @@ def render():
                     placeholder="예: 반도체 후공정 / HBM 본더",
                 )
 
-            c_in3, c_in4, c_in5, c_in6, c_in7, c_in8 = st.columns([0.8, 1.05, 0.9, 1.1, 1.15, 0.85])
+            c_in3, c_in4, c_in5, c_in6, c_in7, c_in8, c_in9 = st.columns(
+                [0.8, 1.0, 0.85, 1.05, 1.05, 1.1, 0.85]
+            )
             with c_in3:
                 in_tags = st.text_area(
                     "태그 (필수 · 다수입력가능 · 쉼표/줄바꿈 구분)",
@@ -1549,13 +1570,20 @@ def render():
                     placeholder="핵심 투자 포인트, 밸류에이션, 리스크 요인 등을 자유롭게 메모하세요.",
                 )
             with c_in7:
+                in_bm = st.text_area(
+                    "BM (선택 · 메모장 형태)",
+                    value=init_bm,
+                    height=140,
+                    placeholder="예:\n- 장비 판매 + 소모품/유지보수 수익\n- 고객사 양산 라인 증설 연동 구조",
+                )
+            with c_in8:
                 in_spike = st.text_area(
                     "주요가격 급등락 원인 (선택 · 메모장 형태)",
                     value=init_spike,
                     height=140,
                     placeholder="예:\n- 2026.11 대규모 수주 공시로 급등\n- 차익실현 매물 출회 및 경쟁사 이슈로 단기 조정",
                 )
-            with c_in8:
+            with c_in9:
                 in_peers = st.text_area(
                     "PEERS (선택 · 메모장 형태)",
                     value=init_peers,
@@ -1609,6 +1637,7 @@ def render():
                 clean_ind = (in_industry or "").strip()
                 clean_sched = (in_schedule or "").strip()
                 clean_idea = (in_idea or "").strip()
+                clean_bm = (in_bm or "").strip()
                 clean_spike = (in_spike or "").strip()
                 clean_peers = (in_peers or "").strip()
 
@@ -1634,6 +1663,7 @@ def render():
                     "tag_descriptions": parsed_descs,
                     "schedule": clean_sched,
                     "idea": clean_idea,
+                    "bm": clean_bm,
                     "spike_reason": clean_spike,
                     "peers": clean_peers,
                     "updated_at": now_str,
@@ -1675,7 +1705,7 @@ def render():
     c_search, c_period, c_reset = st.columns([5.5, 2.2, 2.3])
     with c_search:
         keyword_search = st.text_input(
-            "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 일정, 투자아이디어, 급등락원인, PEERS 통합 검색)",
+            "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 일정, 투자아이디어, BM, 급등락원인, PEERS 통합 검색)",
             value="",
             placeholder="검색어를 입력하거나 아래 태그 버튼을 클릭하세요...",
             key="nav_keyword_search_box",
@@ -1761,6 +1791,7 @@ def render():
             or any(kw in d.lower() for d in r.get("tag_descriptions", []))
             or kw in r.get("schedule", "").lower()
             or kw in r.get("idea", "").lower()
+            or kw in r.get("bm", "").lower()
             or kw in r.get("spike_reason", "").lower()
             or kw in r.get("peers", "").lower()
         ]
@@ -1786,7 +1817,7 @@ def render():
 
     with left_col:
         st.markdown(f"### 📋 연결 기업 및 태그 상세 ({len(filtered_records)}건)")
-        st.caption("기업·산업·태그·태그설명·일정·투자아이디어·급등락원인·PEERS를 클릭하면 차트 및 연관 자료가 확장됩니다.")
+        st.caption("기업·산업·태그·태그설명·일정·투자아이디어·BM·급등락원인·PEERS를 클릭하면 차트 및 연관 자료가 확장됩니다.")
 
         for rec in filtered_records:
             rec_id = rec["id"]
@@ -1920,6 +1951,23 @@ def render():
                         }
                         st.rerun()
 
+                bm_txt = rec.get("bm", "")
+                if bm_txt:
+                    short_bm = bm_txt.replace("\n", " ")
+                    short_bm = short_bm if len(short_bm) <= 52 else short_bm[:52] + "..."
+                    if st.button(
+                        f"📊 BM: {short_bm}",
+                        key=f"nav_card_bm_{rec_id}",
+                        use_container_width=True,
+                    ):
+                        st.session_state["nav_selected_record_id"] = rec_id
+                        st.session_state["nav_expand_filter"] = {
+                            "type": "bm",
+                            "value": bm_txt,
+                            "source_company": rec["name"],
+                        }
+                        st.rerun()
+
                 spike_txt = rec.get("spike_reason", "")
                 if spike_txt:
                     short_spike = spike_txt.replace("\n", " ")
@@ -1969,6 +2017,7 @@ def render():
                     st.markdown(
                         f"- **{rel['name']}** ({rel.get('code') or '-'}) | "
                         f"태그: `{', '.join(rel.get('tags', []))}` | "
+                        f"BM: {rel.get('bm') or '-'} | "
                         f"PEERS: {rel.get('peers') or '-'} | "
                         f"급등락원인: {rel.get('spike_reason') or '-'} | "
                         f"아이디어: {rel.get('idea') or '-'}"
@@ -1998,6 +2047,7 @@ def render():
                             + [
                                 r.get("schedule", ""),
                                 r.get("idea", ""),
+                                r.get("bm", ""),
                                 r.get("spike_reason", ""),
                                 r.get("peers", ""),
                             ]
@@ -2028,6 +2078,7 @@ def render():
                                 r.get("industry", ""),
                                 r.get("schedule", ""),
                                 r.get("idea", ""),
+                                r.get("bm", ""),
                                 r.get("spike_reason", ""),
                                 r.get("peers", ""),
                             ]
@@ -2057,6 +2108,7 @@ def render():
                                 r.get("industry", ""),
                                 r.get("schedule", ""),
                                 r.get("idea", ""),
+                                r.get("bm", ""),
                                 r.get("spike_reason", ""),
                                 r.get("peers", ""),
                             ]
@@ -2070,6 +2122,35 @@ def render():
                         st.markdown(
                             f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
                             f"태그: `{', '.join(rel.get('tags', []))}`"
+                        )
+            elif exp_type == "bm":
+                st.info(f"**[{exp_state.get('source_company', '')}] BM 메모 전문:**\n\n{exp_val}")
+                kw_tokens = [w for w in re.split(r"[\s,/()·\-:]+", exp_val) if len(w) >= 2][:6]
+                related = [
+                    r
+                    for r in records
+                    if r.get("name") != exp_state.get("source_company")
+                    and any(
+                        tok.lower()
+                        in " ".join(
+                            r.get("tags", [])
+                            + [
+                                r.get("industry", ""),
+                                r.get("bm", ""),
+                                r.get("idea", ""),
+                                r.get("spike_reason", ""),
+                                r.get("peers", ""),
+                            ]
+                        ).lower()
+                        for tok in kw_tokens
+                    )
+                ]
+                if related:
+                    st.markdown(f"**유사 BM 키워드 연관 기업 ({len(related)}개):**")
+                    for rel in related:
+                        st.markdown(
+                            f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
+                            f"BM: {rel.get('bm') or '-'}"
                         )
             elif exp_type == "spike_reason":
                 st.info(f"**[{exp_state.get('source_company', '')}] 주요가격 급등락 원인 전문:**\n\n{exp_val}")
@@ -2086,6 +2167,7 @@ def render():
                                 r.get("industry", ""),
                                 r.get("spike_reason", ""),
                                 r.get("idea", ""),
+                                r.get("bm", ""),
                                 r.get("peers", ""),
                             ]
                         ).lower()
@@ -2114,6 +2196,7 @@ def render():
                                 r.get("industry", ""),
                                 r.get("peers", ""),
                                 r.get("idea", ""),
+                                r.get("bm", ""),
                                 r.get("spike_reason", ""),
                             ]
                             + r.get("tags", [])
@@ -2138,6 +2221,7 @@ def render():
                         f"- **태그 설명:** {' / '.join(sel_obj.get('tag_descriptions', [])) or '-'}\n"
                         f"- **일정:** {sel_obj.get('schedule') or '-'}\n"
                         f"- **투자아이디어:** {sel_obj.get('idea') or '-'}\n"
+                        f"- **BM:** {sel_obj.get('bm') or '-'}\n"
                         f"- **주요가격 급등락 원인:** {sel_obj.get('spike_reason') or '-'}\n"
                         f"- **PEERS:** {sel_obj.get('peers') or '-'}"
                     )
@@ -2176,6 +2260,8 @@ def render():
             st.warning(f"📅 **일정:**\n\n{selected_rec['schedule']}")
         if selected_rec.get("idea"):
             st.info(f"💡 **투자아이디어:**\n\n{selected_rec['idea']}")
+        if selected_rec.get("bm"):
+            st.info(f"📊 **BM:**\n\n{selected_rec['bm']}")
         if selected_rec.get("spike_reason"):
             st.warning(f"⚡ **주요가격 급등락 원인:**\n\n{selected_rec['spike_reason']}")
         if selected_rec.get("peers"):
@@ -2216,5 +2302,3 @@ def render():
                     use_container_width=True,
                     key=f"nav_plotly_chart_{sel_code}_{chart_tf}",
                 )
-
-
