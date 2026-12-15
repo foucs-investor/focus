@@ -289,11 +289,8 @@ def _extract_project_id_from_candidates() -> str:
     return ""
 
 
-def _fetch_firebase_recommended_links() -> tuple[bool, list[dict], str]:
-    """
-    Firebase Realtime Database 또는 Firestore REST API에서 추천링크 데이터를 조회합니다.
-    데이터가 있는 경로를 우선 반환하며, 모든 경로가 비어 있으면 그 사실을 알립니다.
-    """
+def _get_firebase_connection_info() -> tuple[list[str], str, str, str]:
+    """Firebase RTDB 후보 URL, 경로, 인증 토큰, 프로젝트 ID를 반환합니다."""
     db_url = ""
     for url_key in (
         "FIREBASE_DATABASE_URL",
@@ -328,8 +325,114 @@ def _fetch_firebase_recommended_links() -> tuple[bool, list[dict], str]:
         rtdb_bases.append(f"https://{project_id}-default-rtdb.firebaseio.com")
         rtdb_bases.append(f"https://{project_id}.firebaseio.com")
 
+    return rtdb_bases, db_path, auth_token, project_id
+
+
+def _sanitize_firebase_key(raw_key: str) -> str:
+    """Firebase Realtime Database 키에 허용되지 않는 문자(.$#[]/)를 치환합니다."""
+    cleaned = re.sub(r"[.$#\[\]/]", "_", str(raw_key or "").strip())
+    return cleaned[:120] if cleaned else "item"
+
+
+def _push_recommended_to_firebase(entries: list[dict]) -> tuple[bool, str]:
+    """
+    저장할 추천링크 항목들을 Firebase Realtime Database 또는 Firestore에 저장합니다.
+    """
+    if not entries:
+        return True, ""
+
+    rtdb_bases, db_path, auth_token, project_id = _get_firebase_connection_info()
+    target_path = db_path or "recommended_links"
+    params = {"auth": auth_token} if auth_token else None
+
+    last_err = ""
+    for base in rtdb_bases:
+        try:
+            all_ok = True
+            for entry in entries:
+                doc_id = _sanitize_firebase_key(
+                    entry.get("id")
+                    or f"{entry.get('company', '')}_{entry.get('url', '')}"
+                )
+                payload = {
+                    "id": str(entry.get("id") or doc_id),
+                    "company": str(entry.get("company") or ""),
+                    "url": str(entry.get("url") or ""),
+                    "title": str(entry.get("title") or ""),
+                    "memo": str(entry.get("memo") or ""),
+                    "created_at": str(entry.get("created_at") or ""),
+                }
+                put_url = f"{base}/{target_path}/{doc_id}.json"
+                resp = requests.put(put_url, params=params, json=payload, timeout=10)
+                if resp.status_code not in (200, 201):
+                    all_ok = False
+                    last_err = f"RTDB HTTP {resp.status_code}: {resp.text[:120]}"
+                    break
+            if all_ok:
+                return (
+                    True,
+                    f"Firebase RTDB (`/{target_path}`)에 {len(entries)}건 저장 완료",
+                )
+        except Exception as exc:
+            last_err = f"RTDB 오류: {exc}"
+
+    if project_id:
+        try:
+            fs_params = {"key": auth_token} if auth_token else None
+            all_ok = True
+            for entry in entries:
+                doc_id = _sanitize_firebase_key(
+                    entry.get("id")
+                    or f"{entry.get('company', '')}_{entry.get('url', '')}"
+                )
+                fs_url = (
+                    f"https://firestore.googleapis.com/v1/projects/{project_id}"
+                    f"/databases/(default)/documents/{target_path}/{doc_id}"
+                )
+                fs_body = {
+                    "fields": {
+                        "id": {"stringValue": str(entry.get("id") or doc_id)},
+                        "company": {"stringValue": str(entry.get("company") or "")},
+                        "url": {"stringValue": str(entry.get("url") or "")},
+                        "title": {"stringValue": str(entry.get("title") or "")},
+                        "memo": {"stringValue": str(entry.get("memo") or "")},
+                        "created_at": {
+                            "stringValue": str(entry.get("created_at") or "")
+                        },
+                    }
+                }
+                resp = requests.patch(
+                    fs_url, params=fs_params, json=fs_body, timeout=10
+                )
+                if resp.status_code not in (200, 201):
+                    all_ok = False
+                    last_err = f"Firestore HTTP {resp.status_code}: {resp.text[:120]}"
+                    break
+            if all_ok:
+                return (
+                    True,
+                    f"Firebase Firestore (`{target_path}`)에 {len(entries)}건 저장 완료",
+                )
+        except Exception as exc:
+            last_err = f"Firestore 오류: {exc}"
+
+    detail = f" ({last_err})" if last_err else ""
+    return (
+        False,
+        f"Firebase 저장 실패: FIREBASE_DATABASE_URL 또는 FIREBASE_PROJECT_ID 설정/권한을 확인해 주세요.{detail}",
+    )
+
+
+def _fetch_firebase_recommended_links() -> tuple[bool, list[dict], str]:
+    """
+    Firebase Realtime Database 또는 Firestore REST API에서 추천링크 데이터를 조회합니다.
+    데이터가 있는 경로를 우선 반환하며, 모든 경로가 비어 있으면 그 사실을 알립니다.
+    """
+    rtdb_bases, db_path, auth_token, project_id = _get_firebase_connection_info()
+
     path_candidates = [
         db_path,
+        "recommended_links",
         "company_blogs",
         "must_read_blogs",
         "blogs",
@@ -478,7 +581,8 @@ def _save_recommended_blogs(
 ) -> tuple[list[str], list[str], str]:
     """
     체크된 블로그 행들을 기존 must_read_blogs.json과 비교해
-    중복 주소(블로그 홈 기준)는 건너뛰고 신규 항목만 저장합니다.
+    중복 주소(블로그 홈 기준)는 건너뛰고 신규 항목만 저장하며,
+    Firebase(RTDB / Firestore)에도 동시에 저장합니다.
     반환: (저장된_목록, 이미_등록된_목록, 추가안내메시지)
     """
     existing_blogs = _load_must_read_blogs(force_refresh=True)
@@ -490,6 +594,7 @@ def _save_recommended_blogs(
 
     added_items: list[str] = []
     duplicate_items: list[str] = []
+    entries_to_push: list[dict] = []
     now_dt = datetime.now(KST)
     clean_company = (company_name or "").strip() or "미분류"
 
@@ -514,13 +619,20 @@ def _save_recommended_blogs(
             "created_at": now_dt.strftime("%Y-%m-%d %H:%M"),
         }
         existing_blogs.insert(0, entry)
+        entries_to_push.append(entry)
         added_items.append(f"{clean_company} - {title_str} ({root_key})")
 
-    extra_msg = ""
-    if added_items:
-        _, extra_msg = _save_must_read_blogs(existing_blogs)
+    status_parts: list[str] = []
+    if entries_to_push:
+        _, gist_msg = _save_must_read_blogs(existing_blogs)
+        if gist_msg:
+            status_parts.append(gist_msg)
 
-    return added_items, duplicate_items, extra_msg
+        _, fb_msg = _push_recommended_to_firebase(entries_to_push)
+        if fb_msg:
+            status_parts.append(fb_msg)
+
+    return added_items, duplicate_items, " · ".join(status_parts)
 
 
 # ==============================================================================
@@ -1854,7 +1966,7 @@ def _render_search_results_section(search_state: dict) -> None:
         st.subheader(f"📋 수집 결과 목록 ({len(result_df)}건)")
         st.caption(
             f"조회 기간: {start_str} ~ {end_str} · `추천링크` 체크 후 저장하면 "
-            f"`must_read_blogs.json`에 기업명(`{resolved_name or clean_kw}`)과 블로그 주소가 저장됩니다."
+            f"`must_read_blogs.json` 및 Firebase에 기업명(`{resolved_name or clean_kw}`)과 블로그 주소가 저장됩니다."
         )
 
         editor_df = result_df.copy()
@@ -1875,7 +1987,7 @@ def _render_search_results_section(search_state: dict) -> None:
                 ),
                 "추천링크": st.column_config.CheckboxColumn(
                     "추천링크",
-                    help="체크한 항목을 must_read_blogs.json에 저장합니다.",
+                    help="체크한 항목을 must_read_blogs.json 및 Firebase에 저장합니다.",
                     default=False,
                     width="small",
                 ),
@@ -1884,7 +1996,7 @@ def _render_search_results_section(search_state: dict) -> None:
         )
 
         if st.button(
-            "💾 체크한 추천링크 저장 (must_read_blogs.json)",
+            "💾 체크한 추천링크 저장 (must_read_blogs.json + Firebase)",
             type="primary",
             use_container_width=True,
             key=f"save_rec_blogs_btn_{search_state['search_id']}",
