@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 import html
 import io
 import json
+import os
 from pathlib import Path
 import re
 import urllib.parse
@@ -13,10 +14,9 @@ from openpyxl import load_workbook
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+import requests
 import streamlit as st
 import yfinance as yf
-
-from firebase_store import is_firebase_configured, load_from_firebase, save_to_firebase
 
 # ==============================================================================
 # 1. 메뉴명 정의 (자동 로더 인식용)
@@ -30,10 +30,11 @@ DEFAULT_CLIENT_SECRET = "YOyQkfImmL"
 
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
 
-# Firebase Realtime Database 노드 경로 및 로컬 백업 경로 (08_company_blogs.py 공유)
-FIREBASE_BLOGS_NODE_PATH = "company_blogs"
+# 08_company_blogs.py 공유 저장소 설정 (must_read_blogs.json)
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_FILE = DATA_DIR / "company_blogs.json"
+NAVIGATOR_GIST_FILENAME = "must_read_blogs.json"
+GITHUB_API_BASE = "https://api.github.com"
 
 STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
     "1단계 (바닥/기초)": {
@@ -65,8 +66,38 @@ STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
 
 
 # ==============================================================================
-# 1-2. Firebase (company_blogs) / 로컬 백업 연동 및 블로그 주소 중복 체크
+# 1-2. must_read_blogs.json (Gist / 로컬) 및 Firebase 연동
 # ==============================================================================
+def _get_secret_or_env(key: str, default: str = "") -> str:
+    try:
+        if hasattr(st, "secrets") and key in st.secrets:
+            val = str(st.secrets[key]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    env_val = str(os.environ.get(key, "")).strip()
+    return env_val if env_val else default
+
+
+def _get_gist_config() -> tuple[str, str, str]:
+    token = _get_secret_or_env("NAVIGATOR_GITHUB_TOKEN", "")
+    gist_id = _get_secret_or_env("NAVIGATOR_GIST_ID", "")
+    filename = (
+        _get_secret_or_env("NAVIGATOR_GIST_FILENAME", NAVIGATOR_GIST_FILENAME)
+        or NAVIGATOR_GIST_FILENAME
+    )
+    return token, gist_id, filename
+
+
+def _github_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
 def _load_local_must_read_blogs() -> list[dict]:
     if not DATA_FILE.exists():
         return []
@@ -87,25 +118,103 @@ def _save_local_must_read_blogs(blogs: list[dict]) -> None:
         pass
 
 
-def _parse_blogs_payload(raw_data: object) -> list[dict]:
-    if isinstance(raw_data, list):
-        return [x for x in raw_data if isinstance(x, dict)]
-    if isinstance(raw_data, dict):
-        if isinstance(raw_data.get("blogs"), list):
-            return [x for x in raw_data["blogs"] if isinstance(x, dict)]
-        return [v for v in raw_data.values() if isinstance(v, dict)]
+def _parse_blogs_json_text(raw_text: str) -> list[dict]:
+    parsed = json.loads(raw_text)
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict) and isinstance(parsed.get("blogs"), list):
+        return parsed["blogs"]
     return []
 
 
+def _fetch_must_read_from_gist(
+    token: str, gist_id: str, filename: str
+) -> tuple[bool, list[dict]]:
+    if not gist_id:
+        return False, []
+    headers = (
+        _github_headers(token)
+        if token
+        else {"Accept": "application/vnd.github+json"}
+    )
+    try:
+        resp = requests.get(
+            f"{GITHUB_API_BASE}/gists/{gist_id}", headers=headers, timeout=15
+        )
+        if resp.status_code != 200:
+            return False, []
+        payload = resp.json()
+        files = payload.get("files") or {}
+        target_file = files.get(filename)
+        if not target_file:
+            for f_obj in files.values():
+                if isinstance(f_obj, dict) and f_obj.get("filename") == filename:
+                    target_file = f_obj
+                    break
+        if not target_file:
+            return True, []
+        content = target_file.get("content")
+        if content is None and target_file.get("raw_url"):
+            raw_resp = requests.get(target_file["raw_url"], timeout=15)
+            raw_resp.raise_for_status()
+            content = raw_resp.text
+        if not content or not str(content).strip():
+            return True, []
+        return True, _parse_blogs_json_text(str(content))
+    except Exception:
+        return False, []
+
+
+def _push_must_read_to_gist(
+    blogs: list[dict], token: str, gist_id: str, filename: str
+) -> tuple[bool, str, str]:
+    if not token:
+        return False, gist_id, "NAVIGATOR_GITHUB_TOKEN이 없어 로컬 백업에만 저장되었습니다."
+    serialized = json.dumps(blogs, ensure_ascii=False, indent=2)
+    headers = _github_headers(token)
+    try:
+        if gist_id:
+            resp = requests.patch(
+                f"{GITHUB_API_BASE}/gists/{gist_id}",
+                headers=headers,
+                json={"files": {filename: {"content": serialized}}},
+                timeout=15,
+            )
+            if resp.status_code in (200, 201):
+                return True, gist_id, ""
+            return False, gist_id, f"Gist 업데이트 실패 (HTTP {resp.status_code})"
+
+        create_resp = requests.post(
+            f"{GITHUB_API_BASE}/gists",
+            headers=headers,
+            json={
+                "description": "Company Interest Blogs Storage",
+                "public": False,
+                "files": {filename: {"content": serialized}},
+            },
+            timeout=15,
+        )
+        if create_resp.status_code in (200, 201):
+            created_id = str(create_resp.json().get("id", "")).strip()
+            msg = (
+                f"새 Gist가 생성되었습니다 (`NAVIGATOR_GIST_ID = \"{created_id}\"`)."
+                if created_id
+                else "새 Gist가 생성되었습니다."
+            )
+            return True, created_id, msg
+        return False, gist_id, f"Gist 생성 실패 (HTTP {create_resp.status_code})"
+    except Exception as exc:
+        return False, gist_id, f"Gist 저장 오류: {exc}"
+
+
 def _load_must_read_blogs(force_refresh: bool = False) -> list[dict]:
-    firebase_ready = is_firebase_configured()
+    token, gist_id, filename = _get_gist_config()
     if force_refresh or "company_blogs_cache" not in st.session_state:
-        if firebase_ready:
-            remote_raw = load_from_firebase(FIREBASE_BLOGS_NODE_PATH, default=[])
-            if remote_raw is not None:
-                fb_blogs = _parse_blogs_payload(remote_raw)
-                st.session_state["company_blogs_cache"] = fb_blogs
-                _save_local_must_read_blogs(fb_blogs)
+        if gist_id:
+            ok, gist_blogs = _fetch_must_read_from_gist(token, gist_id, filename)
+            if ok:
+                st.session_state["company_blogs_cache"] = gist_blogs
+                _save_local_must_read_blogs(gist_blogs)
             else:
                 st.session_state["company_blogs_cache"] = _load_local_must_read_blogs()
         else:
@@ -116,14 +225,91 @@ def _load_must_read_blogs(force_refresh: bool = False) -> list[dict]:
 def _save_must_read_blogs(blogs: list[dict]) -> tuple[bool, str]:
     st.session_state["company_blogs_cache"] = blogs
     _save_local_must_read_blogs(blogs)
+    token, gist_id, filename = _get_gist_config()
+    ok, updated_id, msg = _push_must_read_to_gist(blogs, token, gist_id, filename)
+    if updated_id and updated_id != gist_id:
+        os.environ["NAVIGATOR_GIST_ID"] = updated_id
+    return ok, msg
 
-    if not is_firebase_configured():
-        return False, "FIREBASE_DB_URL이 설정되지 않아 로컬 백업에만 저장되었습니다."
 
-    ok, msg = save_to_firebase(FIREBASE_BLOGS_NODE_PATH, blogs)
-    if ok:
-        return True, f"Firebase ({FIREBASE_BLOGS_NODE_PATH}) 저장 완료"
-    return False, f"로컬 저장 완료 / {msg}"
+def _normalize_firebase_records(raw_obj) -> list[dict]:
+    """Firebase RTDB / Firestore 응답을 통일된 레코드 리스트로 변환합니다."""
+    records: list[dict] = []
+    if isinstance(raw_obj, list):
+        for idx, item in enumerate(raw_obj):
+            if isinstance(item, dict):
+                rec = dict(item)
+                rec.setdefault("id", str(idx))
+                records.append(rec)
+    elif isinstance(raw_obj, dict):
+        if "documents" in raw_obj and isinstance(raw_obj["documents"], list):
+            for doc in raw_obj["documents"]:
+                if not isinstance(doc, dict):
+                    continue
+                fields = doc.get("fields") or {}
+                parsed_row: dict = {}
+                for k, v in fields.items():
+                    if isinstance(v, dict):
+                        for v_type in ("stringValue", "integerValue", "doubleValue", "booleanValue"):
+                            if v_type in v:
+                                parsed_row[k] = v[v_type]
+                                break
+                doc_name = str(doc.get("name") or "")
+                parsed_row.setdefault("id", doc_name.split("/")[-1] if doc_name else "")
+                records.append(parsed_row)
+        else:
+            for key, val in raw_obj.items():
+                if isinstance(val, dict):
+                    rec = dict(val)
+                    rec.setdefault("id", str(key))
+                    records.append(rec)
+    return records
+
+
+def _fetch_firebase_recommended_links() -> tuple[bool, list[dict], str]:
+    """
+    Firebase Realtime Database 또는 Firestore REST API에서 추천링크 데이터를 조회합니다.
+    설정 키:
+      - FIREBASE_DATABASE_URL (예: https://<project>.firebaseio.com 또는 .firebasedatabase.app)
+      - FIREBASE_DB_PATH / FIREBASE_COLLECTION (기본값: recommended_links)
+      - FIREBASE_AUTH_TOKEN (선택)
+      - 또는 FIREBASE_PROJECT_ID (Firestore REST fallback)
+    """
+    db_url = _get_secret_or_env("FIREBASE_DATABASE_URL", "").rstrip("/")
+    db_path = (
+        _get_secret_or_env("FIREBASE_DB_PATH", "")
+        or _get_secret_or_env("FIREBASE_COLLECTION", "recommended_links")
+    ).strip("/")
+    auth_token = _get_secret_or_env("FIREBASE_AUTH_TOKEN", "")
+    project_id = _get_secret_or_env("FIREBASE_PROJECT_ID", "")
+
+    if db_url:
+        endpoint = f"{db_url}/{db_path}.json" if db_path else f"{db_url}/.json"
+        params = {"auth": auth_token} if auth_token else None
+        try:
+            resp = requests.get(endpoint, params=params, timeout=12)
+            if resp.status_code == 200:
+                data = resp.json()
+                rows = _normalize_firebase_records(data)
+                return True, rows, f"Firebase RTDB ({db_path or 'root'})"
+            return False, [], f"Firebase RTDB 응답 오류 (HTTP {resp.status_code})"
+        except Exception as exc:
+            return False, [], f"Firebase RTDB 조회 오류: {exc}"
+
+    if project_id:
+        col_name = db_path or "recommended_links"
+        fs_url = f"https://firestore.googleapis.com/v1/projects/{project_id}/databases/(default)/documents/{col_name}"
+        params = {"key": auth_token} if auth_token else None
+        try:
+            resp = requests.get(fs_url, params=params, timeout=12)
+            if resp.status_code == 200:
+                rows = _normalize_firebase_records(resp.json())
+                return True, rows, f"Firebase Firestore ({col_name})"
+            return False, [], f"Firebase Firestore 응답 오류 (HTTP {resp.status_code})"
+        except Exception as exc:
+            return False, [], f"Firebase Firestore 조회 오류: {exc}"
+
+    return False, [], "Firebase 설정(FIREBASE_DATABASE_URL 또는 FIREBASE_PROJECT_ID) 미설정"
 
 
 def _extract_blog_root_key(raw_url: str) -> str:
@@ -157,7 +343,7 @@ def _save_recommended_blogs(
     company_name: str, selected_rows: list[dict]
 ) -> tuple[list[str], list[str], str]:
     """
-    체크된 블로그 행들을 기존 Firebase(company_blogs) 목록과 비교해
+    체크된 블로그 행들을 기존 must_read_blogs.json과 비교해
     중복 주소(블로그 홈 기준)는 건너뛰고 신규 항목만 저장합니다.
     반환: (저장된_목록, 이미_등록된_목록, 추가안내메시지)
     """
@@ -1212,6 +1398,157 @@ def build_price_and_blog_chart(
     return fig, brk_info
 
 
+def _format_links_dataframe(records: list[dict], sort_company_asc: bool = False) -> pd.DataFrame:
+    """추천링크/저장 레코드를 표 형태로 변환하고 필요 시 기업명 기준 오름차순 정렬합니다."""
+    rows: list[dict] = []
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        company = str(
+            item.get("company")
+            or item.get("기업명")
+            or item.get("keyword")
+            or "미분류"
+        ).strip()
+        title = str(
+            item.get("title")
+            or item.get("제목")
+            or company
+        ).strip()
+        url = str(
+            item.get("url")
+            or item.get("블로그링크")
+            or item.get("link")
+            or ""
+        ).strip()
+        memo = str(item.get("memo") or item.get("메모") or "").strip()
+        created_at = str(
+            item.get("created_at")
+            or item.get("등록일시")
+            or item.get("날짜")
+            or ""
+        ).strip()
+
+        rows.append(
+            {
+                "기업명": company,
+                "제목": title,
+                "블로그링크": url,
+                "메모": memo,
+                "등록일시": created_at,
+            }
+        )
+
+    df_out = pd.DataFrame(rows, columns=["기업명", "제목", "블로그링크", "메모", "등록일시"])
+    if sort_company_asc and not df_out.empty:
+        df_out = df_out.sort_values(
+            by=["기업명", "등록일시", "제목"],
+            ascending=[True, False, True],
+            kind="mergesort",
+        ).reset_index(drop=True)
+    return df_out
+
+
+def _render_bottom_tabs(search_state: dict) -> None:
+    """
+    현재 결과 아래에 2개 탭을 렌더링합니다.
+    - 탭1: 현재 검색중인 기업들 중 FIREBASE에 저장된 내용
+    - 탭2: 추천링크 전체 (기업명 기준 오름차순 정렬)
+    """
+    st.markdown("---")
+    tab1, tab2 = st.tabs(
+        [
+            "🔥 현재 검색 기업 (Firebase 저장 내용)",
+            "📌 추천링크 전체 (기업명 오름차순)",
+        ]
+    )
+
+    active_companies: list[str] = []
+    for cand in (search_state.get("clean_kw"), search_state.get("resolved_name")):
+        c_str = str(cand or "").strip()
+        if c_str and c_str not in active_companies:
+            active_companies.append(c_str)
+    for hist_c in st.session_state.get("naver_searched_companies", []):
+        h_str = str(hist_c or "").strip()
+        if h_str and h_str not in active_companies:
+            active_companies.append(h_str)
+
+    # 첫 번째 탭: 현재 검색중인 기업들 중 FIREBASE에 저장된 내용
+    with tab1:
+        fb_ok, fb_rows, fb_source = _fetch_firebase_recommended_links()
+        st.caption(
+            f"대상 기업: `{', '.join(active_companies) if active_companies else '-'}` · 저장소: `{fb_source}`"
+        )
+
+        if not fb_ok:
+            st.warning(f"⚠️ Firebase에서 데이터를 불러오지 못했습니다: {fb_source}")
+            st.info(
+                "Streamlit Secrets 또는 환경변수에 `FIREBASE_DATABASE_URL`(또는 `FIREBASE_PROJECT_ID`)을 설정하면 "
+                "현재 검색 중인 기업의 Firebase 저장 내역이 이곳에 표시됩니다."
+            )
+        else:
+            fb_df = _format_links_dataframe(fb_rows, sort_company_asc=True)
+            if fb_df.empty:
+                st.info("Firebase에 저장된 추천링크 데이터가 없습니다.")
+            else:
+                lower_targets = {c.lower() for c in active_companies}
+                nospace_targets = {re.sub(r"\s+", "", c.lower()) for c in active_companies}
+
+                def _matches_active(comp_val: str) -> bool:
+                    c_low = str(comp_val or "").strip().lower()
+                    c_ns = re.sub(r"\s+", "", c_low)
+                    if not c_low:
+                        return False
+                    return (
+                        c_low in lower_targets
+                        or c_ns in nospace_targets
+                        or any(t in c_low or c_low in t for t in lower_targets if len(t) >= 2)
+                    )
+
+                matched_df = fb_df[fb_df["기업명"].apply(_matches_active)].reset_index(drop=True)
+                if matched_df.empty:
+                    st.info(
+                        f"현재 검색 중인 기업({', '.join(active_companies)})에 해당하는 Firebase 저장 항목이 없습니다."
+                    )
+                else:
+                    st.success(f"총 **{len(matched_df)}건**의 Firebase 저장 항목을 찾았습니다.")
+                    st.dataframe(
+                        matched_df,
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "기업명": st.column_config.TextColumn("기업명", width="medium"),
+                            "제목": st.column_config.TextColumn("제목", width="large"),
+                            "블로그링크": st.column_config.LinkColumn("블로그링크", display_text="링크 이동"),
+                            "메모": st.column_config.TextColumn("메모", width="medium"),
+                            "등록일시": st.column_config.TextColumn("등록일시", width="medium"),
+                        },
+                    )
+
+    # 두 번째 탭: 추천링크 전체 (기업명 기준 오름차순 정렬)
+    with tab2:
+        all_blogs = _load_must_read_blogs(force_refresh=False)
+        all_df = _format_links_dataframe(all_blogs, sort_company_asc=True)
+
+        st.caption("저장된 추천링크 전체 목록입니다. (기업명 기준 오름차순 정렬)")
+        if all_df.empty:
+            st.info("등록된 추천링크가 아직 없습니다. 검색 결과에서 '추천링크'를 체크하고 저장해 보세요.")
+        else:
+            st.success(f"전체 추천링크 **{len(all_df)}건** (기업명 오름차순)")
+            st.dataframe(
+                all_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "기업명": st.column_config.TextColumn("기업명", width="medium"),
+                    "제목": st.column_config.TextColumn("제목", width="large"),
+                    "블로그링크": st.column_config.LinkColumn("블로그링크", display_text="링크 이동"),
+                    "메모": st.column_config.TextColumn("메모", width="medium"),
+                    "등록일시": st.column_config.TextColumn("등록일시", width="medium"),
+                },
+            )
+
+
 def _render_search_results_section(search_state: dict) -> None:
     """검색 결과 목록(추천링크 체크박스 포함) 및 주가/블로그 차트를 렌더링합니다."""
     clean_kw: str = search_state["clean_kw"]
@@ -1235,7 +1572,7 @@ def _render_search_results_section(search_state: dict) -> None:
     if "naver_rec_feedback" in st.session_state:
         fb = st.session_state.pop("naver_rec_feedback")
         for msg in fb.get("added", []):
-            st.success(f"✅ Firebase (`{FIREBASE_BLOGS_NODE_PATH}`) 저장 완료: {msg}")
+            st.success(f"✅ `must_read_blogs.json` 저장 완료: {msg}")
         for dup in fb.get("duplicates", []):
             st.warning(f"⚠️ 이미 등록된 블로그 주소입니다(등록 생략): {dup}")
         if fb.get("extra_msg"):
@@ -1279,7 +1616,7 @@ def _render_search_results_section(search_state: dict) -> None:
         st.subheader(f"📋 수집 결과 목록 ({len(result_df)}건)")
         st.caption(
             f"조회 기간: {start_str} ~ {end_str} · `추천링크` 체크 후 저장하면 "
-            f"Firebase (`{FIREBASE_BLOGS_NODE_PATH}`)에 기업명(`{resolved_name or clean_kw}`)과 블로그 주소가 저장됩니다."
+            f"`must_read_blogs.json`에 기업명(`{resolved_name or clean_kw}`)과 블로그 주소가 저장됩니다."
         )
 
         editor_df = result_df.copy()
@@ -1300,7 +1637,7 @@ def _render_search_results_section(search_state: dict) -> None:
                 ),
                 "추천링크": st.column_config.CheckboxColumn(
                     "추천링크",
-                    help="체크한 항목을 Firebase(company_blogs)에 저장합니다.",
+                    help="체크한 항목을 must_read_blogs.json에 저장합니다.",
                     default=False,
                     width="small",
                 ),
@@ -1309,7 +1646,7 @@ def _render_search_results_section(search_state: dict) -> None:
         )
 
         if st.button(
-            "💾 체크한 추천링크 저장 (Firebase)",
+            "💾 체크한 추천링크 저장 (must_read_blogs.json)",
             type="primary",
             use_container_width=True,
             key=f"save_rec_blogs_btn_{search_state['search_id']}",
@@ -1368,6 +1705,9 @@ def _render_search_results_section(search_state: dict) -> None:
             )
 
         st.plotly_chart(fig, use_container_width=True)
+
+    # 현재 결과 아래 탭 영역 렌더링
+    _render_bottom_tabs(search_state)
 
 
 # ==============================================================================
@@ -1642,6 +1982,13 @@ def render():
             filter_notes.append("블로그별 최신 1건")
         filter_info = f" ({' · '.join(filter_notes)})"
 
+        hist_companies = list(st.session_state.get("naver_searched_companies") or [])
+        for c_item in (clean_kw, resolved_name):
+            c_clean = str(c_item or "").strip()
+            if c_clean and c_clean not in hist_companies:
+                hist_companies.insert(0, c_clean)
+        st.session_state["naver_searched_companies"] = hist_companies[:20]
+
         st.session_state["naver_search_state"] = {
             "search_id": datetime.now(KST).strftime("%Y%m%d%H%M%S%f"),
             "clean_kw": clean_kw,
@@ -1661,3 +2008,8 @@ def render():
 
     if "naver_search_state" in st.session_state:
         _render_search_results_section(st.session_state["naver_search_state"])
+
+
+if __name__ == "__main__":
+    st.set_page_config(page_title=MENU_NAME, layout="wide")
+    render()
