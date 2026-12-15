@@ -27,6 +27,7 @@ MENU_NAME = "투자자별 (순)매수상위"
 KST = ZoneInfo("Asia/Seoul")
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
 GOOGLE_SEARCH_URL_TEMPLATE = "https://www.google.com/search?q={query}"
+TRADINGVIEW_URL_TEMPLATE = "https://kr.tradingview.com/chart/juv6fv8r/?symbol=KRX%3A{code}"
 
 # (접두번호, 투자자명) — 파일명 패턴: "{prefix}_data_숫자4개_날짜"
 INVESTOR_FILE_SPECS: list[tuple[str, str]] = [
@@ -80,6 +81,23 @@ STAGE_VISUAL_STYLE: dict[str, dict[str, str]] = {
         "short": "N/A",
     },
 }
+
+
+def _build_fnguide_url(code: str) -> str:
+    clean_code = (code or "").strip().upper()
+    return FNGUIDE_URL_TEMPLATE.format(code=clean_code)
+
+
+def _build_google_search_url(code: str, name: str = "") -> str:
+    clean_name = (name or "").strip()
+    clean_code = (code or "").strip()
+    query_text = clean_name if clean_name else clean_code
+    return GOOGLE_SEARCH_URL_TEMPLATE.format(query=quote_plus(query_text))
+
+
+def _build_tradingview_url(code: str) -> str:
+    clean_code = (code or "").strip().upper()
+    return TRADINGVIEW_URL_TEMPLATE.format(code=clean_code)
 
 
 def _is_spac_stock(name: str = "", sector: str = "", market: str = "") -> bool:
@@ -477,18 +495,6 @@ def _build_rank_dataframe(
     return res, market_map
 
 
-def _build_fnguide_url(code: str) -> str:
-    clean_code = (code or "").strip().upper()
-    return FNGUIDE_URL_TEMPLATE.format(code=clean_code)
-
-
-def _build_google_search_url(code: str, name: str = "") -> str:
-    clean_name = (name or "").strip()
-    clean_code = (code or "").strip()
-    query_text = clean_name if clean_name else clean_code
-    return GOOGLE_SEARCH_URL_TEMPLATE.format(query=quote_plus(query_text))
-
-
 def _format_sector_stats_summary(df: pd.DataFrame) -> str:
     """표시된 종목들의 업종(섹터)별 종목 수 통계를 '업종명 N' 형태로 요약"""
     if df is None or df.empty:
@@ -709,7 +715,6 @@ def _write_sector_stats_sheet(
         key=lambda r: (-r["합계"], -r["5투자자_누적"], -r["출현시트수"], r["업종"])
     )
 
-    # 각 시트별 상위 3개 업종 강조 임계값 계산
     top3_cutoff: dict[str, int | None] = {}
     for lbl in SHEET_ORDER_ALL:
         pos_vals = sorted({int(r[lbl]) for r in rows_data if r[lbl] > 0}, reverse=True)
@@ -721,7 +726,6 @@ def _write_sector_stats_sheet(
     med_divider = Side(border_style="medium", color="475569")
     total_cols = 16
 
-    # 1행: 메인 타이틀 배너
     ws.row_dimensions[1].height = 26
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols)
     banner_fill = PatternFill(start_color="EFF6FF", end_color="EFF6FF", fill_type="solid")
@@ -739,7 +743,6 @@ def _write_sector_stats_sheet(
         cell.alignment = Alignment(horizontal="left", vertical="center")
         cell.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
-    # 2행: 집계 기준 안내
     ws.row_dimensions[2].height = 20
     ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=total_cols)
     sub_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
@@ -758,7 +761,6 @@ def _write_sector_stats_sheet(
         cell.alignment = Alignment(horizontal="left", vertical="center")
         cell.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=med_divider)
 
-    # 3행: 그룹 헤더
     group_specs = [
         (1, 2, "업종 구분", "164E63"),
         (3, 8, "시트별 업종 종목 수 (개)", "0F766E"),
@@ -784,7 +786,6 @@ def _write_sector_stats_sheet(
                 bottom=thin_side,
             )
 
-    # 4행: 세부 컬럼 헤더
     sub_headers = [
         "순위",
         "업종",
@@ -821,7 +822,6 @@ def _write_sector_stats_sheet(
     total_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
     total_font = Font(name="맑은 고딕", size=10, bold=True, color="0F172A")
 
-    # 5행~: 업종별 본문 데이터
     for idx_r, row_dict in enumerate(rows_data, start=1):
         r_num = 4 + idx_r
         ws.row_dimensions[r_num].height = 20
@@ -878,7 +878,6 @@ def _write_sector_stats_sheet(
                 if val == 0:
                     cell.font = muted_font
 
-    # 총계 행
     total_row = 5 + len(rows_data)
     ws.row_dimensions[total_row].height = 22
     total_inv_sum = sum(totals_by_sheet[inv] for inv in INVESTOR_ORDER)
@@ -913,7 +912,6 @@ def _write_sector_stats_sheet(
         else:
             cell.alignment = Alignment(horizontal="center", vertical="center")
 
-    # 하단 보조 표: 시트별 상위 업종 TOP 5 요약 (A~P 16열 구조에 맞춰 병합 배치)
     summary_title_row = total_row + 3
     ws.row_dimensions[summary_title_row].height = 24
     ws.merge_cells(start_row=summary_title_row, start_column=1, end_row=summary_title_row, end_column=total_cols)
@@ -1444,6 +1442,7 @@ def _prepare_company_item(
         "benchmark": bench_label,
         "fnguide_url": _build_fnguide_url(code),
         "google_url": _build_google_search_url(code, name),
+        "tradingview_url": _build_tradingview_url(code),
         "stage": curr_stage,
         "stage_order": stage_order,
         "stage_color": stage_color,
@@ -1479,6 +1478,7 @@ def _to_pdf_serializable_items(rs_items: list[dict]) -> list[dict]:
             "benchmark": it["benchmark"],
             "fnguide_url": it["fnguide_url"],
             "google_url": it["google_url"],
+            "tradingview_url": it.get("tradingview_url") or _build_tradingview_url(it["code"]),
             "stage": it["stage"],
             "stage_order": it["stage_order"],
             "curr_price": it["curr_price"],
@@ -1510,6 +1510,7 @@ def _render_company_header(item: dict) -> None:
     safe_tf = item["timeframe"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     fnguide_url = item.get("fnguide_url") or _build_fnguide_url(item["code"])
     google_url = item.get("google_url") or _build_google_search_url(item["code"], item["name"])
+    tradingview_url = item.get("tradingview_url") or _build_tradingview_url(item["code"])
     stage_color = item["stage_color"]
 
     breakout_badge = ""
@@ -1537,6 +1538,10 @@ def _render_company_header(item: dict) -> None:
         f"color:#38bdf8;background-color:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);"
         f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">'
         f"FnGuide-{safe_name} ↗</a>"
+        f'<a href="{tradingview_url}" target="_blank" rel="noopener noreferrer" style="'
+        f"color:#ddd6fe;background-color:rgba(124,58,237,0.18);border:1px solid rgba(167,139,250,0.50);"
+        f'padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">'
+        f"트레이딩뷰-{safe_name} ↗</a>"
         f"{breakout_badge}</div>"
         f'<span style="background-color:{stage_color};color:#ffffff;padding:2px 10px;'
         f'border-radius:12px;font-size:12px;font-weight:700;flex-shrink:0;margin-left:8px;">'
@@ -1882,7 +1887,7 @@ def _write_pdf_page_with_links(
 ) -> None:
     """
     텍스트 객체에 set_url(url)을 먼저 설정한 뒤 페이지를 저장하고,
-    직전 페이지의 /Annots 배열에도 외부 URL(/URI) 링크 주석을 보완 추가합니다.
+    직전 페이지의 /Annots 배열에도 외부 URL(/URI) 링크 주석을 추가합니다.
     """
     for text_obj, url in link_specs:
         if url and text_obj is not None and hasattr(text_obj, "set_url"):
@@ -2021,6 +2026,7 @@ def _generate_pdf_bytes(
                 name_str = str(item.get("name", "")).strip()
                 google_url = str(item.get("google_url") or _build_google_search_url(code_str, name_str))
                 fnguide_url = str(item.get("fnguide_url") or _build_fnguide_url(code_str))
+                tradingview_url = str(item.get("tradingview_url") or _build_tradingview_url(code_str))
 
                 bench_label = str(item.get("benchmark", "KOSPI"))
                 ma_label = str(item.get("ma_label", "30주선" if timeframe == "주봉" else "150일선"))
@@ -2084,24 +2090,38 @@ def _generate_pdf_bytes(
                 else:
                     ax_top.set_title(sub_title, fontsize=7.5, fontweight="bold", pad=16, loc="left")
 
+                # 렌더링된 텍스트 폭 기준으로 [구글검색] → [FnGuide] → [트레이딩뷰] 순서대로 겹치지 않게 배치
+                fig.canvas.draw()
+                renderer = fig.canvas.get_renderer()
+                axes_bbox_px = ax_top.get_window_extent(renderer=renderer)
+                axes_w_px = max(float(axes_bbox_px.width), 1.0)
+                gap_axes_x = 6.0 / axes_w_px
+
                 g_link_obj = ax_top.text(
                     0.0,
                     1.03,
                     f"[{name_str}-구글검색]",
                     transform=ax_top.transAxes,
-                    fontsize=7.3,
+                    fontsize=7.0,
                     fontweight="bold",
                     color="#047857",
                     va="bottom",
                     ha="left",
                     url=google_url,
                 )
+                if kr_prop:
+                    g_link_obj.set_fontproperties(kr_prop)
+
+                fig.canvas.draw()
+                g_bbox_px = g_link_obj.get_window_extent(renderer=renderer)
+                f_x_axes = ((g_bbox_px.x1 - axes_bbox_px.x0) / axes_w_px) + gap_axes_x
+
                 f_link_obj = ax_top.text(
-                    0.28,
+                    f_x_axes,
                     1.03,
                     f"[FnGuide-{name_str}]",
                     transform=ax_top.transAxes,
-                    fontsize=7.3,
+                    fontsize=7.0,
                     fontweight="bold",
                     color="#0369a1",
                     va="bottom",
@@ -2109,11 +2129,30 @@ def _generate_pdf_bytes(
                     url=fnguide_url,
                 )
                 if kr_prop:
-                    g_link_obj.set_fontproperties(kr_prop)
                     f_link_obj.set_fontproperties(kr_prop)
+
+                fig.canvas.draw()
+                f_bbox_px = f_link_obj.get_window_extent(renderer=renderer)
+                tv_x_axes = ((f_bbox_px.x1 - axes_bbox_px.x0) / axes_w_px) + gap_axes_x
+
+                tv_link_obj = ax_top.text(
+                    tv_x_axes,
+                    1.03,
+                    f"[트레이딩뷰-{name_str}]",
+                    transform=ax_top.transAxes,
+                    fontsize=7.0,
+                    fontweight="bold",
+                    color="#7c3aed",
+                    va="bottom",
+                    ha="left",
+                    url=tradingview_url,
+                )
+                if kr_prop:
+                    tv_link_obj.set_fontproperties(kr_prop)
 
                 page_link_specs.append((g_link_obj, google_url))
                 page_link_specs.append((f_link_obj, fnguide_url))
+                page_link_specs.append((tv_link_obj, tradingview_url))
 
                 ax_top.tick_params(axis="x", labelbottom=False)
                 ax_top.tick_params(axis="y", labelsize=7)
@@ -2697,3 +2736,8 @@ def render():
                     use_container_width=True,
                     key=f"top_buys_rs_chart_{mode}_{sort_investor}_{chart_timeframe}_{item['code']}_{item_idx}",
                 )
+
+
+if __name__ == "__main__":
+    st.set_page_config(page_title=MENU_NAME, layout="wide")
+    render()
