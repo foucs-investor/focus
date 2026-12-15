@@ -37,6 +37,17 @@ HEADERS = {
     "Referer": "https://m.stock.naver.com/",
 }
 
+COMPARE_PALETTE: list[str] = [
+    "#38bdf8",  # sky
+    "#f97316",  # orange
+    "#22c55e",  # green
+    "#e879f9",  # fuchsia
+    "#facc15",  # yellow
+    "#fb7185",  # rose
+    "#2dd4bf",  # teal
+    "#a78bfa",  # violet
+]
+
 STAGE_SORT_ORDER: dict[str, int] = {
     "1단계 (바닥/기초)": 1,
     "2단계 (상승 국면)": 2,
@@ -633,6 +644,402 @@ def _prepare_comparison_item(
         "stage_series": stage_view,
         "stage_blocks": stage_blocks,
     }
+
+
+def _describe_correlation_strength(corr: float) -> tuple[str, str]:
+    if not np.isfinite(corr):
+        return "산출 불가", "#94a3b8"
+    if corr >= 0.7:
+        return f"강한 양(+)의 상관관계 (r = {corr:+.2f})", "#22c55e"
+    if corr >= 0.4:
+        return f"뚜렷한 양(+)의 상관관계 (r = {corr:+.2f})", "#38bdf8"
+    if corr >= 0.2:
+        return f"약한 양(+)의 상관관계 (r = {corr:+.2f})", "#facc15"
+    if corr > -0.2:
+        return f"상관관계 거의 없음 (r = {corr:+.2f})", "#94a3b8"
+    if corr > -0.5:
+        return f"약한 음(-)의 역상관관계 (r = {corr:+.2f})", "#fb923c"
+    return f"뚜렷한 음(-)의 역상관관계 (r = {corr:+.2f})", "#ef4444"
+
+
+def _render_inter_company_comparison(items: list[dict], timeframe: str) -> None:
+    st.markdown(f"### ⚖️ 입력 기업 간 주가 상대 비교 및 상관관계 분석 ({timeframe} 기준)")
+
+    if len(items) < 2:
+        st.info("2개 이상의 기업을 입력하면 기업 간 상대 수익률 비교, 상관관계 및 키맞추기(덜 상승/더 하락) 분석이 표시됩니다.")
+        return
+
+    col_period, col_hint = st.columns([3.2, 6.8])
+    with col_period:
+        period_choice = st.radio(
+            "상대 비교 기준 기간",
+            options=["최근 6개월", "최근 1년", "최근 2년(전체)"],
+            index=1,
+            horizontal=True,
+            key=f"rel_inter_period_{timeframe}",
+        )
+
+    # 공통 날짜 인덱스 정렬
+    series_map: dict[str, pd.Series] = {}
+    label_to_item: dict[str, dict] = {}
+    for it in items:
+        lbl = f"{it['name']}({it['code']})"
+        s = it["series_close"].copy()
+        s = s[~s.index.duplicated(keep="last")].sort_index()
+        series_map[lbl] = s
+        label_to_item[lbl] = it
+
+    aligned_df = pd.DataFrame(series_map).dropna(how="any")
+    if aligned_df.empty or len(aligned_df) < 5:
+        st.warning("선택한 종목들의 공통 거래일 데이터가 부족하여 상대 비교를 산출할 수 없습니다.")
+        return
+
+    end_dt = aligned_df.index.max()
+    if period_choice == "최근 6개월":
+        start_cut = end_dt - pd.DateOffset(months=6)
+    elif period_choice == "최근 1년":
+        start_cut = end_dt - pd.DateOffset(years=1)
+    else:
+        start_cut = aligned_df.index.min()
+
+    sub_df = aligned_df.loc[aligned_df.index >= start_cut].copy()
+    if len(sub_df) < 5:
+        sub_df = aligned_df.copy()
+
+    actual_start_str = sub_df.index.min().strftime("%Y-%m-%d")
+    actual_end_str = sub_df.index.max().strftime("%Y-%m-%d")
+
+    with col_hint:
+        st.caption(
+            f"비교 구간: **{actual_start_str} ~ {actual_end_str}** (공통 {len(sub_df)}개 {timeframe}) · "
+            "시작일=0% 기준 누적 수익률 및 동조화(상관계수) 대비 괴리 진단"
+        )
+
+    # 기준일 대비 누적 수익률(%) 및 기간 수익률(%)
+    base_prices = sub_df.iloc[0]
+    norm_ret_df = ((sub_df / base_prices) - 1.0) * 100.0
+    period_rets = norm_ret_df.iloc[-1]  # Series: label -> return(%)
+    bar_rets = sub_df.pct_change().dropna()
+
+    ret_corr_mat = bar_rets.corr() if len(bar_rets) >= 3 else pd.DataFrame(np.nan, index=sub_df.columns, columns=sub_df.columns)
+    price_corr_mat = norm_ret_df.corr() if len(norm_ret_df) >= 3 else pd.DataFrame(np.nan, index=sub_df.columns, columns=sub_df.columns)
+
+    labels = list(sub_df.columns)
+    n_firms = len(labels)
+
+    # 전체 페어 평균 수익률 상관계수 & 주가 추이 상관계수
+    upper_idx = np.triu_indices(n_firms, k=1)
+    ret_corrs = ret_corr_mat.to_numpy(dtype=float)[upper_idx]
+    price_corrs = price_corr_mat.to_numpy(dtype=float)[upper_idx]
+    finite_ret_corrs = ret_corrs[np.isfinite(ret_corrs)]
+    finite_price_corrs = price_corrs[np.isfinite(price_corrs)]
+
+    avg_ret_corr = float(np.mean(finite_ret_corrs)) if finite_ret_corrs.size > 0 else np.nan
+    avg_price_corr = float(np.mean(finite_price_corrs)) if finite_price_corrs.size > 0 else np.nan
+    has_meaningful_corr = bool(
+        (np.isfinite(avg_ret_corr) and avg_ret_corr >= 0.25)
+        or (np.isfinite(avg_price_corr) and avg_price_corr >= 0.40)
+    )
+
+    corr_label, corr_color = _describe_correlation_strength(avg_ret_corr)
+    price_corr_label, _ = _describe_correlation_strength(avg_price_corr)
+
+    # 상대적 덜 상승 / 더 하락 분석
+    # 1) 동일가중 바스켓 평균 대비 초과/부진 수익률
+    group_mean_ret = float(period_rets.mean())
+    rel_vs_group = period_rets - group_mean_ret
+
+    # 2) 선형 회귀 기반 기대 수익률 대비 잔차(Residual): 나머지 종목들 평균 추세에 비례해 얼마나 덜 올랐는지
+    expected_ret_map: dict[str, float] = {}
+    residual_map: dict[str, float] = {}
+    best_pair_corr_map: dict[str, tuple[str, float]] = {}
+
+    for lbl in labels:
+        others = [c for c in labels if c != lbl]
+        # 가장 상관관계가 높은 상대 종목 찾기
+        best_other = max(
+            others,
+            key=lambda o: float(ret_corr_mat.loc[lbl, o]) if pd.notna(ret_corr_mat.loc[lbl, o]) else -9.0,
+        )
+        best_r = float(ret_corr_mat.loc[lbl, best_other]) if pd.notna(ret_corr_mat.loc[lbl, best_other]) else np.nan
+        best_pair_corr_map[lbl] = (best_other, best_r)
+
+        # 누적 수익률 곡선 회귀로 기대 수준 산출
+        other_mean_curve = norm_ret_df[others].mean(axis=1).to_numpy(dtype=float)
+        target_curve = norm_ret_df[lbl].to_numpy(dtype=float)
+        if len(target_curve) >= 5 and np.std(other_mean_curve) > 1e-8:
+            slope, intercept = np.polyfit(other_mean_curve, target_curve, 1)
+            exp_now = float(slope * other_mean_curve[-1] + intercept)
+        else:
+            exp_now = group_mean_ret
+        expected_ret_map[lbl] = exp_now
+        residual_map[lbl] = float(period_rets[lbl]) - exp_now
+
+    # 가장 부진(덜 상승/더 하락)한 기업과 가장 강세인 기업 식별
+    laggard_lbl = min(labels, key=lambda c: float(period_rets[c]))
+    leader_lbl = max(labels, key=lambda c: float(period_rets[c]))
+    laggard_ret = float(period_rets[laggard_lbl])
+    leader_ret = float(period_rets[leader_lbl])
+    spread_pp = leader_ret - laggard_ret
+
+    if laggard_ret < 0 and leader_ret >= 0:
+        laggard_phrase = f"**{laggard_lbl}**이(가) **{laggard_ret:+.2f}%**로 하락한 반면 **{leader_lbl}**은(는) **{leader_ret:+.2f}%**로 상승하여 격차가 **{spread_pp:.2f}%p** 벌어졌습니다."
+    elif laggard_ret < 0 and leader_ret < 0:
+        laggard_phrase = f"비교 기업 모두 하락한 가운데 **{laggard_lbl}**이(가) **{laggard_ret:+.2f}%**로 **{leader_lbl}**({leader_ret:+.2f}%)보다 **{spread_pp:.2f}%p 더 하락**했습니다."
+    else:
+        laggard_phrase = f"비교 기업 모두 상승한 가운데 **{laggard_lbl}**이(가) **{laggard_ret:+.2f}%**로 **{leader_lbl}**({leader_ret:+.2f}%) 대비 **{spread_pp:.2f}%p 덜 상승**했습니다."
+
+    if has_meaningful_corr:
+        corr_verdict = (
+            f"✅ **상관관계 있음** — 등락률 상관계수 **{avg_ret_corr:+.2f}** ({corr_label}), "
+            f"주가 추이 상관계수 **{avg_price_corr:+.2f}** ({price_corr_label}). "
+            f"동조화 흐름 대비 현재 {laggard_phrase}"
+        )
+    else:
+        corr_verdict = (
+            f"ℹ️ **상관관계 낮음/독립적** — 등락률 상관계수 **{avg_ret_corr:+.2f}** ({corr_label}), "
+            f"주가 추이 상관계수 **{avg_price_corr:+.2f}** ({price_corr_label}). "
+            f"뚜렷한 동조화는 약하지만, 단순 상대 수익률 기준으로는 {laggard_phrase}"
+        )
+
+    # 진단 배너 출력
+    st.markdown(
+        f'<div style="background-color:#1e293b;border-left:5px solid {corr_color};'
+        f'padding:12px 16px;border-radius:8px;margin-bottom:10px;color:#f1f5f9;font-size:13.5px;line-height:1.6;">'
+        f"{corr_verdict}</div>",
+        unsafe_allow_html=True,
+    )
+
+    # 종목별 상대 비교 진단 테이블
+    comp_rows = []
+    for lbl in labels:
+        it = label_to_item[lbl]
+        p_ret = float(period_rets[lbl])
+        diff_grp = float(rel_vs_group[lbl])
+        exp_r = expected_ret_map[lbl]
+        res_r = residual_map[lbl]
+        best_other, best_r = best_pair_corr_map[lbl]
+
+        if n_firms == 2:
+            other_lbl = [c for c in labels if c != lbl][0]
+            other_ret = float(period_rets[other_lbl])
+            diff_vs_peer = p_ret - other_ret
+            if diff_vs_peer < -0.5:
+                status_tag = f"🔻 상대 부진 ({other_lbl} 대비 {diff_vs_peer:+.2f}%p · {'더 하락' if p_ret < 0 else '덜 상승'})"
+            elif diff_vs_peer > 0.5:
+                status_tag = f"🔺 상대 강세 ({other_lbl} 대비 {diff_vs_peer:+.2f}%p)"
+            else:
+                status_tag = "⚖️ 유사 흐름"
+        else:
+            if diff_grp <= -2.0:
+                status_tag = f"🔻 상대 부진 (평균 대비 {diff_grp:+.2f}%p · {'더 하락' if p_ret < 0 else '덜 상승'})"
+            elif diff_grp >= 2.0:
+                status_tag = f"🔺 상대 강세 (평균 대비 {diff_grp:+.2f}%p)"
+            else:
+                status_tag = "⚖️ 평균 수준"
+
+        comp_rows.append({
+            "기업명(코드)": lbl,
+            "시작일 주가(원)": f"{float(sub_df[lbl].iloc[0]):,.0f}",
+            "현재 주가(원)": f"{float(sub_df[lbl].iloc[-1]):,.0f}",
+            f"기간 수익률({period_choice})": f"{p_ret:+.2f}%",
+            "비교군 평균 대비": f"{diff_grp:+.2f}%p",
+            "동조화 기대치 대비 괴리": f"{res_r:+.2f}%p" if has_meaningful_corr else f"{res_r:+.2f}%p (참고)",
+            "최고 상관 종목(등락률 r)": f"{best_other} ({best_r:+.2f})" if np.isfinite(best_r) else "-",
+            "상대 위치 진단": status_tag,
+        })
+
+    st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+
+    # 차트 시각화: 좌측(누적 수익률 상대 비교 + 2종목 시 스프레드) / 우측(상관계수 히트맵 or 2종목 주가비율/산점도)
+    col_left, col_right = st.columns([6.3, 3.7])
+
+    with col_left:
+        if n_firms == 2:
+            fig_rel = make_subplots(
+                rows=2,
+                cols=1,
+                shared_xaxes=True,
+                vertical_spacing=0.08,
+                row_heights=[0.66, 0.34],
+            )
+        else:
+            fig_rel = make_subplots(rows=1, cols=1)
+
+        for idx, lbl in enumerate(labels):
+            color = COMPARE_PALETTE[idx % len(COMPARE_PALETTE)]
+            fig_rel.add_trace(
+                go.Scatter(
+                    x=norm_ret_df.index,
+                    y=norm_ret_df[lbl].values,
+                    mode="lines",
+                    name=f"{lbl} ({period_rets[lbl]:+.1f}%)",
+                    line=dict(color=color, width=2.3),
+                    hovertemplate=(
+                        f"<b>{lbl}</b><br>"
+                        "날짜: %{x|%Y-%m-%d}<br>"
+                        "누적 수익률: %{y:+.2f}%<extra></extra>"
+                    ),
+                ),
+                row=1,
+                col=1,
+            )
+
+        fig_rel.add_hline(y=0.0, line=dict(color="#64748b", width=1.0, dash="dash"), row=1, col=1)
+
+        if n_firms == 2:
+            l0, l1 = labels[0], labels[1]
+            spread_series = norm_ret_df[l0] - norm_ret_df[l1]
+            fig_rel.add_trace(
+                go.Scatter(
+                    x=spread_series.index,
+                    y=spread_series.values,
+                    mode="lines",
+                    name=f"수익률 격차 ({l0} - {l1})",
+                    line=dict(color="#facc15", width=1.8),
+                    fill="tozeroy",
+                    fillcolor="rgba(250, 204, 21, 0.12)",
+                    hovertemplate=(
+                        "날짜: %{x|%Y-%m-%d}<br>"
+                        f"격차 ({l0} - {l1}): " + "%{y:+.2f}%p<extra></extra>"
+                    ),
+                ),
+                row=2,
+                col=1,
+            )
+            fig_rel.add_hline(y=0.0, line=dict(color="#64748b", width=1.0, dash="dot"), row=2, col=1)
+            fig_rel.update_yaxes(title_text="격차 (%p)", gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=9.5), row=2, col=1)
+            fig_rel.update_xaxes(tickformat="%Y-%m-%d", gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10), row=2, col=1)
+        else:
+            fig_rel.update_xaxes(tickformat="%Y-%m-%d", gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=10), row=1, col=1)
+
+        fig_rel.update_yaxes(
+            title_text="누적 수익률 (%)",
+            ticksuffix="%",
+            gridcolor="#1e293b",
+            tickfont=dict(color="#cbd5e1", size=10),
+            row=1,
+            col=1,
+        )
+        fig_rel.update_layout(
+            title=dict(
+                text=f"<b>기업 간 누적 수익률 상대 비교</b> ({period_choice} · 시작일=0%)",
+                font=dict(size=14, color="#f8fafc"),
+                x=0.02,
+                y=0.96,
+            ),
+            paper_bgcolor="#0f172a",
+            plot_bgcolor="#0f172a",
+            height=430,
+            margin=dict(l=52, r=24, t=56, b=42),
+            legend=dict(
+                orientation="h",
+                yanchor="bottom",
+                y=1.01,
+                xanchor="right",
+                x=1.0,
+                font=dict(size=10.5, color="#e2e8f0"),
+            ),
+            hovermode="x unified",
+        )
+        st.plotly_chart(fig_rel, use_container_width=True, key=f"rel_inter_cumret_{timeframe}_{period_choice}")
+
+    with col_right:
+        if n_firms == 2:
+            # 2개 기업일 때는 주가 비율(Price Ratio = A / B) 및 20봉 이동평균 밴드 표시
+            l0, l1 = labels[0], labels[1]
+            ratio_s = (sub_df[l0] / sub_df[l1].replace(0.0, np.nan)).dropna()
+            ratio_ma = ratio_s.rolling(window=min(20, max(5, len(ratio_s) // 4)), min_periods=2).mean()
+            ratio_mean = float(ratio_s.mean())
+            curr_ratio = float(ratio_s.iloc[-1])
+            ratio_vs_mean_pct = ((curr_ratio / ratio_mean) - 1.0) * 100.0 if ratio_mean != 0 else 0.0
+
+            fig_side = go.Figure()
+            fig_side.add_trace(
+                go.Scatter(
+                    x=ratio_s.index,
+                    y=ratio_s.values,
+                    mode="lines",
+                    name=f"주가 비율 ({l0}/{l1})",
+                    line=dict(color="#38bdf8", width=2.2),
+                    hovertemplate="날짜: %{x|%Y-%m-%d}<br>상대 비율: %{y:.4f}<extra></extra>",
+                )
+            )
+            fig_side.add_trace(
+                go.Scatter(
+                    x=ratio_ma.index,
+                    y=ratio_ma.values,
+                    mode="lines",
+                    name="비율 이동평균",
+                    line=dict(color="#f97316", width=1.6, dash="dash"),
+                    hovertemplate="날짜: %{x|%Y-%m-%d}<br>이동평균: %{y:.4f}<extra></extra>",
+                )
+            )
+            fig_side.add_hline(
+                y=ratio_mean,
+                line=dict(color="#22c55e", width=1.1, dash="dot"),
+                annotation_text=f"기간 평균 ({ratio_vs_mean_pct:+.1f}%)",
+                annotation_font=dict(color="#86efac", size=10),
+            )
+            fig_side.update_layout(
+                title=dict(
+                    text=f"<b>상대 주가 비율 ({l0} ÷ {l1})</b>",
+                    font=dict(size=13.5, color="#f8fafc"),
+                    x=0.03,
+                    y=0.96,
+                ),
+                paper_bgcolor="#0f172a",
+                plot_bgcolor="#0f172a",
+                height=430,
+                margin=dict(l=52, r=20, t=56, b=42),
+                legend=dict(
+                    orientation="h",
+                    yanchor="bottom",
+                    y=1.01,
+                    xanchor="right",
+                    x=1.0,
+                    font=dict(size=10, color="#e2e8f0"),
+                ),
+                xaxis=dict(tickformat="%Y-%m-%d", gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=9.5)),
+                yaxis=dict(title=dict(text="주가 비율", font=dict(size=10, color="#94a3b8")), gridcolor="#1e293b", tickfont=dict(color="#cbd5e1", size=9.5)),
+            )
+            st.plotly_chart(fig_side, use_container_width=True, key=f"rel_inter_ratio_{timeframe}_{period_choice}")
+        else:
+            # 3개 이상일 때는 수익률 상관계수 히트맵 표시
+            z_vals = ret_corr_mat.to_numpy(dtype=float)
+            text_vals = [[f"{v:+.2f}" if np.isfinite(v) else "-" for v in row] for row in z_vals]
+            fig_hm = go.Figure(
+                data=go.Heatmap(
+                    z=z_vals,
+                    x=labels,
+                    y=labels,
+                    zmin=-1.0,
+                    zmax=1.0,
+                    colorscale="RdBu",
+                    reversescale=False,
+                    text=text_vals,
+                    texttemplate="%{text}",
+                    textfont=dict(size=11, color="#0f172a"),
+                    hovertemplate="%{y} vs %{x}<br>등락률 상관계수: %{z:+.2f}<extra></extra>",
+                )
+            )
+            fig_hm.update_layout(
+                title=dict(
+                    text="<b>기업 간 등락률 상관계수 행렬</b>",
+                    font=dict(size=13.5, color="#f8fafc"),
+                    x=0.03,
+                    y=0.96,
+                ),
+                paper_bgcolor="#0f172a",
+                plot_bgcolor="#0f172a",
+                height=430,
+                margin=dict(l=20, r=20, t=56, b=42),
+                xaxis=dict(tickfont=dict(color="#cbd5e1", size=9.5), tickangle=-25),
+                yaxis=dict(tickfont=dict(color="#cbd5e1", size=9.5), autorange="reversed"),
+            )
+            st.plotly_chart(fig_hm, use_container_width=True, key=f"rel_inter_heatmap_{timeframe}_{period_choice}")
+
+    st.markdown("---")
 
 
 def _render_company_header(item: dict) -> None:
@@ -1266,6 +1673,10 @@ def render():
         st.error("조회된 종목의 주가 데이터를 불러오지 못했습니다.")
         return
 
+    # 1. 입력 기업 간 주가 상대 비교 및 상관관계 분석 (상단 먼저 배치)
+    _render_inter_company_comparison(items, timeframe)
+
+    # 2. 기존 프로그램 결과 (정렬, 종목 요약 테이블, PDF 다운로드, 2열 개별 차트)
     if sort_option == "Mansfield RS 높은 순":
         items.sort(key=lambda x: -(x["curr_rs"] if pd.notna(x["curr_rs"]) else -1e9))
     elif sort_option == "주식 단계 오름차순 (1단계 → 4단계)":
