@@ -250,7 +250,12 @@ def _normalize_firebase_records(raw_obj) -> list[dict]:
                 parsed_row: dict = {}
                 for k, v in fields.items():
                     if isinstance(v, dict):
-                        for v_type in ("stringValue", "integerValue", "doubleValue", "booleanValue"):
+                        for v_type in (
+                            "stringValue",
+                            "integerValue",
+                            "doubleValue",
+                            "booleanValue",
+                        ):
                             if v_type in v:
                                 parsed_row[k] = v[v_type]
                                 break
@@ -266,50 +271,111 @@ def _normalize_firebase_records(raw_obj) -> list[dict]:
     return records
 
 
+def _extract_project_id_from_candidates() -> str:
+    for key in (
+        "FIREBASE_PROJECT_ID",
+        "GCP_PROJECT_ID",
+        "GCLOUD_PROJECT",
+        "PROJECT_ID",
+    ):
+        val = _get_secret_or_env(key, "")
+        if val:
+            return val
+    bucket = _get_secret_or_env("FIREBASE_STORAGE_BUCKET", "")
+    if bucket:
+        return bucket.split(".")[0].strip()
+    return ""
+
+
 def _fetch_firebase_recommended_links() -> tuple[bool, list[dict], str]:
     """
     Firebase Realtime Database 또는 Firestore REST API에서 추천링크 데이터를 조회합니다.
-    설정 키:
-      - FIREBASE_DATABASE_URL (예: https://<project>.firebaseio.com 또는 .firebasedatabase.app)
-      - FIREBASE_DB_PATH / FIREBASE_COLLECTION (기본값: recommended_links)
-      - FIREBASE_AUTH_TOKEN (선택)
-      - 또는 FIREBASE_PROJECT_ID (Firestore REST fallback)
     """
-    db_url = _get_secret_or_env("FIREBASE_DATABASE_URL", "").rstrip("/")
+    db_url = ""
+    for url_key in (
+        "FIREBASE_DATABASE_URL",
+        "FIREBASE_DB_URL",
+        "FIREBASE_RTDB_URL",
+        "FIREBASE_URL",
+        "DATABASE_URL",
+    ):
+        cand = _get_secret_or_env(url_key, "").strip().rstrip("/")
+        if cand:
+            db_url = cand
+            break
+
     db_path = (
         _get_secret_or_env("FIREBASE_DB_PATH", "")
-        or _get_secret_or_env("FIREBASE_COLLECTION", "recommended_links")
+        or _get_secret_or_env("FIREBASE_COLLECTION", "")
+        or _get_secret_or_env("FIREBASE_PATH", "")
+        or "recommended_links"
     ).strip("/")
-    auth_token = _get_secret_or_env("FIREBASE_AUTH_TOKEN", "")
-    project_id = _get_secret_or_env("FIREBASE_PROJECT_ID", "")
 
+    auth_token = (
+        _get_secret_or_env("FIREBASE_AUTH_TOKEN", "")
+        or _get_secret_or_env("FIREBASE_DATABASE_SECRET", "")
+        or _get_secret_or_env("FIREBASE_API_KEY", "")
+    )
+    project_id = _extract_project_id_from_candidates()
+
+    rtdb_bases: list[str] = []
     if db_url:
-        endpoint = f"{db_url}/{db_path}.json" if db_path else f"{db_url}/.json"
-        params = {"auth": auth_token} if auth_token else None
-        try:
-            resp = requests.get(endpoint, params=params, timeout=12)
-            if resp.status_code == 200:
-                data = resp.json()
-                rows = _normalize_firebase_records(data)
-                return True, rows, f"Firebase RTDB ({db_path or 'root'})"
-            return False, [], f"Firebase RTDB 응답 오류 (HTTP {resp.status_code})"
-        except Exception as exc:
-            return False, [], f"Firebase RTDB 조회 오류: {exc}"
+        rtdb_bases.append(db_url)
+    elif project_id:
+        rtdb_bases.append(f"https://{project_id}-default-rtdb.firebaseio.com")
+        rtdb_bases.append(f"https://{project_id}.firebaseio.com")
+
+    path_candidates = [
+        db_path,
+        "company_blogs",
+        "must_read_blogs",
+        "blogs",
+        "recommendations",
+        "",
+    ]
+    dedup_paths: list[str] = []
+    for p in path_candidates:
+        if p not in dedup_paths:
+            dedup_paths.append(p)
+
+    last_err = ""
+    for base in rtdb_bases:
+        for p in dedup_paths:
+            endpoint = f"{base}/{p}.json" if p else f"{base}/.json"
+            params = {"auth": auth_token} if auth_token else None
+            try:
+                resp = requests.get(endpoint, params=params, timeout=10)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    rows = _normalize_firebase_records(data)
+                    if rows or p == db_path:
+                        return True, rows, f"Firebase RTDB ({p or 'root'})"
+                else:
+                    last_err = f"HTTP {resp.status_code}"
+            except Exception as exc:
+                last_err = str(exc)
 
     if project_id:
-        col_name = db_path or "recommended_links"
-        fs_url = f"https://firestore.googleapis.com/v1/projects/{project_id}/databases/(default)/documents/{col_name}"
-        params = {"key": auth_token} if auth_token else None
-        try:
-            resp = requests.get(fs_url, params=params, timeout=12)
-            if resp.status_code == 200:
-                rows = _normalize_firebase_records(resp.json())
-                return True, rows, f"Firebase Firestore ({col_name})"
-            return False, [], f"Firebase Firestore 응답 오류 (HTTP {resp.status_code})"
-        except Exception as exc:
-            return False, [], f"Firebase Firestore 조회 오류: {exc}"
+        col_candidates = [c for c in dedup_paths if c]
+        for col_name in col_candidates:
+            fs_url = (
+                f"https://firestore.googleapis.com/v1/projects/{project_id}"
+                f"/databases/(default)/documents/{col_name}"
+            )
+            params = {"key": auth_token} if auth_token else None
+            try:
+                resp = requests.get(fs_url, params=params, timeout=10)
+                if resp.status_code == 200:
+                    rows = _normalize_firebase_records(resp.json())
+                    if rows or col_name == db_path:
+                        return True, rows, f"Firebase Firestore ({col_name})"
+                else:
+                    last_err = f"Firestore HTTP {resp.status_code}"
+            except Exception as exc:
+                last_err = str(exc)
 
-    return False, [], "Firebase 설정(FIREBASE_DATABASE_URL 또는 FIREBASE_PROJECT_ID) 미설정"
+    detail = f" ({last_err})" if last_err else ""
+    return False, [], f"Firebase 연결 정보 미확인{detail}"
 
 
 def _extract_blog_root_key(raw_url: str) -> str:
@@ -574,7 +640,9 @@ def _try_yfinance_history(
         if "Volume" not in df_stock.columns:
             df_stock["Volume"] = 0.0
         else:
-            df_stock["Volume"] = pd.to_numeric(df_stock["Volume"], errors="coerce").fillna(0.0)
+            df_stock["Volume"] = pd.to_numeric(
+                df_stock["Volume"], errors="coerce"
+            ).fillna(0.0)
 
         df_stock["Close"] = pd.to_numeric(df_stock["Close"], errors="coerce")
         df_stock = df_stock.dropna(subset=["Close"])
@@ -623,7 +691,12 @@ def _fetch_benchmark_close(
         date_col = df_idx.columns[0]
         df_idx["Date"] = pd.to_datetime(df_idx[date_col]).dt.strftime("%Y-%m-%d")
         df_idx["Close"] = pd.to_numeric(df_idx["Close"], errors="coerce")
-        df_idx = df_idx.dropna(subset=["Close"]).groupby("Date", as_index=False)["Close"].last().sort_values("Date")
+        df_idx = (
+            df_idx.dropna(subset=["Close"])
+            .groupby("Date", as_index=False)["Close"]
+            .last()
+            .sort_values("Date")
+        )
         dt_index = pd.to_datetime(df_idx["Date"])
         return pd.Series(df_idx["Close"].to_numpy(dtype=float), index=dt_index)
     except Exception:
@@ -747,7 +820,11 @@ def fetch_stock_history(
     for ticker in candidates:
         df_stock = _try_yfinance_history(ticker, start_date, end_date)
         if not df_stock.empty:
-            resolved_mkt = "KOSDAQ" if str(ticker).endswith(".KQ") else ("KOSPI" if str(ticker).endswith(".KS") else market_label)
+            resolved_mkt = (
+                "KOSDAQ"
+                if str(ticker).endswith(".KQ")
+                else ("KOSPI" if str(ticker).endswith(".KS") else market_label)
+            )
             return df_stock, ticker, resolved_name, code_6, resolved_mkt
 
     fallback_ticker = candidates[0] if candidates else None
@@ -773,12 +850,10 @@ def build_external_links(keyword: str, resolved_name: str, code_6: str) -> tuple
 
 
 # ==============================================================================
-# 4. 13_RS.py 단계 분류 · 구간 블록 · Mansfield RS · 최근 돌파 감지 로직
+# 4. 단계 분류 · 구간 블록 · Mansfield RS · 최근 돌파 감지 로직
 # ==============================================================================
 def _compute_mansfield_rs(s_series: pd.Series, bench_series: pd.Series) -> pd.Series:
-    """
-    13_RS.py 기준으로 종목 주가 대비 기준지수 상대강도(Mansfield RS, %)를 계산합니다.
-    """
+    """종목 주가 대비 기준지수 상대강도(Mansfield RS, %)를 계산합니다."""
     s_clean = pd.to_numeric(s_series, errors="coerce").ffill().bfill()
     if bench_series is None or bench_series.empty:
         return pd.Series(0.0, index=s_series.index, dtype=float)
@@ -800,9 +875,7 @@ def _compute_mansfield_rs(s_series: pd.Series, bench_series: pd.Series) -> pd.Se
 
 
 def _compute_vol_ratio_4w(vol_s: pd.Series) -> pd.Series:
-    """
-    각 봉 거래량의 직전 4주(20거래일 기준, 없으면 직전 4봉) 평균 거래량 대비 배수를 계산합니다.
-    """
+    """각 봉 거래량의 직전 4주(20거래일 기준, 없으면 직전 4봉) 평균 거래량 대비 배수를 계산합니다."""
     v_clean = pd.to_numeric(vol_s, errors="coerce").fillna(0.0)
     win_20 = v_clean.shift(1).rolling(window=20, min_periods=5).mean()
     win_4 = v_clean.shift(1).rolling(window=4, min_periods=1).mean()
@@ -999,7 +1072,9 @@ def build_price_and_blog_chart(
 ) -> tuple[go.Figure, dict]:
     price_start_dt = pd.Timestamp(end_date) - timedelta(days=365)
     price_end_dt = pd.Timestamp(end_date)
-    all_dates_idx = pd.date_range(start=price_start_dt.normalize(), end=price_end_dt.normalize(), freq="D")
+    all_dates_idx = pd.date_range(
+        start=price_start_dt.normalize(), end=price_end_dt.normalize(), freq="D"
+    )
     base_df = pd.DataFrame({"Date": all_dates_idx.strftime("%Y-%m-%d")})
 
     blog_counts = (
@@ -1050,16 +1125,26 @@ def build_price_and_blog_chart(
     mrs_y_min, mrs_y_max = -15.0, 15.0
 
     if has_stock:
-        stock_cols = [c for c in ["Date", "Close", "Volume", "MA50", "MA150", "MA200"] if c in df_stock.columns]
+        stock_cols = [
+            c
+            for c in ["Date", "Close", "Volume", "MA50", "MA150", "MA200"]
+            if c in df_stock.columns
+        ]
         stock_win = df_stock[stock_cols].copy()
-        stock_win = stock_win[
-            (stock_win["Date"] >= price_start_dt.strftime("%Y-%m-%d"))
-            & (stock_win["Date"] <= price_end_dt.strftime("%Y-%m-%d"))
-        ].sort_values("Date").reset_index(drop=True)
+        stock_win = (
+            stock_win[
+                (stock_win["Date"] >= price_start_dt.strftime("%Y-%m-%d"))
+                & (stock_win["Date"] <= price_end_dt.strftime("%Y-%m-%d"))
+            ]
+            .sort_values("Date")
+            .reset_index(drop=True)
+        )
 
         if not stock_win.empty:
             s_dt_idx = pd.to_datetime(stock_win["Date"])
-            s_close = pd.Series(stock_win["Close"].to_numpy(dtype=float), index=s_dt_idx)
+            s_close = pd.Series(
+                stock_win["Close"].to_numpy(dtype=float), index=s_dt_idx
+            )
             s_vol = (
                 pd.Series(stock_win["Volume"].to_numpy(dtype=float), index=s_dt_idx)
                 if "Volume" in stock_win.columns
@@ -1068,14 +1153,20 @@ def build_price_and_blog_chart(
             s_vol_ratio_4w = _compute_vol_ratio_4w(s_vol)
 
             full_dt_idx = pd.to_datetime(df_stock["Date"])
-            full_close_s = pd.Series(df_stock["Close"].to_numpy(dtype=float), index=full_dt_idx)
+            full_close_s = pd.Series(
+                df_stock["Close"].to_numpy(dtype=float), index=full_dt_idx
+            )
             full_mrs_s = _compute_mansfield_rs(full_close_s, bench_series)
             s_mrs = full_mrs_s.reindex(s_dt_idx).ffill().bfill().fillna(0.0)
 
             if "MA150" in stock_win.columns and stock_win["MA150"].notna().any():
-                s_stage_ma = pd.Series(stock_win["MA150"].to_numpy(dtype=float), index=s_dt_idx)
+                s_stage_ma = pd.Series(
+                    stock_win["MA150"].to_numpy(dtype=float), index=s_dt_idx
+                )
             elif "MA50" in stock_win.columns and stock_win["MA50"].notna().any():
-                s_stage_ma = pd.Series(stock_win["MA50"].to_numpy(dtype=float), index=s_dt_idx)
+                s_stage_ma = pd.Series(
+                    stock_win["MA50"].to_numpy(dtype=float), index=s_dt_idx
+                )
             else:
                 s_stage_ma = s_close.rolling(window=20, min_periods=5).mean()
 
@@ -1085,7 +1176,9 @@ def build_price_and_blog_chart(
 
             for blk in stage_blocks:
                 st_lbl = blk["stage"]
-                style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE["데이터 부족"])
+                style = STAGE_VISUAL_STYLE.get(
+                    st_lbl, STAGE_VISUAL_STYLE["데이터 부족"]
+                )
                 x0 = blk["start_date"]
                 x1 = blk["end_date"]
                 span_bars = blk["end_idx"] - blk["start_idx"] + 1
@@ -1118,7 +1211,9 @@ def build_price_and_blog_chart(
                 if seg_slice.empty:
                     continue
                 st_lbl = blk["stage"]
-                style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE["데이터 부족"])
+                style = STAGE_VISUAL_STYLE.get(
+                    st_lbl, STAGE_VISUAL_STYLE["데이터 부족"]
+                )
                 show_leg = st_lbl not in seen_stages
                 seen_stages.add(st_lbl)
                 seg_stages = stage_series.iloc[s_i : e_i + 1].tolist()
@@ -1148,7 +1243,9 @@ def build_price_and_blog_chart(
                 ("MA200", "200일선", "#a855f7", "dashdot"),
             ]:
                 if col_name in stock_win.columns and stock_win[col_name].notna().any():
-                    s_m = pd.Series(stock_win[col_name].to_numpy(dtype=float), index=s_dt_idx)
+                    s_m = pd.Series(
+                        stock_win[col_name].to_numpy(dtype=float), index=s_dt_idx
+                    )
                     fig.add_trace(
                         go.Scatter(
                             x=s_m.index,
@@ -1162,26 +1259,43 @@ def build_price_and_blog_chart(
                         col=1,
                     )
 
-            for ma_col, ma_lbl in [("MA150", "150일선"), ("MA50", "50일선"), ("MA200", "200일선")]:
+            for ma_col, ma_lbl in [
+                ("MA150", "150일선"),
+                ("MA50", "50일선"),
+                ("MA200", "200일선"),
+            ]:
                 if ma_col in stock_win.columns and stock_win[ma_col].notna().any():
-                    s_cand_ma = pd.Series(stock_win[ma_col].to_numpy(dtype=float), index=s_dt_idx)
+                    s_cand_ma = pd.Series(
+                        stock_win[ma_col].to_numpy(dtype=float), index=s_dt_idx
+                    )
                     found = _find_most_recent_breakout(
                         s_close, s_cand_ma, s_vol_ratio_4w, s_mrs, vol_mult=2.0
                     )
                     if found["has_recent_breakout"]:
-                        brk_info = {**found, "ref_ma_label": ma_lbl, "bench_label": bench_label}
+                        brk_info = {
+                            **found,
+                            "ref_ma_label": ma_lbl,
+                            "bench_label": bench_label,
+                        }
                         break
                     brk_info["curr_vol_ratio_4w"] = found["curr_vol_ratio_4w"]
                     brk_info["curr_rs"] = found["curr_rs"]
                     brk_info["ref_ma_label"] = ma_lbl
 
-            if brk_info["has_recent_breakout"] and brk_info["latest_breakout_dt"] is not None:
-                brk_dt_val = pd.Timestamp(brk_info["latest_breakout_dt"]).to_pydatetime()
+            if (
+                brk_info["has_recent_breakout"]
+                and brk_info["latest_breakout_dt"] is not None
+            ):
+                brk_dt_val = pd.Timestamp(
+                    brk_info["latest_breakout_dt"]
+                ).to_pydatetime()
                 brk_px_val = float(brk_info["latest_breakout_price"])
                 brk_d_str = str(brk_info["latest_breakout_date_str"])
                 brk_mult_val = float(brk_info["breakout_vol_ratio"])
                 brk_rs_val = float(brk_info["breakout_rs"])
-                brk_badge_text = f"최근돌파: {brk_d_str}, {brk_mult_val:.2f}배, RS {brk_rs_val:+.2f}%"
+                brk_badge_text = (
+                    f"최근돌파: {brk_d_str}, {brk_mult_val:.2f}배, RS {brk_rs_val:+.2f}%"
+                )
 
                 fig.add_trace(
                     go.Scatter(
@@ -1241,7 +1355,10 @@ def build_price_and_blog_chart(
             close_arr = s_close.to_numpy(dtype=float)
             prev_close_arr = np.roll(close_arr, 1)
             prev_close_arr[0] = close_arr[0] if len(close_arr) > 0 else 0.0
-            vol_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(close_arr, prev_close_arr)]
+            vol_colors = [
+                "#22c55e" if c >= p else "#ef4444"
+                for c, p in zip(close_arr, prev_close_arr)
+            ]
             vol_ratio_arr = s_vol_ratio_4w.to_numpy(dtype=float)
 
             fig.add_trace(
@@ -1264,12 +1381,35 @@ def build_price_and_blog_chart(
             mrs_arr = s_mrs.to_numpy(dtype=float)
             mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
             if mrs_finite.size > 0:
-                abs_b = max(abs(float(np.min(mrs_finite))), abs(float(np.max(mrs_finite))), 5.0)
+                abs_b = max(
+                    abs(float(np.min(mrs_finite))),
+                    abs(float(np.max(mrs_finite))),
+                    5.0,
+                )
                 mrs_y_min = -abs_b * 1.15
                 mrs_y_max = abs_b * 1.15
-                fig.add_hrect(y0=0.0, y1=mrs_y_max, fillcolor="rgba(16, 185, 129, 0.08)", line_width=0, row=3, col=1)
-                fig.add_hrect(y0=mrs_y_min, y1=0.0, fillcolor="rgba(239, 68, 68, 0.08)", line_width=0, row=3, col=1)
-                fig.add_hline(y=0.0, line=dict(color="#38bdf8", width=1.1, dash="solid"), row=3, col=1)
+                fig.add_hrect(
+                    y0=0.0,
+                    y1=mrs_y_max,
+                    fillcolor="rgba(16, 185, 129, 0.08)",
+                    line_width=0,
+                    row=3,
+                    col=1,
+                )
+                fig.add_hrect(
+                    y0=mrs_y_min,
+                    y1=0.0,
+                    fillcolor="rgba(239, 68, 68, 0.08)",
+                    line_width=0,
+                    row=3,
+                    col=1,
+                )
+                fig.add_hline(
+                    y=0.0,
+                    line=dict(color="#38bdf8", width=1.1, dash="solid"),
+                    row=3,
+                    col=1,
+                )
 
             fig.add_trace(
                 go.Scatter(
@@ -1300,7 +1440,9 @@ def build_price_and_blog_chart(
     )
 
     for ann in fig.layout.annotations:
-        if ann.text and ann.text.startswith(("주가 차트", "거래량", "Mansfield RS", "블로그 검색량")):
+        if ann.text and ann.text.startswith(
+            ("주가 차트", "거래량", "Mansfield RS", "블로그 검색량")
+        ):
             ann.font.size = 11
             ann.font.color = "#e2e8f0"
 
@@ -1398,7 +1540,12 @@ def build_price_and_blog_chart(
     return fig, brk_info
 
 
-def _format_links_dataframe(records: list[dict], sort_company_asc: bool = False) -> pd.DataFrame:
+# ==============================================================================
+# 6-2. 결과 하단 탭 (Firebase 현재 검색 기업 / 전체 추천링크 기업명 오름차순)
+# ==============================================================================
+def _format_links_dataframe(
+    records: list[dict], sort_company_asc: bool = False
+) -> pd.DataFrame:
     """추천링크/저장 레코드를 표 형태로 변환하고 필요 시 기업명 기준 오름차순 정렬합니다."""
     rows: list[dict] = []
     for item in records:
@@ -1410,16 +1557,9 @@ def _format_links_dataframe(records: list[dict], sort_company_asc: bool = False)
             or item.get("keyword")
             or "미분류"
         ).strip()
-        title = str(
-            item.get("title")
-            or item.get("제목")
-            or company
-        ).strip()
+        title = str(item.get("title") or item.get("제목") or company).strip()
         url = str(
-            item.get("url")
-            or item.get("블로그링크")
-            or item.get("link")
-            or ""
+            item.get("url") or item.get("블로그링크") or item.get("link") or ""
         ).strip()
         memo = str(item.get("memo") or item.get("메모") or "").strip()
         created_at = str(
@@ -1439,7 +1579,9 @@ def _format_links_dataframe(records: list[dict], sort_company_asc: bool = False)
             }
         )
 
-    df_out = pd.DataFrame(rows, columns=["기업명", "제목", "블로그링크", "메모", "등록일시"])
+    df_out = pd.DataFrame(
+        rows, columns=["기업명", "제목", "블로그링크", "메모", "등록일시"]
+    )
     if sort_company_asc and not df_out.empty:
         df_out = df_out.sort_values(
             by=["기업명", "등록일시", "제목"],
@@ -1492,7 +1634,9 @@ def _render_bottom_tabs(search_state: dict) -> None:
                 st.info("Firebase에 저장된 추천링크 데이터가 없습니다.")
             else:
                 lower_targets = {c.lower() for c in active_companies}
-                nospace_targets = {re.sub(r"\s+", "", c.lower()) for c in active_companies}
+                nospace_targets = {
+                    re.sub(r"\s+", "", c.lower()) for c in active_companies
+                }
 
                 def _matches_active(comp_val: str) -> bool:
                     c_low = str(comp_val or "").strip().lower()
@@ -1502,26 +1646,40 @@ def _render_bottom_tabs(search_state: dict) -> None:
                     return (
                         c_low in lower_targets
                         or c_ns in nospace_targets
-                        or any(t in c_low or c_low in t for t in lower_targets if len(t) >= 2)
+                        or any(
+                            t in c_low or c_low in t
+                            for t in lower_targets
+                            if len(t) >= 2
+                        )
                     )
 
-                matched_df = fb_df[fb_df["기업명"].apply(_matches_active)].reset_index(drop=True)
+                matched_df = fb_df[fb_df["기업명"].apply(_matches_active)].reset_index(
+                    drop=True
+                )
                 if matched_df.empty:
                     st.info(
                         f"현재 검색 중인 기업({', '.join(active_companies)})에 해당하는 Firebase 저장 항목이 없습니다."
                     )
                 else:
-                    st.success(f"총 **{len(matched_df)}건**의 Firebase 저장 항목을 찾았습니다.")
+                    st.success(
+                        f"총 **{len(matched_df)}건**의 Firebase 저장 항목을 찾았습니다."
+                    )
                     st.dataframe(
                         matched_df,
                         use_container_width=True,
                         hide_index=True,
                         column_config={
-                            "기업명": st.column_config.TextColumn("기업명", width="medium"),
+                            "기업명": st.column_config.TextColumn(
+                                "기업명", width="medium"
+                            ),
                             "제목": st.column_config.TextColumn("제목", width="large"),
-                            "블로그링크": st.column_config.LinkColumn("블로그링크", display_text="링크 이동"),
+                            "블로그링크": st.column_config.LinkColumn(
+                                "블로그링크", display_text="링크 이동"
+                            ),
                             "메모": st.column_config.TextColumn("메모", width="medium"),
-                            "등록일시": st.column_config.TextColumn("등록일시", width="medium"),
+                            "등록일시": st.column_config.TextColumn(
+                                "등록일시", width="medium"
+                            ),
                         },
                     )
 
@@ -1532,7 +1690,9 @@ def _render_bottom_tabs(search_state: dict) -> None:
 
         st.caption("저장된 추천링크 전체 목록입니다. (기업명 기준 오름차순 정렬)")
         if all_df.empty:
-            st.info("등록된 추천링크가 아직 없습니다. 검색 결과에서 '추천링크'를 체크하고 저장해 보세요.")
+            st.info(
+                "등록된 추천링크가 아직 없습니다. 검색 결과에서 '추천링크'를 체크하고 저장해 보세요."
+            )
         else:
             st.success(f"전체 추천링크 **{len(all_df)}건** (기업명 오름차순)")
             st.dataframe(
@@ -1542,9 +1702,13 @@ def _render_bottom_tabs(search_state: dict) -> None:
                 column_config={
                     "기업명": st.column_config.TextColumn("기업명", width="medium"),
                     "제목": st.column_config.TextColumn("제목", width="large"),
-                    "블로그링크": st.column_config.LinkColumn("블로그링크", display_text="링크 이동"),
+                    "블로그링크": st.column_config.LinkColumn(
+                        "블로그링크", display_text="링크 이동"
+                    ),
                     "메모": st.column_config.TextColumn("메모", width="medium"),
-                    "등록일시": st.column_config.TextColumn("등록일시", width="medium"),
+                    "등록일시": st.column_config.TextColumn(
+                        "등록일시", width="medium"
+                    ),
                 },
             )
 
@@ -1696,7 +1860,8 @@ def _render_search_results_section(search_state: dict) -> None:
             rs_now_str = f"RS {brk_info.get('curr_rs', 0.0):+.2f}%"
             brk_summary = (
                 f" | {brk_info['breakout_summary_text']}"
-                if brk_info.get("has_recent_breakout") and brk_info.get("breakout_summary_text")
+                if brk_info.get("has_recent_breakout")
+                and brk_info.get("breakout_summary_text")
                 else " | 최근돌파: -"
             )
             st.caption(
@@ -1971,7 +2136,11 @@ def render():
             )
             bench_ticker = "^KQ11" if market_label == "KOSDAQ" else "^KS11"
             bench_label = "KOSDAQ" if market_label == "KOSDAQ" else "KOSPI"
-            bench_series = _fetch_benchmark_close(bench_ticker, cutoff_dt, now_kst) if not df_stock.empty else pd.Series(dtype=float)
+            bench_series = (
+                _fetch_benchmark_close(bench_ticker, cutoff_dt, now_kst)
+                if not df_stock.empty
+                else pd.Series(dtype=float)
+            )
 
         filter_notes = [f"기간: {start_str}~{end_str}", "제목 키워드 일치"]
         if include_list:
