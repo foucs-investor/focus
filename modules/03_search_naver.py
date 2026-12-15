@@ -197,7 +197,7 @@ def _push_must_read_to_gist(
         if create_resp.status_code in (200, 201):
             created_id = str(create_resp.json().get("id", "")).strip()
             msg = (
-                f"새 Gist가 생성되었습니다 (`NAVIGATOR_GIST_ID = \"{created_id}\"`)."
+                f'새 Gist가 생성되었습니다 (`NAVIGATOR_GIST_ID = "{created_id}"`).'
                 if created_id
                 else "새 Gist가 생성되었습니다."
             )
@@ -260,7 +260,9 @@ def _normalize_firebase_records(raw_obj) -> list[dict]:
                                 parsed_row[k] = v[v_type]
                                 break
                 doc_name = str(doc.get("name") or "")
-                parsed_row.setdefault("id", doc_name.split("/")[-1] if doc_name else "")
+                parsed_row.setdefault(
+                    "id", doc_name.split("/")[-1] if doc_name else ""
+                )
                 records.append(parsed_row)
         else:
             for key, val in raw_obj.items():
@@ -290,6 +292,7 @@ def _extract_project_id_from_candidates() -> str:
 def _fetch_firebase_recommended_links() -> tuple[bool, list[dict], str]:
     """
     Firebase Realtime Database 또는 Firestore REST API에서 추천링크 데이터를 조회합니다.
+    데이터가 있는 경로를 우선 반환하며, 모든 경로가 비어 있으면 그 사실을 알립니다.
     """
     db_url = ""
     for url_key in (
@@ -339,6 +342,7 @@ def _fetch_firebase_recommended_links() -> tuple[bool, list[dict], str]:
             dedup_paths.append(p)
 
     last_err = ""
+    empty_ok_source = ""
     for base in rtdb_bases:
         for p in dedup_paths:
             endpoint = f"{base}/{p}.json" if p else f"{base}/.json"
@@ -348,8 +352,11 @@ def _fetch_firebase_recommended_links() -> tuple[bool, list[dict], str]:
                 if resp.status_code == 200:
                     data = resp.json()
                     rows = _normalize_firebase_records(data)
-                    if rows or p == db_path:
-                        return True, rows, f"Firebase RTDB ({p or 'root'})"
+                    src_label = f"Firebase RTDB ({p or 'root'})"
+                    if rows:
+                        return True, rows, src_label
+                    if not empty_ok_source:
+                        empty_ok_source = src_label
                 else:
                     last_err = f"HTTP {resp.status_code}"
             except Exception as exc:
@@ -367,15 +374,76 @@ def _fetch_firebase_recommended_links() -> tuple[bool, list[dict], str]:
                 resp = requests.get(fs_url, params=params, timeout=10)
                 if resp.status_code == 200:
                     rows = _normalize_firebase_records(resp.json())
-                    if rows or col_name == db_path:
-                        return True, rows, f"Firebase Firestore ({col_name})"
+                    src_label = f"Firebase Firestore ({col_name})"
+                    if rows:
+                        return True, rows, src_label
+                    if not empty_ok_source:
+                        empty_ok_source = src_label
                 else:
                     last_err = f"Firestore HTTP {resp.status_code}"
             except Exception as exc:
                 last_err = str(exc)
 
+    if empty_ok_source:
+        return True, [], empty_ok_source
+
     detail = f" ({last_err})" if last_err else ""
     return False, [], f"Firebase 연결 정보 미확인{detail}"
+
+
+def _fetch_all_recommended_sources(
+    force_refresh: bool = False,
+) -> tuple[list[dict], list[str]]:
+    """
+    Firebase(RTDB / Firestore) 및 must_read_blogs.json(Gist / 로컬)에서 추천링크를 모두 수집해
+    중복을 제거한 통합 리스트와 출처 목록을 반환합니다.
+    """
+    sources: list[str] = []
+    combined: list[dict] = []
+
+    fb_ok, fb_rows, fb_source = _fetch_firebase_recommended_links()
+    if fb_ok and fb_rows:
+        sources.append(fb_source)
+        for r in fb_rows:
+            if isinstance(r, dict):
+                row_copy = dict(r)
+                row_copy.setdefault("_source", fb_source)
+                combined.append(row_copy)
+
+    blogs = _load_must_read_blogs(force_refresh=force_refresh)
+    if blogs:
+        sources.append("must_read_blogs.json")
+        for b in blogs:
+            if isinstance(b, dict):
+                row_copy = dict(b)
+                row_copy.setdefault("_source", "must_read_blogs.json")
+                combined.append(row_copy)
+
+    deduped: list[dict] = []
+    seen_keys: set[str] = set()
+    for item in combined:
+        comp = str(
+            item.get("company")
+            or item.get("기업명")
+            or item.get("keyword")
+            or ""
+        ).strip()
+        title = str(item.get("title") or item.get("제목") or "").strip()
+        url = str(
+            item.get("url") or item.get("블로그링크") or item.get("link") or ""
+        ).strip()
+        created = str(
+            item.get("created_at") or item.get("등록일시") or item.get("날짜") or ""
+        ).strip()
+        key = f"{comp.lower()}|{url.lower() or title.lower()}|{created}"
+        if key not in seen_keys:
+            seen_keys.add(key)
+            deduped.append(item)
+
+    if not sources:
+        sources.append(fb_source if fb_ok else "must_read_blogs.json (비어있음)")
+
+    return deduped, sources
 
 
 def _extract_blog_root_key(raw_url: str) -> str:
@@ -831,7 +899,9 @@ def fetch_stock_history(
     return pd.DataFrame(), fallback_ticker, resolved_name, code_6, market_label
 
 
-def build_external_links(keyword: str, resolved_name: str, code_6: str) -> tuple[str, str]:
+def build_external_links(
+    keyword: str, resolved_name: str, code_6: str
+) -> tuple[str, str]:
     """
     기업명만으로 Google 뉴스(최근 1주) 검색 URL을 생성하고,
     종목코드가 있으면 FnGuide URL을 생성합니다.
@@ -898,7 +968,10 @@ def _classify_stage_sequence(
         prev_idx = max(0, i - slope_lookback)
         prev_m = mas[prev_idx]
 
-        if not (np.isfinite(c_val) and np.isfinite(m_val) and np.isfinite(prev_m)) or m_val <= 0:
+        if (
+            not (np.isfinite(c_val) and np.isfinite(m_val) and np.isfinite(prev_m))
+            or m_val <= 0
+        ):
             stages.append("데이터 부족")
             continue
 
@@ -964,7 +1037,9 @@ def _find_most_recent_breakout(
     vol_mult: float = 2.0,
 ) -> dict:
     n = len(price_s)
-    curr_ratio_last = float(vol_ratio_s.iloc[-1]) if n > 0 and not vol_ratio_s.empty else 0.0
+    curr_ratio_last = (
+        float(vol_ratio_s.iloc[-1]) if n > 0 and not vol_ratio_s.empty else 0.0
+    )
     curr_mrs_last = float(mrs_s.iloc[-1]) if n > 0 and not mrs_s.empty else 0.0
 
     if n < 2:
@@ -1541,7 +1616,7 @@ def build_price_and_blog_chart(
 
 
 # ==============================================================================
-# 6-2. 결과 하단 탭 (Firebase 현재 검색 기업 / 전체 추천링크 기업명 오름차순)
+# 6-2. 결과 하단 탭 (현재 검색 기업 저장 내용 / 전체 추천링크 기업명 오름차순)
 # ==============================================================================
 def _format_links_dataframe(
     records: list[dict], sort_company_asc: bool = False
@@ -1568,6 +1643,7 @@ def _format_links_dataframe(
             or item.get("날짜")
             or ""
         ).strip()
+        source = str(item.get("_source") or item.get("출처") or "").strip()
 
         rows.append(
             {
@@ -1576,12 +1652,12 @@ def _format_links_dataframe(
                 "블로그링크": url,
                 "메모": memo,
                 "등록일시": created_at,
+                "저장소": source,
             }
         )
 
-    df_out = pd.DataFrame(
-        rows, columns=["기업명", "제목", "블로그링크", "메모", "등록일시"]
-    )
+    cols = ["기업명", "제목", "블로그링크", "메모", "등록일시", "저장소"]
+    df_out = pd.DataFrame(rows, columns=cols)
     if sort_company_asc and not df_out.empty:
         df_out = df_out.sort_values(
             by=["기업명", "등록일시", "제목"],
@@ -1594,13 +1670,13 @@ def _format_links_dataframe(
 def _render_bottom_tabs(search_state: dict) -> None:
     """
     현재 결과 아래에 2개 탭을 렌더링합니다.
-    - 탭1: 현재 검색중인 기업들 중 FIREBASE에 저장된 내용
+    - 탭1: 현재 검색중인 기업들 중 저장된 내용
     - 탭2: 추천링크 전체 (기업명 기준 오름차순 정렬)
     """
     st.markdown("---")
     tab1, tab2 = st.tabs(
         [
-            "🔥 현재 검색 기업 (Firebase 저장 내용)",
+            "🔥 현재 검색 기업 (저장 내용)",
             "📌 추천링크 전체 (기업명 오름차순)",
         ]
     )
@@ -1615,79 +1691,74 @@ def _render_bottom_tabs(search_state: dict) -> None:
         if h_str and h_str not in active_companies:
             active_companies.append(h_str)
 
-    # 첫 번째 탭: 현재 검색중인 기업들 중 FIREBASE에 저장된 내용
+    all_records, source_list = _fetch_all_recommended_sources(force_refresh=False)
+    all_df = _format_links_dataframe(all_records, sort_company_asc=True)
+
+    # 첫 번째 탭: 현재 검색중인 기업들 중 저장된 내용
     with tab1:
-        fb_ok, fb_rows, fb_source = _fetch_firebase_recommended_links()
         st.caption(
-            f"대상 기업: `{', '.join(active_companies) if active_companies else '-'}` · 저장소: `{fb_source}`"
+            f"대상 기업: `{', '.join(active_companies) if active_companies else '-'}` · "
+            f"조회 소스: `{', '.join(source_list)}`"
         )
 
-        if not fb_ok:
-            st.warning(f"⚠️ Firebase에서 데이터를 불러오지 못했습니다: {fb_source}")
-            st.info(
-                "Streamlit Secrets 또는 환경변수에 `FIREBASE_DATABASE_URL`(또는 `FIREBASE_PROJECT_ID`)을 설정하면 "
-                "현재 검색 중인 기업의 Firebase 저장 내역이 이곳에 표시됩니다."
-            )
+        if all_df.empty:
+            st.info("저장된 추천링크 데이터가 없습니다.")
         else:
-            fb_df = _format_links_dataframe(fb_rows, sort_company_asc=True)
-            if fb_df.empty:
-                st.info("Firebase에 저장된 추천링크 데이터가 없습니다.")
-            else:
-                lower_targets = {c.lower() for c in active_companies}
-                nospace_targets = {
-                    re.sub(r"\s+", "", c.lower()) for c in active_companies
-                }
+            lower_targets = {c.lower() for c in active_companies}
+            nospace_targets = {
+                re.sub(r"\s+", "", c.lower()) for c in active_companies
+            }
 
-                def _matches_active(comp_val: str) -> bool:
-                    c_low = str(comp_val or "").strip().lower()
-                    c_ns = re.sub(r"\s+", "", c_low)
-                    if not c_low:
-                        return False
-                    return (
-                        c_low in lower_targets
-                        or c_ns in nospace_targets
-                        or any(
-                            t in c_low or c_low in t
-                            for t in lower_targets
-                            if len(t) >= 2
-                        )
+            def _matches_active(comp_val: str) -> bool:
+                c_low = str(comp_val or "").strip().lower()
+                c_ns = re.sub(r"\s+", "", c_low)
+                if not c_low:
+                    return False
+                return (
+                    c_low in lower_targets
+                    or c_ns in nospace_targets
+                    or any(
+                        t in c_low or c_low in t
+                        for t in lower_targets
+                        if len(t) >= 2
                     )
-
-                matched_df = fb_df[fb_df["기업명"].apply(_matches_active)].reset_index(
-                    drop=True
                 )
-                if matched_df.empty:
-                    st.info(
-                        f"현재 검색 중인 기업({', '.join(active_companies)})에 해당하는 Firebase 저장 항목이 없습니다."
-                    )
-                else:
-                    st.success(
-                        f"총 **{len(matched_df)}건**의 Firebase 저장 항목을 찾았습니다."
-                    )
-                    st.dataframe(
-                        matched_df,
-                        use_container_width=True,
-                        hide_index=True,
-                        column_config={
-                            "기업명": st.column_config.TextColumn(
-                                "기업명", width="medium"
-                            ),
-                            "제목": st.column_config.TextColumn("제목", width="large"),
-                            "블로그링크": st.column_config.LinkColumn(
-                                "블로그링크", display_text="링크 이동"
-                            ),
-                            "메모": st.column_config.TextColumn("메모", width="medium"),
-                            "등록일시": st.column_config.TextColumn(
-                                "등록일시", width="medium"
-                            ),
-                        },
-                    )
+
+            matched_df = all_df[all_df["기업명"].apply(_matches_active)].reset_index(
+                drop=True
+            )
+            if matched_df.empty:
+                st.info(
+                    f"현재 검색 중인 기업({', '.join(active_companies)})에 해당하는 저장 항목이 없습니다."
+                )
+            else:
+                st.success(
+                    f"총 **{len(matched_df)}건**의 저장 항목을 찾았습니다."
+                )
+                st.dataframe(
+                    matched_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "기업명": st.column_config.TextColumn(
+                            "기업명", width="medium"
+                        ),
+                        "제목": st.column_config.TextColumn("제목", width="large"),
+                        "블로그링크": st.column_config.LinkColumn(
+                            "블로그링크", display_text="링크 이동"
+                        ),
+                        "메모": st.column_config.TextColumn("메모", width="medium"),
+                        "등록일시": st.column_config.TextColumn(
+                            "등록일시", width="medium"
+                        ),
+                        "저장소": st.column_config.TextColumn(
+                            "저장소", width="medium"
+                        ),
+                    },
+                )
 
     # 두 번째 탭: 추천링크 전체 (기업명 기준 오름차순 정렬)
     with tab2:
-        all_blogs = _load_must_read_blogs(force_refresh=False)
-        all_df = _format_links_dataframe(all_blogs, sort_company_asc=True)
-
         st.caption("저장된 추천링크 전체 목록입니다. (기업명 기준 오름차순 정렬)")
         if all_df.empty:
             st.info(
@@ -1708,6 +1779,9 @@ def _render_bottom_tabs(search_state: dict) -> None:
                     "메모": st.column_config.TextColumn("메모", width="medium"),
                     "등록일시": st.column_config.TextColumn(
                         "등록일시", width="medium"
+                    ),
+                    "저장소": st.column_config.TextColumn(
+                        "저장소", width="medium"
                     ),
                 },
             )
