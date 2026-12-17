@@ -2,7 +2,6 @@
 from datetime import datetime
 from io import BytesIO
 import json
-import os
 from pathlib import Path
 import re
 from urllib.parse import quote_plus
@@ -122,10 +121,12 @@ def _normalize_record_list(raw_list: list) -> list[dict]:
         tag_descs = item.get("tag_descriptions", [])
         if isinstance(tag_descs, str):
             tag_descs = _parse_multiline_items(tag_descs)
-        spike_val = str(
-            item.get("spike_reason")
-            or item.get("price_driver")
-            or item.get("주요가격 급등락 원인")
+
+        wishlists_val = str(
+            item.get("wishlists")
+            or item.get("WishLists")
+            or item.get("wishlist")
+            or item.get("industry")
             or ""
         ).strip()
         bm_val = str(
@@ -134,17 +135,32 @@ def _normalize_record_list(raw_list: list) -> list[dict]:
             or item.get("BM")
             or ""
         ).strip()
+        value_chain_val = str(
+            item.get("value_chain")
+            or item.get("valueChain")
+            or item.get("밸류체인")
+            or ""
+        ).strip()
+        spike_val = str(
+            item.get("spike_reason")
+            or item.get("price_driver")
+            or item.get("주요가격 급등락 원인")
+            or ""
+        ).strip()
+
         cleaned.append({
             "id": str(item.get("id") or f"{code}_{name}"),
             "code": code,
             "name": name,
             "market": str(item.get("market") or "KRX").strip(),
-            "industry": str(item.get("industry") or "").strip(),
+            "wishlists": wishlists_val,
+            "industry": wishlists_val,
             "tags": [str(t).strip() for t in tags if str(t).strip()],
             "tag_descriptions": [str(d).strip() for d in tag_descs if str(d).strip()],
             "schedule": str(item.get("schedule") or "").strip(),
             "idea": str(item.get("idea") or "").strip(),
             "bm": bm_val,
+            "value_chain": value_chain_val,
             "spike_reason": spike_val,
             "peers": str(item.get("peers") or "").strip(),
             "updated_at": str(item.get("updated_at") or ""),
@@ -1067,7 +1083,7 @@ def _build_plotly_chart(item: dict) -> go.Figure:
 
 
 # ==============================================================================
-# 엑셀 내보내기 & 업로드 파싱 (기업별_태그_오늘날짜.xlsx)
+# 엑셀 내보내기 & 업로드 파싱
 # ==============================================================================
 def _export_records_to_xlsx(records: list[dict]) -> bytes:
     wb = openpyxl.Workbook()
@@ -1079,12 +1095,13 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         "종목코드",
         "기업",
         "시장구분",
-        "산업",
+        "WishLists",
         "태그",
         "태그 설명",
         "일정",
         "투자아이디어",
         "BM",
+        "밸류체인",
         "주요가격 급등락 원인",
         "PEERS",
         "FnGuide",
@@ -1112,12 +1129,13 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         code_val = str(rec.get("code") or "").strip()
         name_val = str(rec.get("name") or "").strip()
         mkt_val = str(rec.get("market") or "").strip()
-        ind_val = str(rec.get("industry") or "").strip()
+        wish_val = str(rec.get("wishlists") or rec.get("industry") or "").strip()
         tags_str = ", ".join(rec.get("tags", []))
         descs_str = "\n".join(rec.get("tag_descriptions", []))
         sched_val = str(rec.get("schedule") or "").strip()
         idea_val = str(rec.get("idea") or "").strip()
         bm_val = str(rec.get("bm") or "").strip()
+        vc_val = str(rec.get("value_chain") or "").strip()
         spike_val = str(rec.get("spike_reason") or "").strip()
         peers_val = str(rec.get("peers") or "").strip()
         updated_val = str(rec.get("updated_at") or "").strip()
@@ -1125,10 +1143,12 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
 
         max_lines = max(
             1,
+            wish_val.count("\n") + 1 if wish_val else 1,
             descs_str.count("\n") + 1 if descs_str else 1,
             sched_val.count("\n") + 1 if sched_val else 1,
             idea_val.count("\n") + 1 if idea_val else 1,
             bm_val.count("\n") + 1 if bm_val else 1,
+            vc_val.count("\n") + 1 if vc_val else 1,
             spike_val.count("\n") + 1 if spike_val else 1,
             peers_val.count("\n") + 1 if peers_val else 1,
         )
@@ -1138,12 +1158,13 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             code_val,
             name_val,
             mkt_val,
-            ind_val,
+            wish_val,
             tags_str,
             descs_str,
             sched_val,
             idea_val,
             bm_val,
+            vc_val,
             spike_val,
             peers_val,
             f"FnGuide-{name_val}" if code_val else "-",
@@ -1160,11 +1181,11 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
             if c_idx == 1:
                 cell.alignment = Alignment(horizontal="center", vertical="top")
                 cell.number_format = "@"
-            elif c_idx in {2, 3, 4, 13}:
+            elif c_idx in {2, 3, 14}:
                 cell.alignment = Alignment(horizontal="left", vertical="top")
-            elif c_idx in {5, 6, 7, 8, 9, 10, 11}:
+            elif c_idx in {4, 5, 6, 7, 8, 9, 10, 11, 12}:
                 cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
-            elif c_idx == 12:
+            elif c_idx == 13:
                 cell.alignment = Alignment(horizontal="left", vertical="top")
                 if fg_url:
                     cell.hyperlink = fg_url
@@ -1174,19 +1195,74 @@ def _export_records_to_xlsx(records: list[dict]) -> bytes:
         1: 12,
         2: 18,
         3: 14,
-        4: 18,
+        4: 34,
         5: 28,
         6: 36,
         7: 32,
         8: 40,
-        9: 38,
+        9: 36,
         10: 38,
-        11: 30,
-        12: 20,
+        11: 38,
+        12: 30,
         13: 20,
+        14: 20,
     }
     for c_idx, w in col_widths.items():
         ws.column_dimensions[get_column_letter(c_idx)].width = w
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def _export_wishlists_to_xlsx(wishlist_rows: list[dict]) -> bytes:
+    """WishLists가 있는 기업만 담은 엑셀(WishLists_오늘날짜.xlsx) 생성"""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "WishLists"
+    ws.freeze_panes = "A2"
+
+    headers = ["기업명", "WishLists"]
+    thin_side = Side(border_style="thin", color="CBD5E1")
+    med_bottom = Side(border_style="medium", color="334155")
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(name="맑은 고딕", size=10, bold=True, color="FFFFFF")
+
+    ws.row_dimensions[1].height = 24
+    for c_idx, h_text in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=c_idx, value=h_text)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=med_bottom)
+
+    body_font = Font(name="맑은 고딕", size=10, color="111827")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+
+    for r_idx, row_item in enumerate(wishlist_rows, start=2):
+        comp_val = str(row_item.get("기업명") or "").strip()
+        wish_val = str(row_item.get("WishLists") or "").strip()
+
+        line_cnt = max(1, wish_val.count("\n") + 1)
+        ws.row_dimensions[r_idx].height = max(22, min(160, line_cnt * 16 + 6))
+
+        c1 = ws.cell(row=r_idx, column=1, value=comp_val)
+        c1.font = Font(name="맑은 고딕", size=10, bold=True, color="111827")
+        c1.alignment = Alignment(horizontal="left", vertical="top")
+        c1.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+        c2 = ws.cell(row=r_idx, column=2, value=wish_val)
+        c2.font = body_font
+        c2.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+        c2.border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+        if r_idx % 2 == 0:
+            c1.fill = zebra_fill
+            c2.fill = zebra_fill
+
+    ws.column_dimensions["A"].width = 24
+    ws.column_dimensions["B"].width = 64
 
     buf = BytesIO()
     wb.save(buf)
@@ -1199,7 +1275,7 @@ def _parse_uploaded_xlsx_records(
     listing_df: pd.DataFrame,
     now_str: str,
 ) -> tuple[list[dict], list[str]]:
-    """업로드된 기업별_태그_*.xlsx 파일을 파싱하여 레코드 리스트로 변환"""
+    """업로드된 엑셀 파일을 파싱하여 레코드 리스트로 변환"""
     errors: list[str] = []
     try:
         df = pd.read_excel(BytesIO(file_bytes), dtype=str).fillna("")
@@ -1218,8 +1294,8 @@ def _parse_uploaded_xlsx_records(
             col_map["name"] = col
         elif c_norm in {"시장구분", "시장", "market"}:
             col_map["market"] = col
-        elif c_norm in {"산업", "업종", "industry", "sector"}:
-            col_map["industry"] = col
+        elif c_norm in {"wishlists", "wishlist", "위시리스트", "산업", "업종", "industry", "sector"}:
+            col_map["wishlists"] = col
         elif c_norm in {"태그", "tags", "tag"}:
             col_map["tags"] = col
         elif c_norm in {"태그설명", "설명", "tag_descriptions", "descriptions"}:
@@ -1230,6 +1306,8 @@ def _parse_uploaded_xlsx_records(
             col_map["idea"] = col
         elif c_norm in {"bm", "비즈니스모델", "수익모델", "business_model", "businessmodel"}:
             col_map["bm"] = col
+        elif c_norm in {"밸류체인", "가치사슬", "value_chain", "valuechain"}:
+            col_map["value_chain"] = col
         elif c_norm in {"주요가격급등락원인", "급등락원인", "가격급등락원인", "spike_reason", "price_driver"}:
             col_map["spike_reason"] = col
         elif c_norm in {"peers", "peer", "피어", "피어그룹", "경쟁사"}:
@@ -1268,11 +1346,12 @@ def _parse_uploaded_xlsx_records(
         raw_mkt = str(row[col_map["market"]]).strip() if "market" in col_map else ""
         final_mkt = _normalize_market_label(raw_mkt) if raw_mkt else resolved_mkt
 
-        raw_ind = str(row[col_map["industry"]]).strip() if "industry" in col_map else ""
+        raw_wish = str(row[col_map["wishlists"]]).strip() if "wishlists" in col_map else ""
         raw_descs = str(row[col_map["tag_descriptions"]]).strip() if "tag_descriptions" in col_map else ""
         raw_sched = str(row[col_map["schedule"]]).strip() if "schedule" in col_map else ""
         raw_idea = str(row[col_map["idea"]]).strip() if "idea" in col_map else ""
         raw_bm = str(row[col_map["bm"]]).strip() if "bm" in col_map else ""
+        raw_vc = str(row[col_map["value_chain"]]).strip() if "value_chain" in col_map else ""
         raw_spike = str(row[col_map["spike_reason"]]).strip() if "spike_reason" in col_map else ""
         raw_peers = str(row[col_map["peers"]]).strip() if "peers" in col_map else ""
         raw_upd = str(row[col_map["updated_at"]]).strip() if "updated_at" in col_map else ""
@@ -1283,12 +1362,14 @@ def _parse_uploaded_xlsx_records(
             "code": final_code,
             "name": final_name,
             "market": final_mkt,
-            "industry": raw_ind,
+            "wishlists": raw_wish,
+            "industry": raw_wish,
             "tags": tags,
             "tag_descriptions": _parse_multiline_items(raw_descs),
             "schedule": raw_sched,
             "idea": raw_idea,
             "bm": raw_bm,
+            "value_chain": raw_vc,
             "spike_reason": raw_spike,
             "peers": raw_peers,
             "updated_at": raw_upd or now_str,
@@ -1334,7 +1415,10 @@ def _merge_or_replace_records(
             cur["code"] = inc.get("code") or cur.get("code") or ""
             cur["name"] = inc.get("name") or cur.get("name") or ""
             cur["market"] = inc.get("market") or cur.get("market") or "KRX"
-            cur["industry"] = inc.get("industry") or cur.get("industry") or ""
+            inc_wish = inc.get("wishlists") or inc.get("industry") or ""
+            if inc_wish:
+                cur["wishlists"] = inc_wish
+                cur["industry"] = inc_wish
             cur["tags"] = comb_tags
             cur["tag_descriptions"] = comb_descs
             if inc.get("schedule"):
@@ -1343,6 +1427,8 @@ def _merge_or_replace_records(
                 cur["idea"] = inc["idea"]
             if inc.get("bm"):
                 cur["bm"] = inc["bm"]
+            if inc.get("value_chain"):
+                cur["value_chain"] = inc["value_chain"]
             if inc.get("spike_reason"):
                 cur["spike_reason"] = inc["spike_reason"]
             if inc.get("peers"):
@@ -1351,6 +1437,48 @@ def _merge_or_replace_records(
         else:
             merged.insert(0, inc)
     return merged
+
+
+def _render_wishlists_table_section(records: list[dict], file_date_str: str) -> None:
+    """저장/수정 반영 버튼 아래에 WishLists가 있는 기업만 표로 나타내고 엑셀 다운로드 제공"""
+    st.markdown("---")
+    st.markdown("### 📝 WishLists 목록 (투자가능 기간 및 이유)")
+
+    wishlist_entries: list[dict] = []
+    for r in records:
+        w_text = str(r.get("wishlists") or r.get("industry") or "").strip()
+        if w_text:
+            comp_name = str(r.get("name") or "").strip()
+            comp_code = str(r.get("code") or "").strip()
+            display_name = f"{comp_name} ({comp_code})" if comp_code else comp_name
+            wishlist_entries.append({
+                "기업명": display_name,
+                "WishLists": w_text,
+            })
+
+    wish_xlsx_filename = f"WishLists_{file_date_str}.xlsx"
+    wish_xlsx_bytes = _export_wishlists_to_xlsx(wishlist_entries)
+
+    col_w_info, col_w_dl = st.columns([7.2, 2.8])
+    with col_w_info:
+        st.caption(f"WishLists가 작성된 기업만 표시됩니다 · 대상 기업: **{len(wishlist_entries)}개**")
+    with col_w_dl:
+        st.download_button(
+            label=f"📥 {wish_xlsx_filename} 다운로드",
+            data=wish_xlsx_bytes,
+            file_name=wish_xlsx_filename,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            disabled=len(wishlist_entries) == 0,
+            key="nav_download_wishlists_xlsx_btn",
+        )
+
+    if not wishlist_entries:
+        st.info("아직 WishLists 내용이 입력된 기업이 없습니다. 위 메모장에 투자가능 기간과 이유를 입력 후 저장해 보세요.")
+        return
+
+    wish_df = pd.DataFrame(wishlist_entries, columns=["기업명", "WishLists"])
+    st.dataframe(wish_df, use_container_width=True, hide_index=True)
 
 
 # ==============================================================================
@@ -1508,12 +1636,17 @@ def render():
             if (editing_rec and editing_rec.get("code"))
             else (editing_rec["name"] if editing_rec else "")
         )
-        init_industry = editing_rec.get("industry", "") if editing_rec else ""
+        init_wishlists = (
+            (editing_rec.get("wishlists") or editing_rec.get("industry") or "")
+            if editing_rec
+            else ""
+        )
         init_tags = "\n".join(editing_rec.get("tags", [])) if editing_rec else ""
         init_descs = "\n".join(editing_rec.get("tag_descriptions", [])) if editing_rec else ""
         init_schedule = editing_rec.get("schedule", "") if editing_rec else ""
         init_idea = editing_rec.get("idea", "") if editing_rec else ""
         init_bm = editing_rec.get("bm", "") if editing_rec else ""
+        init_value_chain = editing_rec.get("value_chain", "") if editing_rec else ""
         init_spike = editing_rec.get("spike_reason", "") if editing_rec else ""
         init_peers = editing_rec.get("peers", "") if editing_rec else ""
 
@@ -1524,7 +1657,7 @@ def render():
         )
 
         with st.form(key=form_key, clear_on_submit=False):
-            c_in1, c_in2 = st.columns([1.2, 1.0])
+            c_in1, c_in2 = st.columns([1.0, 1.3])
             with c_in1:
                 in_company = st.text_input(
                     "기업 (필수) — 기업명 또는 종목코드",
@@ -1532,14 +1665,15 @@ def render():
                     placeholder="예: 한미반도체 또는 042700",
                 )
             with c_in2:
-                in_industry = st.text_input(
-                    "산업 (선택 · 수정가능)",
-                    value=init_industry,
-                    placeholder="예: 반도체 후공정 / HBM 본더",
+                in_wishlists = st.text_area(
+                    "WishLists (선택 · 메모장 형태 — 투자가능 기간 및 이유)",
+                    value=init_wishlists,
+                    height=95,
+                    placeholder="예:\n- 투자가능 기간: 6개월~1년\n- 이유: HBM4 본더 수주 모멘텀 및 150일선 안착 구간",
                 )
 
-            c_in3, c_in4, c_in5, c_in6, c_in7, c_in8, c_in9 = st.columns(
-                [0.8, 1.0, 0.85, 1.05, 1.05, 1.1, 0.85]
+            c_in3, c_in4, c_in5, c_in6, c_in7, c_in8, c_in9, c_in10 = st.columns(
+                [0.8, 0.95, 0.85, 1.0, 1.0, 1.0, 1.05, 0.85]
             )
             with c_in3:
                 in_tags = st.text_area(
@@ -1577,13 +1711,20 @@ def render():
                     placeholder="예:\n- 장비 판매 + 소모품/유지보수 수익\n- 고객사 양산 라인 증설 연동 구조",
                 )
             with c_in8:
+                in_value_chain = st.text_area(
+                    "밸류체인 (선택 · 메모장 형태 — 전방/당사/후방)",
+                    value=init_value_chain,
+                    height=140,
+                    placeholder="예:\n- 전방: 메모리 IDM / 파운드리\n- 당사: TC본더 장비 공급\n- 후방: 정밀가공·전장·광학 부품 협력사",
+                )
+            with c_in9:
                 in_spike = st.text_area(
                     "주요가격 급등락 원인 (선택 · 메모장 형태)",
                     value=init_spike,
                     height=140,
                     placeholder="예:\n- 2026.11 대규모 수주 공시로 급등\n- 차익실현 매물 출회 및 경쟁사 이슈로 단기 조정",
                 )
-            with c_in9:
+            with c_in10:
                 in_peers = st.text_area(
                     "PEERS (선택 · 메모장 형태)",
                     value=init_peers,
@@ -1634,10 +1775,11 @@ def render():
                     resolved_name = m_paren.group(1).strip()
 
                 parsed_descs = _parse_multiline_items(in_tag_descs)
-                clean_ind = (in_industry or "").strip()
+                clean_wish = (in_wishlists or "").strip()
                 clean_sched = (in_schedule or "").strip()
                 clean_idea = (in_idea or "").strip()
                 clean_bm = (in_bm or "").strip()
+                clean_vc = (in_value_chain or "").strip()
                 clean_spike = (in_spike or "").strip()
                 clean_peers = (in_peers or "").strip()
 
@@ -1658,12 +1800,14 @@ def render():
                     "code": code,
                     "name": resolved_name,
                     "market": market,
-                    "industry": clean_ind,
+                    "wishlists": clean_wish,
+                    "industry": clean_wish,
                     "tags": parsed_tags,
                     "tag_descriptions": parsed_descs,
                     "schedule": clean_sched,
                     "idea": clean_idea,
                     "bm": clean_bm,
+                    "value_chain": clean_vc,
                     "spike_reason": clean_spike,
                     "peers": clean_peers,
                     "updated_at": now_str,
@@ -1685,6 +1829,9 @@ def render():
                 )
                 st.rerun()
 
+        # 저장/수정 반영 버튼 바로 아래 WishLists 목록 표 및 엑셀 다운로드
+        _render_wishlists_table_section(records, file_date_str)
+
     if not records:
         st.info("상단의 **'✏️ 기업별 태그 등록 / 수정 & 엑셀 업로드'**에서 기업을 등록하거나 엑셀 파일을 올려보세요.")
         return
@@ -1705,7 +1852,7 @@ def render():
     c_search, c_period, c_reset = st.columns([5.5, 2.2, 2.3])
     with c_search:
         keyword_search = st.text_input(
-            "키워드 직접 검색 (태그, 기업명, 산업, 태그설명, 일정, 투자아이디어, BM, 급등락원인, PEERS 통합 검색)",
+            "키워드 직접 검색 (태그, 기업명, WishLists, 태그설명, 일정, 투자아이디어, BM, 밸류체인, 급등락원인, PEERS 통합 검색)",
             value="",
             placeholder="검색어를 입력하거나 아래 태그 버튼을 클릭하세요...",
             key="nav_keyword_search_box",
@@ -1786,12 +1933,13 @@ def render():
             for r in filtered_records
             if kw in r.get("name", "").lower()
             or kw in r.get("code", "").lower()
-            or kw in r.get("industry", "").lower()
+            or kw in (r.get("wishlists") or r.get("industry") or "").lower()
             or any(kw in t.lower() for t in r.get("tags", []))
             or any(kw in d.lower() for d in r.get("tag_descriptions", []))
             or kw in r.get("schedule", "").lower()
             or kw in r.get("idea", "").lower()
             or kw in r.get("bm", "").lower()
+            or kw in r.get("value_chain", "").lower()
             or kw in r.get("spike_reason", "").lower()
             or kw in r.get("peers", "").lower()
         ]
@@ -1817,10 +1965,12 @@ def render():
 
     with left_col:
         st.markdown(f"### 📋 연결 기업 및 태그 상세 ({len(filtered_records)}건)")
-        st.caption("기업·산업·태그·태그설명·일정·투자아이디어·BM·급등락원인·PEERS를 클릭하면 차트 및 연관 자료가 확장됩니다.")
+        st.caption("기업·WishLists·태그·태그설명·일정·투자아이디어·BM·밸류체인·급등락원인·PEERS를 클릭하면 차트 및 연관 자료가 확장됩니다.")
 
         for rec in filtered_records:
             rec_id = rec["id"]
+            rec_wish = (rec.get("wishlists") or rec.get("industry") or "").strip()
+            rec_vc = (rec.get("value_chain") or "").strip()
             is_sel = st.session_state.get("nav_selected_record_id") == rec_id
             border_color = "#38bdf8" if is_sel else "#334155"
             bg_color = "rgba(56, 189, 248, 0.08)" if is_sel else "rgba(15, 23, 42, 0.35)"
@@ -1852,17 +2002,19 @@ def render():
                         st.rerun()
 
                 with r_c2:
-                    ind_txt = rec.get("industry") or "산업 미입력"
+                    wish_short = rec_wish.replace("\n", " ")
+                    wish_short = wish_short[:22] + "..." if len(wish_short) > 22 else (wish_short or "WishLists 미입력")
                     if st.button(
-                        f"🏭 {ind_txt}",
-                        key=f"nav_card_ind_{rec_id}",
-                        disabled=not bool(rec.get("industry")),
+                        f"📝 {wish_short}",
+                        key=f"nav_card_wish_{rec_id}",
+                        disabled=not bool(rec_wish),
                         use_container_width=True,
                     ):
                         st.session_state["nav_selected_record_id"] = rec_id
                         st.session_state["nav_expand_filter"] = {
-                            "type": "industry",
-                            "value": rec["industry"],
+                            "type": "wishlists",
+                            "value": rec_wish,
+                            "source_company": rec["name"],
                         }
                         st.rerun()
 
@@ -1968,6 +2120,22 @@ def render():
                         }
                         st.rerun()
 
+                if rec_vc:
+                    short_vc = rec_vc.replace("\n", " ")
+                    short_vc = short_vc if len(short_vc) <= 52 else short_vc[:52] + "..."
+                    if st.button(
+                        f"🔗 밸류체인: {short_vc}",
+                        key=f"nav_card_vc_{rec_id}",
+                        use_container_width=True,
+                    ):
+                        st.session_state["nav_selected_record_id"] = rec_id
+                        st.session_state["nav_expand_filter"] = {
+                            "type": "value_chain",
+                            "value": rec_vc,
+                            "source_company": rec["name"],
+                        }
+                        st.rerun()
+
                 spike_txt = rec.get("spike_reason", "")
                 if spike_txt:
                     short_spike = spike_txt.replace("\n", " ")
@@ -2010,18 +2178,26 @@ def render():
             exp_val = str(exp_state.get("value", "")).strip()
 
             st.markdown("#### 🔍 선택한 항목 연관 내용 확장 보기")
-            if exp_type == "industry":
-                related = [r for r in records if r.get("industry") == exp_val]
-                st.info(f"**동일 산업(`{exp_val}`) 소속 기업 ({len(related)}개):**")
-                for rel in related:
-                    st.markdown(
-                        f"- **{rel['name']}** ({rel.get('code') or '-'}) | "
-                        f"태그: `{', '.join(rel.get('tags', []))}` | "
-                        f"BM: {rel.get('bm') or '-'} | "
-                        f"PEERS: {rel.get('peers') or '-'} | "
-                        f"급등락원인: {rel.get('spike_reason') or '-'} | "
-                        f"아이디어: {rel.get('idea') or '-'}"
+            if exp_type == "wishlists":
+                st.info(f"**[{exp_state.get('source_company', '')}] WishLists 전문:**\n\n{exp_val}")
+                kw_tokens = [w for w in re.split(r"[\s,/()·\-:]+", exp_val) if len(w) >= 2][:6]
+                related = [
+                    r
+                    for r in records
+                    if r.get("name") != exp_state.get("source_company")
+                    and (r.get("wishlists") or r.get("industry"))
+                    and any(
+                        tok.lower() in (r.get("wishlists") or r.get("industry") or "").lower()
+                        for tok in kw_tokens
                     )
+                ]
+                if related:
+                    st.markdown(f"**연관 WishLists 키워드 기업 ({len(related)}개):**")
+                    for rel in related:
+                        st.markdown(
+                            f"- **{rel['name']}** ({rel.get('code') or '-'}) | "
+                            f"WishLists: {rel.get('wishlists') or rel.get('industry') or '-'}"
+                        )
             elif exp_type == "tag":
                 related = [r for r in records if exp_val in r.get("tags", [])]
                 tag_news_url = _build_google_search_url(exp_val, period_code=period_code)
@@ -2030,8 +2206,9 @@ def render():
                     f"[🌐 구글 뉴스검색 바로가기 ↗]({tag_news_url})"
                 )
                 for rel in related:
+                    rel_w = rel.get("wishlists") or rel.get("industry") or "WishLists 미입력"
                     st.markdown(
-                        f"- **{rel['name']}** ({rel.get('industry') or '산업미입력'}) — "
+                        f"- **{rel['name']}** ({rel_w}) — "
                         f"설명: {' / '.join(rel.get('tag_descriptions', [])) or '-'}"
                     )
             elif exp_type == "desc":
@@ -2045,9 +2222,11 @@ def render():
                             r.get("tag_descriptions", [])
                             + r.get("tags", [])
                             + [
+                                r.get("wishlists") or r.get("industry") or "",
                                 r.get("schedule", ""),
                                 r.get("idea", ""),
                                 r.get("bm", ""),
+                                r.get("value_chain", ""),
                                 r.get("spike_reason", ""),
                                 r.get("peers", ""),
                             ]
@@ -2075,10 +2254,11 @@ def render():
                         in " ".join(
                             r.get("tags", [])
                             + [
-                                r.get("industry", ""),
+                                r.get("wishlists") or r.get("industry") or "",
                                 r.get("schedule", ""),
                                 r.get("idea", ""),
                                 r.get("bm", ""),
+                                r.get("value_chain", ""),
                                 r.get("spike_reason", ""),
                                 r.get("peers", ""),
                             ]
@@ -2090,8 +2270,7 @@ def render():
                     st.markdown(f"**연관 일정/키워드 기업 ({len(related)}개):**")
                     for rel in related:
                         st.markdown(
-                            f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
-                            f"일정: {rel.get('schedule') or '-'}"
+                            f"- **{rel['name']}** | 일정: {rel.get('schedule') or '-'}"
                         )
             elif exp_type == "idea":
                 st.info(f"**[{exp_state.get('source_company', '')}] 투자아이디어 전문:**\n\n{exp_val}")
@@ -2105,10 +2284,11 @@ def render():
                         in " ".join(
                             r.get("tags", [])
                             + [
-                                r.get("industry", ""),
+                                r.get("wishlists") or r.get("industry") or "",
                                 r.get("schedule", ""),
                                 r.get("idea", ""),
                                 r.get("bm", ""),
+                                r.get("value_chain", ""),
                                 r.get("spike_reason", ""),
                                 r.get("peers", ""),
                             ]
@@ -2120,8 +2300,7 @@ def render():
                     st.markdown(f"**유사 키워드 연관 기업 ({len(related)}개):**")
                     for rel in related:
                         st.markdown(
-                            f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
-                            f"태그: `{', '.join(rel.get('tags', []))}`"
+                            f"- **{rel['name']}** | 태그: `{', '.join(rel.get('tags', []))}`"
                         )
             elif exp_type == "bm":
                 st.info(f"**[{exp_state.get('source_company', '')}] BM 메모 전문:**\n\n{exp_val}")
@@ -2135,8 +2314,8 @@ def render():
                         in " ".join(
                             r.get("tags", [])
                             + [
-                                r.get("industry", ""),
                                 r.get("bm", ""),
+                                r.get("value_chain", ""),
                                 r.get("idea", ""),
                                 r.get("spike_reason", ""),
                                 r.get("peers", ""),
@@ -2149,8 +2328,35 @@ def render():
                     st.markdown(f"**유사 BM 키워드 연관 기업 ({len(related)}개):**")
                     for rel in related:
                         st.markdown(
-                            f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
-                            f"BM: {rel.get('bm') or '-'}"
+                            f"- **{rel['name']}** | BM: {rel.get('bm') or '-'}"
+                        )
+            elif exp_type == "value_chain":
+                st.info(f"**[{exp_state.get('source_company', '')}] 밸류체인(전방/당사/후방) 전문:**\n\n{exp_val}")
+                kw_tokens = [w for w in re.split(r"[\s,/()·\-:]+", exp_val) if len(w) >= 2][:8]
+                related = [
+                    r
+                    for r in records
+                    if r.get("name") != exp_state.get("source_company")
+                    and any(
+                        tok.lower()
+                        in " ".join(
+                            [
+                                r.get("name", ""),
+                                r.get("value_chain", ""),
+                                r.get("bm", ""),
+                                r.get("peers", ""),
+                            ]
+                            + r.get("tags", [])
+                        ).lower()
+                        for tok in kw_tokens
+                    )
+                ]
+                if related:
+                    st.markdown(f"**연관 밸류체인/후보 기업 ({len(related)}개):**")
+                    for rel in related:
+                        st.markdown(
+                            f"- **{rel['name']}** ({rel.get('code') or '-'}) | "
+                            f"밸류체인: {rel.get('value_chain') or '-'}"
                         )
             elif exp_type == "spike_reason":
                 st.info(f"**[{exp_state.get('source_company', '')}] 주요가격 급등락 원인 전문:**\n\n{exp_val}")
@@ -2164,10 +2370,10 @@ def render():
                         in " ".join(
                             r.get("tags", [])
                             + [
-                                r.get("industry", ""),
                                 r.get("spike_reason", ""),
                                 r.get("idea", ""),
                                 r.get("bm", ""),
+                                r.get("value_chain", ""),
                                 r.get("peers", ""),
                             ]
                         ).lower()
@@ -2178,8 +2384,7 @@ def render():
                     st.markdown(f"**유사 급등락 요인 연관 기업 ({len(related)}개):**")
                     for rel in related:
                         st.markdown(
-                            f"- **{rel['name']}** ({rel.get('industry') or '-'}) | "
-                            f"급등락 원인: {rel.get('spike_reason') or '-'}"
+                            f"- **{rel['name']}** | 급등락 원인: {rel.get('spike_reason') or '-'}"
                         )
             elif exp_type == "peers":
                 st.info(f"**[{exp_state.get('source_company', '')}] PEERS 메모 전문:**\n\n{exp_val}")
@@ -2193,8 +2398,8 @@ def render():
                         in " ".join(
                             [
                                 r.get("name", ""),
-                                r.get("industry", ""),
                                 r.get("peers", ""),
+                                r.get("value_chain", ""),
                                 r.get("idea", ""),
                                 r.get("bm", ""),
                                 r.get("spike_reason", ""),
@@ -2208,20 +2413,22 @@ def render():
                     st.markdown(f"**등록된 연관/PEER 후보 기업 ({len(related)}개):**")
                     for rel in related:
                         st.markdown(
-                            f"- **{rel['name']}** ({rel.get('code') or '-'}, {rel.get('industry') or '-'}) | "
+                            f"- **{rel['name']}** ({rel.get('code') or '-'}) | "
                             f"PEERS: {rel.get('peers') or '-'}"
                         )
             elif exp_type == "company":
                 sel_obj = next((r for r in records if r["name"] == exp_val), None)
                 if sel_obj:
+                    sel_w = sel_obj.get("wishlists") or sel_obj.get("industry") or "-"
                     st.info(
                         f"**{sel_obj['name']} ({sel_obj.get('code') or '-'}) 전체 정리**\n\n"
-                        f"- **산업:** {sel_obj.get('industry') or '-'}\n"
+                        f"- **WishLists:** {sel_w}\n"
                         f"- **태그:** {', '.join('#' + t for t in sel_obj.get('tags', []))}\n"
                         f"- **태그 설명:** {' / '.join(sel_obj.get('tag_descriptions', [])) or '-'}\n"
                         f"- **일정:** {sel_obj.get('schedule') or '-'}\n"
                         f"- **투자아이디어:** {sel_obj.get('idea') or '-'}\n"
                         f"- **BM:** {sel_obj.get('bm') or '-'}\n"
+                        f"- **밸류체인:** {sel_obj.get('value_chain') or '-'}\n"
                         f"- **주요가격 급등락 원인:** {sel_obj.get('spike_reason') or '-'}\n"
                         f"- **PEERS:** {sel_obj.get('peers') or '-'}"
                     )
@@ -2237,6 +2444,7 @@ def render():
         sel_code = str(selected_rec.get("code") or "").strip()
         sel_name = str(selected_rec.get("name") or "").strip()
         sel_market = str(selected_rec.get("market") or "KRX").strip()
+        sel_wish = str(selected_rec.get("wishlists") or selected_rec.get("industry") or "").strip()
 
         c_rhead, c_rtf = st.columns([6.5, 3.5])
         with c_rhead:
@@ -2251,9 +2459,10 @@ def render():
             )
 
         st.markdown(
-            f"**산업:** {selected_rec.get('industry') or '-'} &nbsp;|&nbsp; "
             f"**태그:** {' '.join(f'`#{t}`' for t in selected_rec.get('tags', []))}"
         )
+        if sel_wish:
+            st.success(f"📝 **WishLists:**\n\n{sel_wish}")
         if selected_rec.get("tag_descriptions"):
             st.caption("📌 " + " / ".join(selected_rec["tag_descriptions"]))
         if selected_rec.get("schedule"):
@@ -2262,6 +2471,8 @@ def render():
             st.info(f"💡 **투자아이디어:**\n\n{selected_rec['idea']}")
         if selected_rec.get("bm"):
             st.info(f"📊 **BM:**\n\n{selected_rec['bm']}")
+        if selected_rec.get("value_chain"):
+            st.info(f"🔗 **밸류체인 (전방/당사/후방):**\n\n{selected_rec['value_chain']}")
         if selected_rec.get("spike_reason"):
             st.warning(f"⚡ **주요가격 급등락 원인:**\n\n{selected_rec['spike_reason']}")
         if selected_rec.get("peers"):
