@@ -18,19 +18,21 @@ ECOS_STAT_SEARCH_URL = "https://ecos.bok.or.kr/api/StatisticSearch"
 ECOS_ITEM_LIST_URL = "https://ecos.bok.or.kr/api/StatisticItemList"
 ECOS_PAGE_SIZE = 100
 
-# M2(광의통화) 통계표 후보: (통계표코드, 주기, 항목코드1, 항목코드2_또는_None, 설명)
-# 이미지 기준 `101Y001` / `BBGS00` 최우선, 이후 엑셀 매핑 기준 보조 후보[cite: 13, 15]
+# M2(광의통화) 통계표 후보
+# 첨부 엑셀의 「삭제되는 테이블에 따른 조치」 및 「신구 통계표 매핑」을 대조한 코드.
+# 주의: 101Y001=BBHS00, 101Y003=BBGS00 이며 두 코드가 기존 버전에서 서로 바뀌어 있었음.
+# (통계표코드, 주기, 항목코드1, 항목코드2_또는_None, 설명)
 ECOS_M2_CANDIDATES = [
-    ("101Y001", "M", "BBGS00", None, "M2 통화금융지표 (101Y001, BBGS00, 십억원)"),
-    ("101Y003", "M", "BBHS00", None, "M2 상품별 구성내역(평잔, 계절조정계열, 십억원)"),
-    ("101Y004", "M", "BBHA00", None, "M2 상품별 구성내역(평잔, 원계열, 십억원)"),
-    ("101Y002", "M", "BBGA00", None, "M2 상품별 구성내역(말잔, 원계열, 십억원)"),
+    ("101Y001", "M", "BBHS00", None, "M2 상품별 구성내역(말잔, 계절조정계열)"),
+    ("101Y003", "M", "BBGS00", None, "M2 상품별 구성내역(평잔, 계절조정계열)"),
+    ("101Y004", "M", "BBHA00", None, "M2 상품별 구성내역(평잔, 원계열)"),
+    ("101Y002", "M", "BBGA00", None, "M2 상품별 구성내역(말잔, 원계열)"),
 ]
 
 M2_SERIES_PRESETS = {
-    "자동 (101Y001 / BBGS00 우선)": None,
-    "101Y001 / BBGS00 (이미지 기준)": ("101Y001", "M", "BBGS00", None, "M2 101Y001 BBGS00"),
-    "101Y003 / BBHS00 (평잔 계절조정)": ("101Y003", "M", "BBHS00", None, "M2 평잔 계절조정"),
+    "자동 (101Y001 / BBHS00 우선)": None,
+    "101Y001 / BBHS00 (말잔 계절조정)": ("101Y001", "M", "BBHS00", None, "M2 말잔 계절조정"),
+    "101Y003 / BBGS00 (평잔 계절조정)": ("101Y003", "M", "BBGS00", None, "M2 평잔 계절조정"),
     "101Y004 / BBHA00 (평잔 원계열)": ("101Y004", "M", "BBHA00", None, "M2 평잔 원계열"),
     "101Y002 / BBGA00 (말잔 원계열)": ("101Y002", "M", "BBGA00", None, "M2 말잔 원계열"),
 }
@@ -50,8 +52,9 @@ def _get_ecos_api_key() -> tuple[str, str]:
             raw = st.secrets["ECOS_API_KEY"]
             if raw is not None and str(raw).strip():
                 return str(raw).strip(), "Secrets (`ECOS_API_KEY`)"
-    except Exception as e:
-        return "", f"Secrets 읽기 오류 ({e})"
+    except Exception:
+        # Streamlit secrets.toml이 없는 환경에서도 환경변수 조회를 계속한다.
+        pass
 
     env_key = os.environ.get("ECOS_API_KEY", "").strip()
     if env_key:
@@ -177,7 +180,11 @@ def _fetch_m2_ecos(
     end_ym: str,
     preferred_candidate: tuple[str, str, str, str | None, str] | None = None,
 ) -> tuple[pd.Series, list[str]]:
-    """한국은행 ECOS API로 M2 월별 시계열 조회 (101Y001/BBGS00 우선 + 페이지네이션 + 자동탐색)"""
+    """한국은행 ECOS API로 M2 월별 시계열 조회.
+
+    엑셀에 명시된 정확한 통계표/항목코드만 사용한다.
+    차원코드가 없는 표에 임의로 '/?' 또는 '/?/?'를 붙여 재시도하지 않는다.
+    """
     logs: list[str] = []
     if not api_key:
         return pd.Series(dtype=float), ["ECOS API 키가 비어 있습니다."]
@@ -188,42 +195,36 @@ def _fetch_m2_ecos(
         else list(ECOS_M2_CANDIDATES)
     )
 
-    for stat_code, cycle, item1, item2, desc in candidates:
-        paths_to_try: list[tuple[str, str]] = []
-        if item2:
-            paths_to_try.append((f"{item1}/{item2}", "고정 item1/item2"))
-            paths_to_try.append((f"{item1}/{item2}/?", "item3 와일드카드"))
-        else:
-            paths_to_try.append((item1, "고정 item1"))
-            paths_to_try.append((f"{item1}/?", "item2 와일드카드"))
-            paths_to_try.append((f"{item1}/?/?" , "item2/item3 와일드카드"))
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        stat_code, cycle, item1, item2, desc = candidate
+        # M2 구성내역 표는 엑셀 매핑상 항목코드1만 지정하면 된다.
+        # 다차원 코드가 명시된 경우에만 해당 차원을 추가한다.
+        item_path = f"{item1}/{item2}" if item2 else item1
+        try:
+            rows, status = _fetch_ecos_paged_rows(
+                api_key, stat_code, cycle, start_ym, end_ym, item_path
+            )
+            series = _parse_ecos_rows_to_series(rows)
+            if len(series) >= 2:
+                return series, [
+                    f"[{desc} | 통계표={stat_code} | 항목1={item1}] {status} -> {len(series)}개월 수집"
+                ]
+            logs.append(
+                f"[{desc} | 통계표={stat_code} | 항목1={item1}] {status}; 유효 데이터 {len(series)}개월"
+            )
+        except requests.RequestException as exc:
+            logs.append(f"[{desc} | {stat_code}/{item_path}] 네트워크 오류: {exc}")
+        except (ValueError, KeyError, TypeError) as exc:
+            logs.append(f"[{desc} | {stat_code}/{item_path}] 응답 해석 오류: {exc}")
+        except Exception as exc:
+            logs.append(f"[{desc} | {stat_code}/{item_path}] 예외: {exc}")
 
-        matched = False
-        for path, mode in paths_to_try:
-            try:
-                rows, status = _fetch_ecos_paged_rows(api_key, stat_code, cycle, start_ym, end_ym, path)
-                s = _parse_ecos_rows_to_series(rows)
-                if len(s) >= 2:
-                    matched = True
-                    return s, [f"[{desc} | {mode} | {path}] {status} -> {len(s)}개월"]
-                logs.append(f"[{desc} | {mode} | {path}] {status}")
-            except Exception as e:
-                logs.append(f"[{desc} | {mode} | {path}] 예외: {e}")
-
-        if not matched and stat_code.startswith("101Y"):
-            discovered = _fetch_ecos_item_codes(api_key, stat_code)
-            for code in discovered:
-                for path in (code, f"{code}/?"):
-                    try:
-                        rows, status = _fetch_ecos_paged_rows(api_key, stat_code, cycle, start_ym, end_ym, path)
-                        s = _parse_ecos_rows_to_series(rows)
-                        if len(s) >= 2:
-                            return s, [f"[{desc} | 자동탐색 {path}] {status} -> {len(s)}개월"]
-                    except Exception:
-                        pass
-            if discovered:
-                logs.append(f"[{stat_code}] 자동탐색 코드 시도 완료: {discovered}")
-
+    logs.append(
+        "엑셀 코드 매핑 확인: 101Y001=BBHS00, 101Y003=BBGS00, "
+        "101Y004=BBHA00, 101Y002=BBGA00"
+    )
     return pd.Series(dtype=float), logs
 
 
