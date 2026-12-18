@@ -15,9 +15,9 @@ import yfinance as yf
 MENU_NAME = "시장분석(중장기)"
 KST = ZoneInfo("Asia/Seoul")
 
-ECOS_BASE_URL = "https://ecos.bok.or.kr/api/StatisticSearch"
+ECOS_STAT_SEARCH_URL = "https://ecos.bok.or.kr/api/StatisticSearch"
+ECOS_ITEM_LIST_URL = "https://ecos.bok.or.kr/api/StatisticItemList"
 
-# M2(광의통화) 통계표 후보: (통계표코드, 주기, 항목코드1, 항목코드2_또는_None, 설명)
 # M2(광의통화) 통계표 후보: (통계표코드, 주기, 항목코드1, 항목코드2_또는_None, 설명)
 # 출처: [참고]_통계표_및_항목_등_변경내역_001.xlsx (신구 통계표 매핑 / 삭제되는 테이블에 따른 조치)
 ECOS_M2_CANDIDATES = [
@@ -31,6 +31,14 @@ ECOS_M2_CANDIDATES = [
     ("010Y002", "M", "AAAA1J", None, "구계열 주요통화금융지표 계절조정 M2(말잔, 십억원)"),
     ("010Y002", "M", "AAAA17", None, "구계열 주요통화금융지표 M2(말잔, 원계열, 십억원)"),
 ]
+
+M2_SERIES_PRESETS = {
+    "자동 (평잔 계절조정 우선)": None,
+    "평잔 계절조정 (101Y003 / BBHS00)": ("101Y003", "M", "BBHS00", None, "M2 평잔 계절조정"),
+    "평잔 원계열 (101Y004 / BBHA00)": ("101Y004", "M", "BBHA00", None, "M2 평잔 원계열"),
+    "말잔 계절조정 (101Y001 / BBGS00)": ("101Y001", "M", "BBGS00", None, "M2 말잔 계절조정"),
+    "말잔 원계열 (101Y002 / BBGA00)": ("101Y002", "M", "BBGA00", None, "M2 말잔 원계열"),
+}
 
 FRED_KR_M2_SERIES = [
     "MABMM201KRM189S",
@@ -46,7 +54,7 @@ HEADERS = {
 
 
 def _get_ecos_api_key() -> tuple[str, str]:
-    """Secrets(`st.secrets["ECOS_API_KEY"]`)에서 한국은행 API 키 조회"""
+    """Secrets(`st.secrets["ECOS_API_KEY"]`) 또는 환경변수에서 한국은행 API 키 조회"""
     try:
         if "ECOS_API_KEY" in st.secrets:
             raw = st.secrets["ECOS_API_KEY"]
@@ -84,105 +92,165 @@ def _parse_ecos_rows_to_series(rows: list[dict]) -> pd.Series:
 # ==============================================================================
 # 1. M2 (광의통화) 월별 시계열 수집 (단위: 조원)
 # ==============================================================================
+@st.cache_data(ttl=86400, show_spinner=False)
+def _fetch_ecos_item_codes(api_key: str, stat_code: str) -> list[str]:
+    """ECOS StatisticItemList로 통계표의 실제 ITEM_CODE 목록 조회"""
+    url = f"{ECOS_ITEM_LIST_URL}/{api_key}/json/kr/1/200/{stat_code}"
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=15)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        rows = data.get("StatisticItemList", {}).get("row", [])
+        codes: list[str] = []
+        for r in rows:
+            code = str(r.get("ITEM_CODE", "")).strip()
+            name = str(r.get("ITEM_NAME", "")).strip()
+            if code and ("M2" in name.upper() or "광의통화" in name or code.startswith(("BB", "AA", "1"))):
+                if code not in codes:
+                    codes.append(code)
+        return codes[:8]
+    except Exception:
+        return []
+
+
+def _request_ecos_search(
+    api_key: str,
+    stat_code: str,
+    cycle: str,
+    start_ym: str,
+    end_ym: str,
+    item_path: str,
+) -> tuple[pd.Series, str]:
+    url = (
+        f"{ECOS_STAT_SEARCH_URL}/{api_key}/json/kr/1/1000/"
+        f"{stat_code}/{cycle}/{start_ym}/{end_ym}/{item_path}"
+    )
+    resp = requests.get(url, headers=HEADERS, timeout=20)
+    if resp.status_code != 200:
+        return pd.Series(dtype=float), f"HTTP {resp.status_code}"
+    data = resp.json()
+    if "StatisticSearch" in data:
+        rows = data["StatisticSearch"].get("row", [])
+        s = _parse_ecos_rows_to_series(rows)
+        if len(s) >= 2:
+            return s, f"OK ({len(s)}개월)"
+        return pd.Series(dtype=float), f"행 부족 ({len(rows)}행)"
+    if "RESULT" in data:
+        res = data["RESULT"]
+        return pd.Series(dtype=float), f"{res.get('CODE', '')}: {res.get('MESSAGE', '')}"
+    return pd.Series(dtype=float), f"알 수 없는 응답: {str(data)[:100]}"
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
-def _fetch_m2_ecos(api_key: str, start_ym: str, end_ym: str) -> tuple[pd.Series, list[str]]:
-    """한국은행 ECOS API로 M2 월별 시계열 조회 -> (Series, 진단로그)"""
+def _fetch_m2_ecos(
+    api_key: str,
+    start_ym: str,
+    end_ym: str,
+    preferred_candidate: tuple[str, str, str, str | None, str] | None = None,
+) -> tuple[pd.Series, list[str]]:
+    """한국은행 ECOS API로 M2 월별 시계열 조회 (항목 자동 탐색 + 와일드카드 폴백)"""
     logs: list[str] = []
     if not api_key:
         return pd.Series(dtype=float), ["ECOS API 키가 비어 있습니다."]
 
-    for stat_code, cycle, item1, item2, desc in ECOS_M2_CANDIDATES:
+    candidates = (
+        [preferred_candidate] + [c for c in ECOS_M2_CANDIDATES if c != preferred_candidate]
+        if preferred_candidate is not None
+        else list(ECOS_M2_CANDIDATES)
+    )
+
+    for stat_code, cycle, item1, item2, desc in candidates:
+        paths_to_try: list[tuple[str, str]] = []
         if item2:
-            url = (
-                f"{ECOS_BASE_URL}/{api_key}/json/kr/1/1000/"
-                f"{stat_code}/{cycle}/{start_ym}/{end_ym}/{item1}/{item2}"
-            )
+            paths_to_try.append((f"{item1}/{item2}", "고정 item1/item2"))
+            paths_to_try.append((f"{item1}/{item2}/?", "item3 와일드카드"))
         else:
-            url = (
-                f"{ECOS_BASE_URL}/{api_key}/json/kr/1/1000/"
-                f"{stat_code}/{cycle}/{start_ym}/{end_ym}/{item1}"
-            )
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=12)
-            if resp.status_code != 200:
-                logs.append(f"[{desc}] HTTP {resp.status_code}")
-                continue
+            paths_to_try.append((item1, "고정 item1"))
+            paths_to_try.append((f"{item1}/?", "item2 와일드카드"))
+            paths_to_try.append((f"{item1}/?/?" , "item2/item3 와일드카드"))
 
+        matched = False
+        for path, mode in paths_to_try:
             try:
-                data = resp.json()
-            except Exception:
-                logs.append(f"[{desc}] JSON 파싱 실패: {resp.text[:120]}")
-                continue
+                s, status = _request_ecos_search(api_key, stat_code, cycle, start_ym, end_ym, path)
+                if not s.empty:
+                    matched = True
+                    return s, [f"[{desc} | {mode} | {path}] {status}"]
+                logs.append(f"[{desc} | {mode}] {status}")
+            except Exception as e:
+                logs.append(f"[{desc} | {mode}] 예외: {e}")
 
-            if "StatisticSearch" in data:
-                rows = data["StatisticSearch"].get("row", [])
-                s = _parse_ecos_rows_to_series(rows)
-                if len(s) >= 2:
-                    return s, [f"[{desc}] {len(s)}개월 조회 성공"]
-                logs.append(f"[{desc}] 데이터 행 부족 ({len(rows)}행)")
-            elif "RESULT" in data:
-                res = data["RESULT"]
-                code = res.get("CODE", "")
-                msg = res.get("MESSAGE", "")
-                logs.append(f"[{desc}] ECOS 응답 ({code}): {msg}")
-            else:
-                logs.append(f"[{desc}] 알 수 없는 응답 구조: {str(data)[:120]}")
-        except Exception as e:
-            logs.append(f"[{desc}] 요청 예외: {e}")
+        if not matched and stat_code.startswith("101Y"):
+            discovered = _fetch_ecos_item_codes(api_key, stat_code)
+            for code in discovered:
+                for path in (code, f"{code}/?"):
+                    try:
+                        s, status = _request_ecos_search(api_key, stat_code, cycle, start_ym, end_ym, path)
+                        if not s.empty:
+                            return s, [f"[{desc} | 자동탐색 {path}] {status}"]
+                    except Exception:
+                        pass
+            if discovered:
+                logs.append(f"[{stat_code}] 자동탐색 코드 시도 완료: {discovered}")
 
     return pd.Series(dtype=float), logs
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_m2_fred(start_date: str, end_date: str) -> tuple[pd.Series, list[str]]:
-    """FRED 공개 CSV에서 한국 M2 월별 시계열 조회 -> (Series, 진단로그)"""
+    """FRED 공개 CSV에서 한국 M2 월별 시계열 조회 (타임아웃 확대 + 재시도)"""
     logs: list[str] = []
     for sid in FRED_KR_M2_SERIES:
         url = (
             f"https://fred.stlouisfed.org/graph/fredgraph.csv"
             f"?id={sid}&cosd={start_date}&coed={end_date}"
         )
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=12)
-            if resp.status_code != 200 or not resp.text.strip():
-                logs.append(f"[FRED {sid}] HTTP {resp.status_code}")
-                continue
-            df = pd.read_csv(BytesIO(resp.content))
-            if df.shape[1] < 2:
-                logs.append(f"[FRED {sid}] 컬럼 부족")
-                continue
-            d_col, v_col = df.columns[0], df.columns[1]
-            df[d_col] = pd.to_datetime(df[d_col], errors="coerce") + pd.offsets.MonthEnd(0)
-            df[v_col] = pd.to_numeric(df[v_col], errors="coerce")
-            df = df.dropna(subset=[d_col, v_col])
-            if df.empty:
-                logs.append(f"[FRED {sid}] 유효 숫자 데이터 없음")
-                continue
+        for attempt in range(1, 3):
+            try:
+                resp = requests.get(url, headers=HEADERS, timeout=(10, 30))
+                if resp.status_code != 200 or not resp.text.strip():
+                    logs.append(f"[FRED {sid} #{attempt}] HTTP {resp.status_code}")
+                    break
+                df = pd.read_csv(BytesIO(resp.content))
+                if df.shape[1] < 2:
+                    logs.append(f"[FRED {sid} #{attempt}] 컬럼 부족")
+                    break
+                d_col, v_col = df.columns[0], df.columns[1]
+                df[d_col] = pd.to_datetime(df[d_col], errors="coerce") + pd.offsets.MonthEnd(0)
+                df[v_col] = pd.to_numeric(df[v_col], errors="coerce")
+                df = df.dropna(subset=[d_col, v_col])
+                if df.empty:
+                    logs.append(f"[FRED {sid} #{attempt}] 유효 숫자 데이터 없음")
+                    break
 
-            vals = df[v_col].astype(float)
-            med = float(vals.median())
-            if med > 1e14:
-                vals = vals / 1e12
-            elif med > 1e11:
-                vals = vals / 1e9
-            elif med > 1e8:
-                vals = vals / 1e6
-            elif med > 1e5:
-                vals = vals / 1e3
+                vals = df[v_col].astype(float)
+                med = float(vals.median())
+                if med > 1e14:
+                    vals = vals / 1e12
+                elif med > 1e11:
+                    vals = vals / 1e9
+                elif med > 1e8:
+                    vals = vals / 1e6
+                elif med > 1e5:
+                    vals = vals / 1e3
 
-            s = pd.Series(vals.values, index=pd.DatetimeIndex(df[d_col]), name="M2_조원")
-            s = s[~s.index.duplicated(keep="last")].sort_index()
-            if len(s) >= 2:
-                return s, [f"[FRED {sid}] {len(s)}개월 조회 성공"]
-            logs.append(f"[FRED {sid}] 데이터 부족 ({len(s)}개월)")
-        except Exception as e:
-            logs.append(f"[FRED {sid}] 예외: {e}")
+                s = pd.Series(vals.values, index=pd.DatetimeIndex(df[d_col]), name="M2_조원")
+                s = s[~s.index.duplicated(keep="last")].sort_index()
+                if len(s) >= 2:
+                    return s, [f"[FRED {sid}] {len(s)}개월 조회 성공"]
+                logs.append(f"[FRED {sid} #{attempt}] 데이터 부족 ({len(s)}개월)")
+                break
+            except Exception as e:
+                logs.append(f"[FRED {sid} #{attempt}] 예외: {e}")
 
     return pd.Series(dtype=float), logs
 
 
 def _get_m2_series(
-    start_dt: pd.Timestamp, end_dt: pd.Timestamp
+    start_dt: pd.Timestamp,
+    end_dt: pd.Timestamp,
+    preferred_candidate: tuple[str, str, str, str | None, str] | None = None,
 ) -> tuple[pd.Series, str, list[str]]:
     api_key, key_source = _get_ecos_api_key()
     start_ym = start_dt.strftime("%Y%m")
@@ -190,7 +258,7 @@ def _get_m2_series(
     all_logs: list[str] = [f"키 소스: {key_source} (길이: {len(api_key)}자)"]
 
     if api_key:
-        s_ecos, ecos_logs = _fetch_m2_ecos(api_key, start_ym, end_ym)
+        s_ecos, ecos_logs = _fetch_m2_ecos(api_key, start_ym, end_ym, preferred_candidate)
         all_logs.extend(ecos_logs)
         if not s_ecos.empty:
             return s_ecos, f"한국은행 ECOS API ({key_source})", all_logs
@@ -320,7 +388,6 @@ def _build_mcap_m2_chart(
         col=1,
     )
 
-    # 조회 기간 평균선 (점선)
     fig.add_hline(
         y=avg_ratio,
         line=dict(color="#facc15", width=2.0, dash="dash"),
@@ -485,7 +552,7 @@ def render():
             st.session_state["mma_end_date"] = datetime(2025, 12, 31).date()
             st.rerun()
 
-    c_in1, c_in2, c_in3 = st.columns([2.5, 2.5, 5.0])
+    c_in1, c_in2, c_in3, c_in4 = st.columns([2.0, 2.0, 3.0, 3.0])
     with c_in1:
         start_date = st.date_input(
             "시작일",
@@ -499,6 +566,13 @@ def render():
             key="mma_end_date_input",
         )
     with c_in3:
+        m2_preset_label = st.selectbox(
+            "ECOS M2 계열",
+            options=list(M2_SERIES_PRESETS.keys()),
+            index=0,
+            key="mma_m2_preset",
+        )
+    with c_in4:
         st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
         show_article_ref = st.checkbox(
             "기사 참고선(2005~2025 장기평균 58%) 함께 표시",
@@ -515,9 +589,10 @@ def render():
 
     start_ts = pd.Timestamp(start_date)
     end_ts = pd.Timestamp(end_date)
+    preferred_candidate = M2_SERIES_PRESETS[m2_preset_label]
 
     with st.spinner("KOSPI 시가총액 및 M2 통화량 데이터를 불러오는 중입니다..."):
-        m2_s, m2_src, m2_logs = _get_m2_series(start_ts, end_ts)
+        m2_s, m2_src, m2_logs = _get_m2_series(start_ts, end_ts, preferred_candidate)
         mcap_s, idx_s, mcap_src, mcap_logs = _get_kospi_mcap_series(start_ts, end_ts)
 
     if m2_s.empty or mcap_s.empty:
