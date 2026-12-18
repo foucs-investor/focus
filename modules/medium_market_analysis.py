@@ -14,27 +14,46 @@ import yfinance as yf
 MENU_NAME = "시장분석(중장기)"
 KST = ZoneInfo("Asia/Seoul")
 
-ECOS_STAT_SEARCH_URL = "https://ecos.bok.or.kr/api/StatisticSearch"
-ECOS_ITEM_LIST_URL = "https://ecos.bok.or.kr/api/StatisticItemList"
+# ECOS Open API 기본 주소 (상세주소: https://ecos.bok.or.kr/api/)
+ECOS_BASE_URL = "https://ecos.bok.or.kr/api"
+ECOS_SERVICE_SEARCH = "StatisticSearch"
+ECOS_SERVICE_ITEM_LIST = "StatisticItemList"
 ECOS_PAGE_SIZE = 100
 
-# M2(광의통화) 상품별 구성내역 - 첨부 ECOS 개편 엑셀의 To-Be 매핑
+# M2(광의통화) 상품별 구성내역 - 1.1.3.1. M2 상품별 구성내역 (신지표)
 # (통계표코드, 주기, 항목코드1, 항목코드2, 설명)
-# 주의: 101Y003=BBGS00(말잔 SA), 101Y001=BBHS00(평잔 SA)
 ECOS_M2_CANDIDATES = [
-    ("101Y001", "M", "BBHS00", None, "M2 상품별 구성내역(말잔, 계절조정계열)"),
-    ("101Y003", "M", "BBGS00", None, "M2 상품별 구성내역(평잔, 계절조정계열)"),
-    ("101Y004", "M", "BBHA00", None, "M2 상품별 구성내역(평잔, 원계열)"),
-    ("101Y002", "M", "BBGA00", None, "M2 상품별 구성내역(말잔, 원계열)"),
+    ("161Y006", "M", "BBHA00", None, "M2 상품별 구성내역(평잔, 원계열)"),
+    ("161Y005", "M", None, None, "M2 상품별 구성내역(평잔, 계절조정계열)"),
+    ("161Y008", "M", None, None, "M2 상품별 구성내역(말잔, 원계열)"),
+    ("161Y007", "M", None, None, "M2 상품별 구성내역(말잔, 계절조정계열)"),
 ]
 
 M2_SERIES_PRESETS = {
-    "자동 (말잔 계절조정 우선)": None,
-    "101Y001 / BBHS00 (말잔 계절조정)": ECOS_M2_CANDIDATES[0],
-    "101Y003 / BBGS00 (평잔 계절조정)": ECOS_M2_CANDIDATES[1],
-    "101Y004 / BBHA00 (평잔 원계열)": ECOS_M2_CANDIDATES[2],
-    "101Y002 / BBGA00 (말잔 원계열)": ECOS_M2_CANDIDATES[3],
+    "자동 (161Y006 / BBHA00 우선)": None,
+    "161Y006 / BBHA00 (평잔, 원계열)": ECOS_M2_CANDIDATES[0],
+    "161Y005 (평잔, 계절조정계열)": ECOS_M2_CANDIDATES[1],
+    "161Y008 (말잔, 원계열)": ECOS_M2_CANDIDATES[2],
+    "161Y007 (말잔, 계절조정계열)": ECOS_M2_CANDIDATES[3],
 }
+
+EXCLUDED_SUBITEM_KEYWORDS = (
+    "현금통화",
+    "요구불예금",
+    "수시입출식",
+    "MMF",
+    "정기예적금",
+    "양도성예금증서",
+    "매출어음",
+    "CMA",
+    "금전신탁",
+    "발행어음",
+    "증권저축",
+    "외화예수금",
+    "금융채",
+    "환매조건부채권매도",
+    "[참고]",
+)
 
 HEADERS = {
     "User-Agent": (
@@ -52,7 +71,6 @@ def _get_ecos_api_key() -> tuple[str, str]:
             if raw is not None and str(raw).strip():
                 return str(raw).strip(), "Secrets (`ECOS_API_KEY`)"
     except Exception:
-        # Streamlit secrets.toml이 없는 환경에서도 환경변수 조회를 계속한다.
         pass
 
     env_key = os.environ.get("ECOS_API_KEY", "").strip()
@@ -60,6 +78,29 @@ def _get_ecos_api_key() -> tuple[str, str]:
         return env_key, "환경변수 (`ECOS_API_KEY`)"
 
     return "", "미등록"
+
+
+def _build_ecos_search_url(
+    api_key: str,
+    start_row: int,
+    end_row: int,
+    stat_code: str,
+    cycle: str,
+    start_ym: str,
+    end_ym: str,
+    item_path: str | None = None,
+) -> str:
+    """
+    ECOS StatisticSearch 요청인자 규격:
+    /{서비스명}/{인증키}/{요청유형}/{언어구분}/{요청시작건수}/{요청종료건수}/{통계표코드}/{주기}/{검색시작일자}/{검색종료일자}/{항목코드...}
+    """
+    url = (
+        f"{ECOS_BASE_URL}/{ECOS_SERVICE_SEARCH}/{api_key}/json/kr/"
+        f"{start_row}/{end_row}/{stat_code}/{cycle}/{start_ym}/{end_ym}"
+    )
+    if item_path:
+        url += f"/{item_path.strip('/')}"
+    return url
 
 
 def _parse_ecos_rows_to_series(rows: list[dict]) -> pd.Series:
@@ -98,12 +139,12 @@ def _parse_ecos_rows_to_series(rows: list[dict]) -> pd.Series:
 
 
 # ==============================================================================
-# 1. M2 (광의통화) 월별 시계열 수집 - ECOS 전용 (단위: 조원)
+# 1. M2 (광의통화) 월별 시계열 수집 - ECOS 신지표 전용 (단위: 조원)
 # ==============================================================================
 @st.cache_data(ttl=86400, show_spinner=False)
 def _fetch_ecos_item_list(api_key: str, stat_code: str) -> tuple[list[dict], str]:
     """통계표의 실제 항목코드와 항목명을 ECOS에서 조회한다."""
-    url = f"{ECOS_ITEM_LIST_URL}/{api_key}/json/kr/1/200/{stat_code}"
+    url = f"{ECOS_BASE_URL}/{ECOS_SERVICE_ITEM_LIST}/{api_key}/json/kr/1/200/{stat_code}"
     try:
         resp = requests.get(url, headers=HEADERS, timeout=20)
         resp.raise_for_status()
@@ -117,6 +158,20 @@ def _fetch_ecos_item_list(api_key: str, stat_code: str) -> tuple[list[dict], str
         return [], f"항목목록 조회 오류: {exc}"
 
 
+def _is_m2_total_item(code: str, name: str) -> bool:
+    code_u = code.strip().upper()
+    name_s = name.strip()
+    if not code_u:
+        return False
+    if any(kw.lower() in name_s.lower() for kw in EXCLUDED_SUBITEM_KEYWORDS):
+        return False
+    if code_u.endswith("00") and ("M2" in name_s.upper() or "광의통화" in name_s):
+        return True
+    if name_s.upper().startswith("M2(") or name_s == "M2":
+        return True
+    return False
+
+
 def _fetch_ecos_paged_rows(
     api_key: str,
     stat_code: str,
@@ -125,21 +180,19 @@ def _fetch_ecos_paged_rows(
     end_ym: str,
     item_path: str | None = None,
 ) -> tuple[list[dict], str]:
-    """ECOS StatisticSearch 조회. item_path=None이면 항목 필터 없이 표 전체를 조회한다."""
-    base = (
-        f"{ECOS_STAT_SEARCH_URL}/{api_key}/json/kr/1/{ECOS_PAGE_SIZE}/"
-        f"{stat_code}/{cycle}/{start_ym}/{end_ym}"
+    """ECOS StatisticSearch 페이지네이션(100건 단위) 조회"""
+    first_url = _build_ecos_search_url(
+        api_key, 1, ECOS_PAGE_SIZE, stat_code, cycle, start_ym, end_ym, item_path
     )
-    if item_path:
-        base += f"/{item_path.strip('/')}"
-
-    resp = requests.get(base, headers=HEADERS, timeout=25)
+    resp = requests.get(first_url, headers=HEADERS, timeout=25)
     resp.raise_for_status()
     data = resp.json()
+
     if "RESULT" in data:
         result = data["RESULT"]
         return [], f"{result.get('CODE', '')}: {result.get('MESSAGE', '')}"
-    stat_obj = data.get("StatisticSearch")
+
+    stat_obj = data.get(ECOS_SERVICE_SEARCH)
     if not stat_obj:
         return [], f"예상하지 못한 응답: {str(data)[:180]}"
 
@@ -148,20 +201,22 @@ def _fetch_ecos_paged_rows(
     if total_count <= 0:
         return [], "INFO-200: 해당하는 데이터가 없습니다."
 
-    page_size = ECOS_PAGE_SIZE
-    for first in range(page_size + 1, total_count + 1, page_size):
-        last = min(first + page_size - 1, total_count)
-        page_url = base.replace("/1/100/", f"/{first}/{last}/", 1)
+    for first in range(ECOS_PAGE_SIZE + 1, total_count + 1, ECOS_PAGE_SIZE):
+        last = min(first + ECOS_PAGE_SIZE - 1, total_count)
+        page_url = _build_ecos_search_url(
+            api_key, first, last, stat_code, cycle, start_ym, end_ym, item_path
+        )
         page_resp = requests.get(page_url, headers=HEADERS, timeout=25)
         page_resp.raise_for_status()
         page_data = page_resp.json()
         if "RESULT" in page_data:
             result = page_data["RESULT"]
             return rows, f"페이지 조회 중 {result.get('CODE')}: {result.get('MESSAGE')}"
-        page_rows = page_data.get("StatisticSearch", {}).get("row", []) or []
+        page_rows = page_data.get(ECOS_SERVICE_SEARCH, {}).get("row", []) or []
         if not page_rows:
             break
         rows.extend(page_rows)
+
     return rows, f"OK ({total_count}건 중 {len(rows)}행 수집)"
 
 
@@ -169,24 +224,28 @@ def _series_from_m2_rows(rows: list[dict], preferred_item_code: str | None = Non
     """조회 결과에서 M2 총액 항목만 선택해 월별 시계열로 변환한다."""
     if not rows:
         return pd.Series(dtype=float)
+
     df = pd.DataFrame(rows)
-    # 항목코드 없는 전체표 조회에서는 다른 구성항목이 섞일 수 있으므로 M2 총액행만 추린다.
-    if preferred_item_code:
-        code_cols = [c for c in df.columns if c.upper() in ("ITEM_CODE1", "ITEM_CODE")]
-        if code_cols:
-            mask = pd.Series(False, index=df.index)
-            for col in code_cols:
-                mask |= df[col].astype(str).str.strip().eq(preferred_item_code)
-            if mask.any():
-                df = df.loc[mask]
-        else:
-            name_cols = [c for c in df.columns if c.upper() in ("ITEM_NAME1", "ITEM_NAME")]
-            if name_cols:
-                mask = pd.Series(False, index=df.index)
-                for col in name_cols:
-                    mask |= df[col].astype(str).str.contains(r"^M2\\b|광의통화", case=False, regex=True, na=False)
-                if mask.any():
-                    df = df.loc[mask]
+    code_cols = [c for c in df.columns if c.upper() in ("ITEM_CODE1", "ITEM_CODE")]
+    name_cols = [c for c in df.columns if c.upper() in ("ITEM_NAME1", "ITEM_NAME")]
+
+    if preferred_item_code and code_cols:
+        mask = pd.Series(False, index=df.index)
+        for col in code_cols:
+            mask |= df[col].astype(str).str.strip().eq(preferred_item_code)
+        if mask.any():
+            df = df.loc[mask]
+    elif name_cols:
+        mask = pd.Series(False, index=df.index)
+        for col in name_cols:
+            s_name = df[col].astype(str)
+            hit = s_name.str.contains(r"^M2\b|광의통화", case=False, regex=True, na=False)
+            for kw in EXCLUDED_SUBITEM_KEYWORDS:
+                hit &= ~s_name.str.contains(kw, case=False, regex=False, na=False)
+            mask |= hit
+        if mask.any():
+            df = df.loc[mask]
+
     return _parse_ecos_rows_to_series(df.to_dict("records"))
 
 
@@ -195,70 +254,67 @@ def _fetch_m2_ecos(
     api_key: str,
     start_ym: str,
     end_ym: str,
-    preferred_candidate: tuple[str, str, str, str | None, str] | None = None,
+    preferred_candidate: tuple[str, str, str | None, str | None, str] | None = None,
 ) -> tuple[pd.Series, list[str]]:
-    """ECOS 통계표 항목목록을 먼저 확인하고, 엑셀 매핑 코드 및 서버 실제 항목코드로 조회한다."""
+    """ECOS 신지표(161Y005~161Y008) 항목목록을 확인하고 M2 총액 시계열을 수집한다."""
     logs: list[str] = []
     if not api_key:
         return pd.Series(dtype=float), ["ECOS API 키가 비어 있습니다."]
 
-    candidates = ([preferred_candidate] + [c for c in ECOS_M2_CANDIDATES if c != preferred_candidate]
-                  if preferred_candidate else list(ECOS_M2_CANDIDATES))
+    candidates = (
+        [preferred_candidate] + [c for c in ECOS_M2_CANDIDATES if c != preferred_candidate]
+        if preferred_candidate
+        else list(ECOS_M2_CANDIDATES)
+    )
 
     for stat_code, cycle, mapped_code, item2, desc in candidates:
         item_rows, item_status = _fetch_ecos_item_list(api_key, stat_code)
         logs.append(f"[{stat_code}] {item_status}")
-        actual_codes = []
+
+        discovered_totals: list[tuple[str, str]] = []
         for item in item_rows:
             code = str(item.get("ITEM_CODE", "")).strip()
             name = str(item.get("ITEM_NAME", "")).strip()
-            # M2 총액 항목만 자동 후보로 사용한다. 하위 구성항목(현금통화 등)은 제외.
-            if code and ("M2" in name.upper() or "광의통화" in name):
-                actual_codes.append((code, name))
-        # 엑셀 코드 먼저 시도하되, 해당 코드가 ItemList에 없다면 서버 목록의 실제 코드도 시도
-        attempts = [(mapped_code, "엑셀 매핑")]
-        attempts.extend((code, f"ECOS 항목목록:{name}") for code, name in actual_codes if code != mapped_code)
+            if _is_m2_total_item(code, name):
+                discovered_totals.append((code, name))
 
-        tried = set()
+        attempts: list[tuple[str | None, str]] = []
+        if mapped_code:
+            attempts.append((mapped_code, "지정 항목코드"))
+        for code, name in discovered_totals:
+            if code != mapped_code:
+                attempts.append((code, f"ECOS 항목목록:{name}"))
+        attempts.append((None, "표 전체 조회 후 총액 필터"))
+
+        tried: set[str | None] = set()
         for code, source in attempts:
             if code in tried:
                 continue
             tried.add(code)
-            item_path = f"{code}/{item2}" if item2 else code
+            item_path = f"{code}/{item2}" if (code and item2) else code
             try:
                 rows, status = _fetch_ecos_paged_rows(
                     api_key, stat_code, cycle, start_ym, end_ym, item_path
                 )
                 series = _series_from_m2_rows(rows, code)
-                logs.append(f"[{stat_code}/{item_path} | {source}] {status}; 유효 월수={len(series)}")
+                logs.append(
+                    f"[{stat_code}/{item_path or 'ALL'} | {source}] {status}; 유효 월수={len(series)}"
+                )
                 if len(series) >= 2:
-                    return series, logs + [f"선택 계열: {stat_code}/{item_path} ({desc})"]
+                    return series, logs + [f"선택 계열: {stat_code}/{item_path or 'ALL'} ({desc})"]
             except requests.RequestException as exc:
-                logs.append(f"[{stat_code}/{item_path}] 네트워크/HTTP 오류: {exc}")
+                logs.append(f"[{stat_code}/{item_path or 'ALL'}] 네트워크/HTTP 오류: {exc}")
             except (ValueError, KeyError, TypeError) as exc:
-                logs.append(f"[{stat_code}/{item_path}] 응답 해석 오류: {exc}")
+                logs.append(f"[{stat_code}/{item_path or 'ALL'}] 응답 해석 오류: {exc}")
 
-        # 항목 필터를 붙인 요청이 모두 0건이면 통계표 전체 조회를 한 번 시도한다.
-        # 전체표 응답에서는 ITEM_CODE1/ITEM_NAME1로 총액 행을 골라내므로 시계열 혼합을 방지한다.
-        try:
-            rows, status = _fetch_ecos_paged_rows(
-                api_key, stat_code, cycle, start_ym, end_ym, None
-            )
-            series = _series_from_m2_rows(rows, mapped_code)
-            logs.append(f"[{stat_code} 전체 항목 조회] {status}; 매핑 항목 유효 월수={len(series)}")
-            if len(series) >= 2:
-                return series, logs + [f"선택 계열: {stat_code} 전체표 중 {mapped_code} ({desc})"]
-        except Exception as exc:
-            logs.append(f"[{stat_code} 전체 항목 조회] 오류: {exc}")
-
-    logs.append("진단: 통계표 목록은 조회되지만 지정 기간의 관측값이 없는지, API 키의 ECOS 이용 권한/호출 제한 문제인지 위 항목목록·응답 로그를 확인하세요.")
+    logs.append("진단: 161Y005~161Y008 항목목록 및 응답 로그를 확인하세요.")
     return pd.Series(dtype=float), logs
 
 
 def _get_m2_series(
     start_dt: pd.Timestamp,
     end_dt: pd.Timestamp,
-    preferred_candidate: tuple[str, str, str, str | None, str] | None = None,
+    preferred_candidate: tuple[str, str, str | None, str | None, str] | None = None,
 ) -> tuple[pd.Series, str, list[str]]:
     api_key, key_source = _get_ecos_api_key()
     start_ym = start_dt.strftime("%Y%m")
@@ -271,7 +327,7 @@ def _get_m2_series(
     s_ecos, ecos_logs = _fetch_m2_ecos(api_key, start_ym, end_ym, preferred_candidate)
     all_logs.extend(ecos_logs)
     if not s_ecos.empty:
-        return s_ecos, f"한국은행 ECOS API ({key_source})", all_logs
+        return s_ecos, f"한국은행 ECOS 신지표 ({key_source})", all_logs
 
     return pd.Series(dtype=float), "ECOS 조회 실패", all_logs
 
@@ -572,7 +628,7 @@ def render():
         )
     with c_in3:
         m2_preset_label = st.selectbox(
-            "ECOS M2 계열",
+            "ECOS M2 신지표 계열",
             options=list(M2_SERIES_PRESETS.keys()),
             index=0,
             key="mma_m2_preset",
