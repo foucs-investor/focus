@@ -1,6 +1,7 @@
 # modules/medium_market_analysis.py
 from datetime import datetime, timedelta
 from io import BytesIO
+import os
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -15,9 +16,9 @@ import yfinance as yf
 MENU_NAME = "시장분석(중장기)"
 KST = ZoneInfo("Asia/Seoul")
 
-# 한국은행 ECOS API 기본 설정 (st.secrets["ECOS_API_KEY"]가 있으면 자동 사용)
+# 한국은행 ECOS API 기본 설정
 ECOS_BASE_URL = "https://ecos.bok.or.kr/api/StatisticSearch"
-# M2(광의통화, 평잔, 계절조정계열 / 십억원) - 101Y004 (구계열) 또는 101Y018
+# M2(광의통화, 평잔, 계절조정계열 / 십억원) 후보 통계표·항목코드
 ECOS_M2_CANDIDATES = [
     ("101Y004", "M", "BBHA00"),  # 광의통화(M2, 평잔, 계절조정, 십억원)
     ("101Y003", "M", "BBHS00"),  # 광의통화(M2, 평잔, 원계열, 십억원)
@@ -38,15 +39,19 @@ HEADERS = {
 }
 
 
-def _get_ecos_api_key() -> str:
+def _get_ecos_api_key() -> tuple[str, str]:
+    """Secrets(`st.secrets["ECOS_API_KEY"]`)에서 한국은행 API 키를 우선 조회"""
     try:
-        key = st.secrets.get("ECOS_API_KEY", "")
-        if key:
-            return str(key).strip()
+        if "ECOS_API_KEY" in st.secrets and str(st.secrets["ECOS_API_KEY"]).strip():
+            return str(st.secrets["ECOS_API_KEY"]).strip(), "Secrets (`ECOS_API_KEY`)"
     except Exception:
         pass
-    import os
-    return os.environ.get("ECOS_API_KEY", "").strip()
+
+    env_key = os.environ.get("ECOS_API_KEY", "").strip()
+    if env_key:
+        return env_key, "환경변수 (`ECOS_API_KEY`)"
+
+    return "", "미등록"
 
 
 # ==============================================================================
@@ -111,15 +116,14 @@ def _fetch_m2_fred(start_date: str, end_date: str) -> pd.Series:
                 continue
 
             vals = df[v_col].astype(float)
-            # 단위 자동 정규화 -> 조원 (한국 M2는 약 1,000 ~ 5,000조원 수준)
             med = float(vals.median())
-            if med > 1e14:       # 원(KRW)
+            if med > 1e14:
                 vals = vals / 1e12
-            elif med > 1e11:     # 천원
+            elif med > 1e11:
                 vals = vals / 1e9
-            elif med > 1e8:      # 백만원
+            elif med > 1e8:
                 vals = vals / 1e6
-            elif med > 1e5:      # 십억원
+            elif med > 1e5:
                 vals = vals / 1e3
 
             s = pd.Series(vals.values, index=pd.DatetimeIndex(df[d_col]), name="M2_조원")
@@ -132,19 +136,19 @@ def _fetch_m2_fred(start_date: str, end_date: str) -> pd.Series:
 
 
 def _get_m2_series(start_dt: pd.Timestamp, end_dt: pd.Timestamp) -> tuple[pd.Series, str]:
-    api_key = _get_ecos_api_key()
+    api_key, key_source = _get_ecos_api_key()
     start_ym = start_dt.strftime("%Y%m")
     end_ym = end_dt.strftime("%Y%m")
     if api_key:
         s_ecos = _fetch_m2_ecos(api_key, start_ym, end_ym)
         if not s_ecos.empty:
-            return s_ecos, "한국은행 ECOS API (M2)"
+            return s_ecos, f"한국은행 ECOS API ({key_source})"
 
     s_fred = _fetch_m2_fred(start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d"))
     if not s_fred.empty:
-        return s_fred, "FRED (한국 M2 월별 시계열)"
+        return s_fred, f"FRED 한국 M2 ({key_source} 폴백)"
 
-    return pd.Series(dtype=float), "조회 실패"
+    return pd.Series(dtype=float), f"조회 실패 ({key_source})"
 
 
 # ==============================================================================
@@ -184,10 +188,7 @@ def _fetch_kospi_index_monthly(start_str: str, end_str: str) -> pd.Series:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _fetch_kospi_mcap_anchor_krx() -> tuple[float, float] | None:
-    """
-    최근 기준 KOSPI 전체 시가총액(조원)과 지수(pt) 비율(pt당 조원) 산출 시도.
-    pykrx 또는 네이버 증권 현재가 기준 앵커 사용.
-    """
+    """최근 기준 KOSPI 전체 시가총액(조원)과 지수(pt) 비율(pt당 조원) 산출 시도"""
     try:
         from pykrx import stock
 
@@ -197,7 +198,7 @@ def _fetch_kospi_mcap_anchor_krx() -> tuple[float, float] | None:
             cap_df = stock.get_market_cap_by_ticker(d_str, market="KOSPI")
             idx_df = stock.get_index_ohlcv_by_date(d_str, d_str, "1001")
             if cap_df is not None and not cap_df.empty and idx_df is not None and not idx_df.empty:
-                total_mcap_tril = float(cap_df["시가총액"].sum()) / 1e12  # 조원
+                total_mcap_tril = float(cap_df["시가총액"].sum()) / 1e12
                 idx_close = float(idx_df["종가"].iloc[-1])
                 if total_mcap_tril > 500 and idx_close > 500:
                     return total_mcap_tril, idx_close
@@ -217,7 +218,6 @@ def _get_kospi_mcap_series(
     if idx_m.empty:
         return pd.Series(dtype=float), pd.Series(dtype=float), "KOSPI 지수 조회 실패"
 
-    # KRX 실제 시가총액 앵커 확보 시 사용, 실패 시 근사 환산계수(약 0.85조원/pt, 지수 2,500 ≈ 2,125조원)
     if mcap_per_pt_override and mcap_per_pt_override > 0:
         ratio = mcap_per_pt_override
         src_desc = f"KOSPI 지수 × 사용자 지정 환산계수 ({ratio:.3f}조원/pt)"
@@ -253,7 +253,6 @@ def _build_mcap_m2_chart(
         specs=[[{"secondary_y": False}], [{"secondary_y": True}]],
     )
 
-    # 1) 상단: 시가총액 / M2 (%)
     fig.add_trace(
         go.Scatter(
             x=df.index,
@@ -281,7 +280,6 @@ def _build_mcap_m2_chart(
         col=1,
     )
 
-    # ±1 표준편차 영역 (옅은 밴드)
     upper_1s = avg_ratio + std_ratio
     lower_1s = max(0.0, avg_ratio - std_ratio)
     fig.add_hrect(
@@ -293,7 +291,6 @@ def _build_mcap_m2_chart(
         col=1,
     )
 
-    # 기사 언급 장기평균 58% 참고선 (선택)
     if show_article_ref:
         fig.add_hline(
             y=58.0,
@@ -305,7 +302,6 @@ def _build_mcap_m2_chart(
             col=1,
         )
 
-    # 2) 하단: 시가총액(조원) vs M2 통화량(조원)
     fig.add_trace(
         go.Scatter(
             x=df.index,
@@ -397,6 +393,7 @@ def _build_mcap_m2_chart(
 def render():
     now_kst = datetime.now(KST).date()
     default_start = now_kst - timedelta(days=365 * 10)
+    _, key_source = _get_ecos_api_key()
 
     if "mma_start_date" not in st.session_state:
         st.session_state["mma_start_date"] = default_start
@@ -407,7 +404,8 @@ def render():
     with col_title:
         st.markdown("## 🏛️ 시장분석(중장기) — KOSPI 시가총액 / M2 비율")
         st.caption(
-            "시가총액을 광의통화(M2)로 나눈 중장기 유동성 대비 증시 밸류에이션 지표입니다. (기본 조회 기간: 10년)"
+            f"시가총액을 광의통화(M2)로 나눈 중장기 유동성 대비 증시 밸류에이션 지표입니다. "
+            f"(기본 조회 기간: 10년 | ECOS 키 상태: **{key_source}**)"
         )
     with col_ref:
         if st.button("🔄 데이터 새로고침", key="mma_refresh_btn", use_container_width=True):
@@ -476,11 +474,10 @@ def render():
     if m2_s.empty or mcap_s.empty:
         st.error(
             f"데이터 조회에 실패했습니다. (M2: {m2_src} / KOSPI: {mcap_src})\n\n"
-            "한국은행 ECOS API 키(`ECOS_API_KEY`)를 Secrets에 등록하거나 네트워크 연결을 확인해 주세요."
+            "Secrets에 `ECOS_API_KEY = \"V2U\"`가 정상 등록되었는지 또는 네트워크 연결을 확인해 주세요."
         )
         return
 
-    # 월말 기준으로 병합 (M2는 최근 발표치가 늦을 수 있어 forward-fill 허용)
     combined = pd.DataFrame({
         "KOSPI_지수": idx_s,
         "KOSPI_시가총액_조원": mcap_s,
@@ -488,7 +485,9 @@ def render():
     }).sort_index()
     combined["M2_조원"] = combined["M2_조원"].ffill()
     combined = combined.dropna(subset=["KOSPI_시가총액_조원", "M2_조원"])
-    combined = combined.loc[(combined.index >= start_ts) & (combined.index <= end_ts + pd.offsets.MonthEnd(0))]
+    combined = combined.loc[
+        (combined.index >= start_ts) & (combined.index <= end_ts + pd.offsets.MonthEnd(0))
+    ]
 
     if combined.empty or len(combined) < 2:
         st.warning("선택한 기간에 겹치는 데이터가 부족합니다. 기간을 넓혀 주세요.")
@@ -496,7 +495,6 @@ def render():
 
     combined["Ratio_pct"] = (combined["KOSPI_시가총액_조원"] / combined["M2_조원"]) * 100.0
 
-    # 핵심 통계
     curr_ratio = float(combined["Ratio_pct"].iloc[-1])
     avg_ratio = float(combined["Ratio_pct"].mean())
     std_ratio = float(combined["Ratio_pct"].std(ddof=0))
@@ -507,7 +505,6 @@ def render():
     diff_vs_avg = curr_ratio - avg_ratio
     latest_dt_str = combined.index.max().strftime("%Y-%m")
 
-    # 요약 지표 카드
     m1, m2, m3, m4 = st.columns(4)
     m1.metric(
         label=f"현재 시총/M2 ({latest_dt_str})",
@@ -534,7 +531,6 @@ def render():
         f"표본 수: **{len(combined)}개월** ({combined.index.min().strftime('%Y-%m')} ~ {latest_dt_str})"
     )
 
-    # 차트 출력
     fig = _build_mcap_m2_chart(
         df=combined,
         avg_ratio=avg_ratio,
@@ -543,7 +539,6 @@ def render():
     )
     st.plotly_chart(fig, use_container_width=True, key="mma_main_plotly_chart")
 
-    # 하단 데이터 테이블 (접이식)
     with st.expander("📋 월별 상세 데이터 보기"):
         disp_df = combined.copy().sort_index(ascending=False)
         disp_df.index = disp_df.index.strftime("%Y-%m")
