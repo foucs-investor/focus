@@ -21,13 +21,15 @@ ECOS_SERVICE_ITEM_LIST = "StatisticItemList"
 ECOS_PAGE_SIZE = 100
 
 # M2(광의통화) 상품별 구성내역 - 1.1.3.1. M2 상품별 구성내역 (신지표)
-# (통계표코드, 주기, 항목코드1, 항목코드2, 설명)
 ECOS_M2_CANDIDATES = [
     ("161Y006", "M", "BBHA00", None, "M2 상품별 구성내역(평잔, 원계열)"),
     ("161Y005", "M", None, None, "M2 상품별 구성내역(평잔, 계절조정계열)"),
     ("161Y008", "M", None, None, "M2 상품별 구성내역(말잔, 원계열)"),
     ("161Y007", "M", None, None, "M2 상품별 구성내역(말잔, 계절조정계열)"),
 ]
+
+# GDP: 2.1.2.1.3. 경제활동별 GDP 및 GNI(원계열, 명목, 분기 및 연간)
+ECOS_GDP_STAT_CODE = "200Y105"
 
 M2_SERIES_PRESETS = {
     "자동 (161Y006 / BBHA00 우선)": None,
@@ -86,25 +88,21 @@ def _build_ecos_search_url(
     end_row: int,
     stat_code: str,
     cycle: str,
-    start_ym: str,
-    end_ym: str,
+    start_period: str,
+    end_period: str,
     item_path: str | None = None,
 ) -> str:
-    """
-    ECOS StatisticSearch 요청인자 규격:
-    /{서비스명}/{인증키}/{요청유형}/{언어구분}/{요청시작건수}/{요청종료건수}/{통계표코드}/{주기}/{검색시작일자}/{검색종료일자}/{항목코드...}
-    """
     url = (
         f"{ECOS_BASE_URL}/{ECOS_SERVICE_SEARCH}/{api_key}/json/kr/"
-        f"{start_row}/{end_row}/{stat_code}/{cycle}/{start_ym}/{end_ym}"
+        f"{start_row}/{end_row}/{stat_code}/{cycle}/{start_period}/{end_period}"
     )
     if item_path:
         url += f"/{item_path.strip('/')}"
     return url
 
 
-def _parse_ecos_rows_to_series(rows: list[dict]) -> pd.Series:
-    """ECOS rows -> 월말 DatetimeIndex Series (단위: 조원)"""
+def _parse_ecos_rows_to_series(rows: list[dict], name: str = "M2_조원") -> pd.Series:
+    """ECOS 월별 rows -> 월말 DatetimeIndex Series (단위: 조원)"""
     if not rows:
         return pd.Series(dtype=float)
 
@@ -133,17 +131,67 @@ def _parse_ecos_rows_to_series(rows: list[dict]) -> pd.Series:
         / 1000.0  # 십억원 -> 조원
     )
 
-    s = pd.Series(vals.values, index=pd.DatetimeIndex(dates), name="M2_조원").dropna()
+    s = pd.Series(vals.values, index=pd.DatetimeIndex(dates), name=name).dropna()
     s = s[~s.index.duplicated(keep="last")].sort_index()
     return s
 
 
+def _parse_ecos_gdp_rows_to_series(rows: list[dict], cycle: str) -> pd.Series:
+    """
+    ECOS GDP rows -> 월말 기준 연율화(TTM) Series (단위: 조원)
+    - 분기(Q): 최근 4개 분기 합산 (TTM 명목 GDP)
+    - 연간(A): 해당 연도 연간 명목 GDP를 연말 기준으로 배치
+    """
+    if not rows:
+        return pd.Series(dtype=float)
+
+    df = pd.DataFrame(rows)
+    if "TIME" not in df.columns or "DATA_VALUE" not in df.columns:
+        return pd.Series(dtype=float)
+
+    t_series = df["TIME"].astype(str).str.strip()
+    vals = (
+        pd.to_numeric(
+            df["DATA_VALUE"].astype(str).str.replace(",", "", regex=False).str.strip(),
+            errors="coerce",
+        )
+        / 1000.0  # 십억원 -> 조원
+    )
+
+    dates = []
+    clean_vals = []
+    for t_str, v in zip(t_series, vals):
+        if pd.isna(v):
+            continue
+        if cycle == "Q" and len(t_str) == 6 and "Q" in t_str.upper():
+            yr = t_str[:4]
+            q_num = t_str[-1]
+            q_end_month = {"1": "03", "2": "06", "3": "09", "4": "12"}.get(q_num)
+            if not q_end_month:
+                continue
+            dt = pd.to_datetime(f"{yr}-{q_end_month}-01") + pd.offsets.MonthEnd(0)
+            dates.append(dt)
+            clean_vals.append(float(v))
+        elif cycle == "A" and len(t_str) == 4 and t_str.isdigit():
+            dt = pd.to_datetime(f"{t_str}-12-31")
+            dates.append(dt)
+            clean_vals.append(float(v))
+
+    if not dates:
+        return pd.Series(dtype=float)
+
+    s = pd.Series(clean_vals, index=pd.DatetimeIndex(dates), name="GDP_조원")
+    s = s[~s.index.duplicated(keep="last")].sort_index()
+    if cycle == "Q":
+        s = s.rolling(window=4, min_periods=4).sum().dropna()
+    return s
+
+
 # ==============================================================================
-# 1. M2 (광의통화) 월별 시계열 수집 - ECOS 신지표 전용 (단위: 조원)
+# 1. ECOS 공통 조회 & M2 / GDP 월별 시계열 수집 (단위: 조원)
 # ==============================================================================
 @st.cache_data(ttl=86400, show_spinner=False)
 def _fetch_ecos_item_list(api_key: str, stat_code: str) -> tuple[list[dict], str]:
-    """통계표의 실제 항목코드와 항목명을 ECOS에서 조회한다."""
     url = f"{ECOS_BASE_URL}/{ECOS_SERVICE_ITEM_LIST}/{api_key}/json/kr/1/200/{stat_code}"
     try:
         resp = requests.get(url, headers=HEADERS, timeout=20)
@@ -158,31 +206,16 @@ def _fetch_ecos_item_list(api_key: str, stat_code: str) -> tuple[list[dict], str
         return [], f"항목목록 조회 오류: {exc}"
 
 
-def _is_m2_total_item(code: str, name: str) -> bool:
-    code_u = code.strip().upper()
-    name_s = name.strip()
-    if not code_u:
-        return False
-    if any(kw.lower() in name_s.lower() for kw in EXCLUDED_SUBITEM_KEYWORDS):
-        return False
-    if code_u.endswith("00") and ("M2" in name_s.upper() or "광의통화" in name_s):
-        return True
-    if name_s.upper().startswith("M2(") or name_s == "M2":
-        return True
-    return False
-
-
 def _fetch_ecos_paged_rows(
     api_key: str,
     stat_code: str,
     cycle: str,
-    start_ym: str,
-    end_ym: str,
+    start_period: str,
+    end_period: str,
     item_path: str | None = None,
 ) -> tuple[list[dict], str]:
-    """ECOS StatisticSearch 페이지네이션(100건 단위) 조회"""
     first_url = _build_ecos_search_url(
-        api_key, 1, ECOS_PAGE_SIZE, stat_code, cycle, start_ym, end_ym, item_path
+        api_key, 1, ECOS_PAGE_SIZE, stat_code, cycle, start_period, end_period, item_path
     )
     resp = requests.get(first_url, headers=HEADERS, timeout=25)
     resp.raise_for_status()
@@ -204,7 +237,7 @@ def _fetch_ecos_paged_rows(
     for first in range(ECOS_PAGE_SIZE + 1, total_count + 1, ECOS_PAGE_SIZE):
         last = min(first + ECOS_PAGE_SIZE - 1, total_count)
         page_url = _build_ecos_search_url(
-            api_key, first, last, stat_code, cycle, start_ym, end_ym, item_path
+            api_key, first, last, stat_code, cycle, start_period, end_period, item_path
         )
         page_resp = requests.get(page_url, headers=HEADERS, timeout=25)
         page_resp.raise_for_status()
@@ -220,8 +253,28 @@ def _fetch_ecos_paged_rows(
     return rows, f"OK ({total_count}건 중 {len(rows)}행 수집)"
 
 
+def _is_m2_total_item(code: str, name: str) -> bool:
+    code_u = code.strip().upper()
+    name_s = name.strip()
+    if not code_u:
+        return False
+    if any(kw.lower() in name_s.lower() for kw in EXCLUDED_SUBITEM_KEYWORDS):
+        return False
+    if code_u.endswith("00") and ("M2" in name_s.upper() or "광의통화" in name_s):
+        return True
+    if name_s.upper().startswith("M2(") or name_s == "M2":
+        return True
+    return False
+
+
+def _is_gdp_total_item(name: str) -> bool:
+    name_s = name.strip()
+    if "국내총생산" in name_s and ("시장가격" in name_s or "GDP" in name_s.upper()):
+        return True
+    return name_s.upper() in ("GDP", "국내총생산")
+
+
 def _series_from_m2_rows(rows: list[dict], preferred_item_code: str | None = None) -> pd.Series:
-    """조회 결과에서 M2 총액 항목만 선택해 월별 시계열로 변환한다."""
     if not rows:
         return pd.Series(dtype=float)
 
@@ -246,7 +299,7 @@ def _series_from_m2_rows(rows: list[dict], preferred_item_code: str | None = Non
         if mask.any():
             df = df.loc[mask]
 
-    return _parse_ecos_rows_to_series(df.to_dict("records"))
+    return _parse_ecos_rows_to_series(df.to_dict("records"), name="M2_조원")
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -256,7 +309,6 @@ def _fetch_m2_ecos(
     end_ym: str,
     preferred_candidate: tuple[str, str, str | None, str | None, str] | None = None,
 ) -> tuple[pd.Series, list[str]]:
-    """ECOS 신지표(161Y005~161Y008) 항목목록을 확인하고 M2 총액 시계열을 수집한다."""
     logs: list[str] = []
     if not api_key:
         return pd.Series(dtype=float), ["ECOS API 키가 비어 있습니다."]
@@ -307,7 +359,67 @@ def _fetch_m2_ecos(
             except (ValueError, KeyError, TypeError) as exc:
                 logs.append(f"[{stat_code}/{item_path or 'ALL'}] 응답 해석 오류: {exc}")
 
-    logs.append("진단: 161Y005~161Y008 항목목록 및 응답 로그를 확인하세요.")
+    return pd.Series(dtype=float), logs
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_gdp_ecos(
+    api_key: str,
+    start_dt_str: str,
+    end_dt_str: str,
+) -> tuple[pd.Series, list[str]]:
+    """
+    ECOS 2.1.2.1.3. 경제활동별 GDP 및 GNI(원계열, 명목, 분기 및 연간) [200Y105] 조회
+    분기(Q) 4분기 합산(TTM) 우선, 실패 시 연간(A) 폴백
+    """
+    logs: list[str] = []
+    if not api_key:
+        return pd.Series(dtype=float), ["ECOS API 키가 비어 있습니다."]
+
+    start_dt = pd.Timestamp(start_dt_str) - pd.DateOffset(years=1)
+    end_dt = pd.Timestamp(end_dt_str)
+
+    item_rows, item_status = _fetch_ecos_item_list(api_key, ECOS_GDP_STAT_CODE)
+    logs.append(f"[{ECOS_GDP_STAT_CODE}] {item_status}")
+
+    gdp_items: list[tuple[str, str]] = []
+    for item in item_rows:
+        code = str(item.get("ITEM_CODE", "")).strip()
+        name = str(item.get("ITEM_NAME", "")).strip()
+        if code and _is_gdp_total_item(name):
+            gdp_items.append((code, name))
+
+    # 자동 탐색에서 못 찾으면 자주 쓰이는 총액 코드 후보(시장가격 국내총생산)를 시도
+    attempts: list[tuple[str | None, str]] = [(c, f"항목목록:{n}") for c, n in gdp_items]
+    for fallback_code in ("1400", "9999", "10101"):
+        if all(c != fallback_code for c, _ in attempts):
+            attempts.append((fallback_code, "기본 후보"))
+
+    for cycle in ("Q", "A"):
+        if cycle == "Q":
+            q_start = f"{start_dt.year}Q1"
+            q_end = f"{end_dt.year}Q4"
+            p_start, p_end = q_start, q_end
+        else:
+            p_start, p_end = str(start_dt.year), str(end_dt.year)
+
+        for code, source in attempts:
+            try:
+                rows, status = _fetch_ecos_paged_rows(
+                    api_key, ECOS_GDP_STAT_CODE, cycle, p_start, p_end, code
+                )
+                s_gdp = _parse_ecos_gdp_rows_to_series(rows, cycle)
+                logs.append(
+                    f"[{ECOS_GDP_STAT_CODE}/{cycle}/{code} | {source}] {status}; 유효 포인트={len(s_gdp)}"
+                )
+                if len(s_gdp) >= 2:
+                    label = "TTM 4분기 합산" if cycle == "Q" else "연간 명목"
+                    return s_gdp, logs + [f"선택 계열: {ECOS_GDP_STAT_CODE}/{cycle}/{code} ({label})"]
+            except requests.RequestException as exc:
+                logs.append(f"[{ECOS_GDP_STAT_CODE}/{cycle}/{code}] 네트워크/HTTP 오류: {exc}")
+            except (ValueError, KeyError, TypeError) as exc:
+                logs.append(f"[{ECOS_GDP_STAT_CODE}/{cycle}/{code}] 응답 해석 오류: {exc}")
+
     return pd.Series(dtype=float), logs
 
 
@@ -327,9 +439,26 @@ def _get_m2_series(
     s_ecos, ecos_logs = _fetch_m2_ecos(api_key, start_ym, end_ym, preferred_candidate)
     all_logs.extend(ecos_logs)
     if not s_ecos.empty:
-        return s_ecos, f"한국은행 ECOS 신지표 ({key_source})", all_logs
+        return s_ecos, f"한국은행 ECOS M2 ({key_source})", all_logs
 
-    return pd.Series(dtype=float), "ECOS 조회 실패", all_logs
+    return pd.Series(dtype=float), "ECOS M2 조회 실패", all_logs
+
+
+def _get_gdp_series(
+    start_dt: pd.Timestamp,
+    end_dt: pd.Timestamp,
+) -> tuple[pd.Series, str, list[str]]:
+    api_key, key_source = _get_ecos_api_key()
+    if not api_key:
+        return pd.Series(dtype=float), "ECOS API 키 미등록", ["ECOS API 키가 비어 있습니다."]
+
+    s_gdp, gdp_logs = _fetch_gdp_ecos(
+        api_key, start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
+    )
+    if not s_gdp.empty:
+        return s_gdp, f"한국은행 ECOS 200Y105 ({key_source})", gdp_logs
+
+    return pd.Series(dtype=float), "ECOS GDP 조회 실패", gdp_logs
 
 
 # ==============================================================================
@@ -337,7 +466,6 @@ def _get_m2_series(
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_kospi_index_monthly(start_str: str, end_str: str) -> tuple[pd.Series, list[str]]:
-    """FinanceDataReader -> yfinance 순으로 KOSPI 월말 지수 조회"""
     logs: list[str] = []
     try:
         import FinanceDataReader as fdr
@@ -419,27 +547,33 @@ def _get_kospi_mcap_series(
 
 
 # ==============================================================================
-# 3. Plotly 차트 생성 (평균선 점선)
+# 3. Plotly 차트 생성 (1행: 시총/M2, 2행: 시총/GDP)
 # ==============================================================================
-def _build_mcap_m2_chart(
+def _build_mcap_m2_gdp_chart(
     df: pd.DataFrame,
-    avg_ratio: float,
-    std_ratio: float,
+    avg_m2_ratio: float,
+    std_m2_ratio: float,
+    avg_gdp_ratio: float | None = None,
+    std_gdp_ratio: float | None = None,
     show_article_ref: bool = True,
 ) -> go.Figure:
     fig = make_subplots(
         rows=2,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.08,
-        row_heights=[0.62, 0.38],
-        specs=[[{"secondary_y": False}], [{"secondary_y": True}]],
+        vertical_spacing=0.11,
+        row_heights=[0.50, 0.50],
+        subplot_titles=(
+            "<b>KOSPI 시가총액 / M2 비율 추이 (%)</b>",
+            "<b>KOSPI 시가총액 / GDP 비율 추이 (%)</b> — ECOS 2.1.2.1.3 (200Y105)",
+        ),
     )
 
+    # 1행: 시가총액 / M2
     fig.add_trace(
         go.Scatter(
             x=df.index,
-            y=df["Ratio_pct"],
+            y=df["M2_Ratio_pct"],
             mode="lines",
             name="KOSPI 시가총액 / M2 (%)",
             line=dict(color="#38bdf8", width=2.5),
@@ -448,28 +582,23 @@ def _build_mcap_m2_chart(
         row=1,
         col=1,
     )
-
     fig.add_hline(
-        y=avg_ratio,
+        y=avg_m2_ratio,
         line=dict(color="#facc15", width=2.0, dash="dash"),
-        annotation_text=f"기간 평균: {avg_ratio:.1f}%",
+        annotation_text=f"M2 평균: {avg_m2_ratio:.1f}%",
         annotation_position="top right",
-        annotation_font=dict(color="#facc15", size=12),
+        annotation_font=dict(color="#facc15", size=11.5),
         row=1,
         col=1,
     )
-
-    upper_1s = avg_ratio + std_ratio
-    lower_1s = max(0.0, avg_ratio - std_ratio)
     fig.add_hrect(
-        y0=lower_1s,
-        y1=upper_1s,
+        y0=max(0.0, avg_m2_ratio - std_m2_ratio),
+        y1=avg_m2_ratio + std_m2_ratio,
         fillcolor="rgba(250, 204, 21, 0.08)",
         line_width=0,
         row=1,
         col=1,
     )
-
     if show_article_ref:
         fig.add_hline(
             y=58.0,
@@ -481,32 +610,39 @@ def _build_mcap_m2_chart(
             col=1,
         )
 
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["KOSPI_시가총액_조원"],
-            mode="lines",
-            name="KOSPI 시가총액 (조원)",
-            line=dict(color="#22c55e", width=2.0),
-            hovertemplate="기준월: %{x|%Y-%m}<br>시가총액: %{y:,.1f}조원<extra></extra>",
-        ),
-        row=2,
-        col=1,
-        secondary_y=False,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["M2_조원"],
-            mode="lines",
-            name="M2 광의통화 (조원, 우측축)",
-            line=dict(color="#e879f9", width=2.0, dash="dot"),
-            hovertemplate="기준월: %{x|%Y-%m}<br>M2 통화량: %{y:,.1f}조원<extra></extra>",
-        ),
-        row=2,
-        col=1,
-        secondary_y=True,
-    )
+    # 2행: 시가총액 / GDP (버핏지수)
+    if "GDP_Ratio_pct" in df.columns and df["GDP_Ratio_pct"].notna().any():
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["GDP_Ratio_pct"],
+                mode="lines",
+                name="KOSPI 시가총액 / GDP (%)",
+                line=dict(color="#34d399", width=2.5),
+                hovertemplate="기준월: %{x|%Y-%m}<br>시총 / GDP: <b>%{y:.2f}%</b><extra></extra>",
+            ),
+            row=2,
+            col=1,
+        )
+        if avg_gdp_ratio is not None and not np.isnan(avg_gdp_ratio):
+            fig.add_hline(
+                y=avg_gdp_ratio,
+                line=dict(color="#facc15", width=2.0, dash="dash"),
+                annotation_text=f"GDP 평균: {avg_gdp_ratio:.1f}%",
+                annotation_position="top right",
+                annotation_font=dict(color="#facc15", size=11.5),
+                row=2,
+                col=1,
+            )
+            if std_gdp_ratio is not None and not np.isnan(std_gdp_ratio):
+                fig.add_hrect(
+                    y0=max(0.0, avg_gdp_ratio - std_gdp_ratio),
+                    y1=avg_gdp_ratio + std_gdp_ratio,
+                    fillcolor="rgba(52, 211, 153, 0.08)",
+                    line_width=0,
+                    row=2,
+                    col=1,
+                )
 
     fig.update_yaxes(
         title_text="시가총액 / M2 (%)",
@@ -517,22 +653,12 @@ def _build_mcap_m2_chart(
         col=1,
     )
     fig.update_yaxes(
-        title_text="시가총액 (조원)",
-        tickformat=",",
+        title_text="시가총액 / GDP (%)",
+        ticksuffix="%",
         gridcolor="#1e293b",
-        tickfont=dict(color="#86efac", size=10),
+        tickfont=dict(color="#cbd5e1", size=10.5),
         row=2,
         col=1,
-        secondary_y=False,
-    )
-    fig.update_yaxes(
-        title_text="M2 (조원)",
-        tickformat=",",
-        showgrid=False,
-        tickfont=dict(color="#f0abfc", size=10),
-        row=2,
-        col=1,
-        secondary_y=True,
     )
     fig.update_xaxes(
         tickformat="%Y-%m",
@@ -544,19 +670,19 @@ def _build_mcap_m2_chart(
 
     fig.update_layout(
         title=dict(
-            text="<b>KOSPI 시가총액 / M2 비율 추이</b> (노란 점선 = 조회 기간 평균선)",
+            text="<b>KOSPI 시가총액 / M2 및 시가총액 / GDP 비율 추이</b> (노란 점선 = 조회 기간 평균선)",
             font=dict(size=16, color="#f8fafc"),
             x=0.02,
-            y=0.97,
+            y=0.98,
         ),
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
-        height=640,
-        margin=dict(l=60, r=60, t=70, b=46),
+        height=720,
+        margin=dict(l=60, r=40, t=86, b=46),
         legend=dict(
             orientation="h",
             yanchor="bottom",
-            y=1.01,
+            y=1.02,
             xanchor="right",
             x=1.0,
             font=dict(size=11, color="#e2e8f0"),
@@ -581,9 +707,9 @@ def render():
 
     col_title, col_ref = st.columns([8, 2])
     with col_title:
-        st.markdown("## 🏛️ 시장분석(중장기) — KOSPI 시가총액 / M2 비율")
+        st.markdown("## 🏛️ 시장분석(중장기) — KOSPI 시가총액 / M2 · GDP 비율")
         st.caption(
-            f"시가총액을 광의통화(M2)로 나눈 중장기 유동성 대비 증시 밸류에이션 지표입니다. "
+            f"시가총액을 광의통화(M2) 및 명목 GDP(`200Y105`)로 나눈 중장기 밸류에이션 지표입니다. "
             f"(기본 조회 기간: 10년 | ECOS 키 상태: **{key_source}**)"
         )
     with col_ref:
@@ -652,8 +778,9 @@ def render():
     end_ts = pd.Timestamp(end_date)
     preferred_candidate = M2_SERIES_PRESETS[m2_preset_label]
 
-    with st.spinner("KOSPI 시가총액 및 ECOS M2 통화량 데이터를 불러오는 중입니다..."):
+    with st.spinner("KOSPI 시가총액 및 ECOS M2 · GDP 데이터를 불러오는 중입니다..."):
         m2_s, m2_src, m2_logs = _get_m2_series(start_ts, end_ts, preferred_candidate)
+        gdp_s, gdp_src, gdp_logs = _get_gdp_series(start_ts, end_ts)
         mcap_s, idx_s, mcap_src, mcap_logs = _get_kospi_mcap_series(start_ts, end_ts)
 
     if m2_s.empty or mcap_s.empty:
@@ -661,6 +788,9 @@ def render():
         with st.expander("🔍 상세 진단 로그 보기", expanded=True):
             st.markdown("**[M2 조회 로그]**")
             for line in m2_logs:
+                st.code(line, language="text")
+            st.markdown("**[GDP 조회 로그]**")
+            for line in gdp_logs:
                 st.code(line, language="text")
             st.markdown("**[KOSPI 조회 로그]**")
             for line in mcap_logs:
@@ -671,8 +801,10 @@ def render():
         "KOSPI_지수": idx_s,
         "KOSPI_시가총액_조원": mcap_s,
         "M2_조원": m2_s,
+        "GDP_조원": gdp_s,
     }).sort_index()
     combined["M2_조원"] = combined["M2_조원"].ffill()
+    combined["GDP_조원"] = combined["GDP_조원"].ffill()
     combined = combined.dropna(subset=["KOSPI_시가총액_조원", "M2_조원"])
     combined = combined.loc[
         (combined.index >= start_ts) & (combined.index <= end_ts + pd.offsets.MonthEnd(0))
@@ -682,48 +814,64 @@ def render():
         st.warning("선택한 기간에 겹치는 데이터가 부족합니다. 기간을 넓혀 주세요.")
         return
 
-    combined["Ratio_pct"] = (combined["KOSPI_시가총액_조원"] / combined["M2_조원"]) * 100.0
+    combined["M2_Ratio_pct"] = (combined["KOSPI_시가총액_조원"] / combined["M2_조원"]) * 100.0
+    combined["GDP_Ratio_pct"] = (combined["KOSPI_시가총액_조원"] / combined["GDP_조원"]) * 100.0
 
-    curr_ratio = float(combined["Ratio_pct"].iloc[-1])
-    avg_ratio = float(combined["Ratio_pct"].mean())
-    std_ratio = float(combined["Ratio_pct"].std(ddof=0))
-    max_ratio = float(combined["Ratio_pct"].max())
-    min_ratio = float(combined["Ratio_pct"].min())
-    max_dt = combined["Ratio_pct"].idxmax().strftime("%Y-%m")
-    min_dt = combined["Ratio_pct"].idxmin().strftime("%Y-%m")
-    diff_vs_avg = curr_ratio - avg_ratio
+    curr_m2_ratio = float(combined["M2_Ratio_pct"].iloc[-1])
+    avg_m2_ratio = float(combined["M2_Ratio_pct"].mean())
+    std_m2_ratio = float(combined["M2_Ratio_pct"].std(ddof=0))
+    diff_m2_vs_avg = curr_m2_ratio - avg_m2_ratio
+
+    valid_gdp = combined["GDP_Ratio_pct"].dropna()
+    if not valid_gdp.empty:
+        curr_gdp_ratio = float(valid_gdp.iloc[-1])
+        avg_gdp_ratio = float(valid_gdp.mean())
+        std_gdp_ratio = float(valid_gdp.std(ddof=0))
+        diff_gdp_vs_avg = curr_gdp_ratio - avg_gdp_ratio
+    else:
+        curr_gdp_ratio = avg_gdp_ratio = std_gdp_ratio = diff_gdp_vs_avg = np.nan
+
     latest_dt_str = combined.index.max().strftime("%Y-%m")
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric(
         label=f"현재 시총/M2 ({latest_dt_str})",
-        value=f"{curr_ratio:.1f}%",
-        delta=f"기간 평균 대비 {diff_vs_avg:+.1f}%p",
-        delta_color="inverse" if diff_vs_avg > 0 else "normal",
+        value=f"{curr_m2_ratio:.1f}%",
+        delta=f"평균 대비 {diff_m2_vs_avg:+.1f}%p",
+        delta_color="inverse" if diff_m2_vs_avg > 0 else "normal",
     )
     m2.metric(
-        label="조회 기간 평균 (점선)",
-        value=f"{avg_ratio:.1f}%",
-        help="차트에 노란색 점선으로 표시되는 평균값입니다.",
+        label="시총/M2 기간 평균",
+        value=f"{avg_m2_ratio:.1f}%",
     )
     m3.metric(
-        label=f"기간 최고 ({max_dt})",
-        value=f"{max_ratio:.1f}%",
+        label=f"현재 시총/GDP ({latest_dt_str})",
+        value=f"{curr_gdp_ratio:.1f}%" if not np.isnan(curr_gdp_ratio) else "조회 실패",
+        delta=f"평균 대비 {diff_gdp_vs_avg:+.1f}%p" if not np.isnan(diff_gdp_vs_avg) else None,
+        delta_color="inverse" if (not np.isnan(diff_gdp_vs_avg) and diff_gdp_vs_avg > 0) else "normal",
     )
     m4.metric(
-        label=f"기간 최저 ({min_dt})",
-        value=f"{min_ratio:.1f}%",
+        label="시총/GDP 기간 평균",
+        value=f"{avg_gdp_ratio:.1f}%" if not np.isnan(avg_gdp_ratio) else "-",
     )
 
+    if gdp_s.empty:
+        st.warning(f"GDP 데이터 조회에 실패하여 시총/GDP 차트가 비어 있습니다. ({gdp_src})")
+        with st.expander("🔍 GDP 조회 진단 로그 보기"):
+            for line in gdp_logs:
+                st.code(line, language="text")
+
     st.caption(
-        f"데이터 출처: **{mcap_src}**  |  **{m2_src}**  |  "
+        f"데이터 출처: **{mcap_src}**  |  **{m2_src}**  |  **{gdp_src}**  |  "
         f"표본 수: **{len(combined)}개월** ({combined.index.min().strftime('%Y-%m')} ~ {latest_dt_str})"
     )
 
-    fig = _build_mcap_m2_chart(
+    fig = _build_mcap_m2_gdp_chart(
         df=combined,
-        avg_ratio=avg_ratio,
-        std_ratio=std_ratio,
+        avg_m2_ratio=avg_m2_ratio,
+        std_m2_ratio=std_m2_ratio,
+        avg_gdp_ratio=None if np.isnan(avg_gdp_ratio) else avg_gdp_ratio,
+        std_gdp_ratio=None if np.isnan(std_gdp_ratio) else std_gdp_ratio,
         show_article_ref=show_article_ref,
     )
     st.plotly_chart(fig, use_container_width=True, key="mma_main_plotly_chart")
@@ -736,19 +884,24 @@ def render():
                 "KOSPI_지수": "KOSPI 지수(pt)",
                 "KOSPI_시가총액_조원": "KOSPI 시가총액(조원)",
                 "M2_조원": "M2 광의통화(조원)",
-                "Ratio_pct": "시총/M2 비율(%)",
+                "GDP_조원": "GDP(TTM, 조원)",
+                "M2_Ratio_pct": "시총/M2 비율(%)",
+                "GDP_Ratio_pct": "시총/GDP 비율(%)",
             }
         )
-        disp_df["평균 대비(%p)"] = disp_df["시총/M2 비율(%)"] - avg_ratio
+        disp_df["M2 평균 대비(%p)"] = disp_df["시총/M2 비율(%)"] - avg_m2_ratio
         st.dataframe(
             disp_df.style.format(
                 {
                     "KOSPI 지수(pt)": "{:,.2f}",
                     "KOSPI 시가총액(조원)": "{:,.1f}",
                     "M2 광의통화(조원)": "{:,.1f}",
+                    "GDP(TTM, 조원)": "{:,.1f}",
                     "시총/M2 비율(%)": "{:.2f}%",
-                    "평균 대비(%p)": "{:+.2f}%p",
-                }
+                    "시총/GDP 비율(%)": "{:.2f}%",
+                    "M2 평균 대비(%p)": "{:+.2f}%p",
+                },
+                na_rep="-",
             ),
             use_container_width=True,
         )
