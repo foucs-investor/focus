@@ -12,23 +12,23 @@ import requests
 import streamlit as st
 import yfinance as yf
 
-# 사이드바 라디오 버튼에 표시될 메뉴명
 MENU_NAME = "시장분석(중장기)"
 KST = ZoneInfo("Asia/Seoul")
 
-# 한국은행 ECOS API 기본 설정
 ECOS_BASE_URL = "https://ecos.bok.or.kr/api/StatisticSearch"
-# M2(광의통화, 평잔, 계절조정계열 / 십억원) 후보 통계표·항목코드
+
+# M2(광의통화) 통계표 후보: (통계표코드, 주기, 항목코드1, 항목코드2_또는_None, 설명)
 ECOS_M2_CANDIDATES = [
-    ("101Y004", "M", "BBHA00"),  # 광의통화(M2, 평잔, 계절조정, 십억원)
-    ("101Y003", "M", "BBHS00"),  # 광의통화(M2, 평잔, 원계열, 십억원)
-    ("101Y004", "M", "BBGA00"),  # M2(말잔, 계절조정)
+    ("101Y018", "M", "BBHA00", None, "통계개편 M2(평잔, 계절조정, 십억원)"),
+    ("101Y018", "M", "BBHS00", None, "통계개편 M2(평잔, 원계열, 십억원)"),
+    ("101Y004", "M", "BBHA00", None, "구계열 M2(평잔, 계절조정, 십억원)"),
+    ("101Y003", "M", "BBHS00", None, "구계열 M2(평잔, 원계열, 십억원)"),
+    ("101Y004", "M", "BBGA00", None, "구계열 M2(말잔, 계절조정, 십억원)"),
 ]
 
-# FRED 한국 M2 월별 시계열 (단위: 원화, 십억원/조원 환산 자동 처리)
 FRED_KR_M2_SERIES = [
-    "MABMM201KRM189S",  # M2 for Korea, Seasonally Adjusted (National Currency)
-    "MYAGM2KRM189N",    # M2 for Korea, Not Seasonally Adjusted
+    "MABMM201KRM189S",
+    "MYAGM2KRM189N",
 ]
 
 HEADERS = {
@@ -40,12 +40,14 @@ HEADERS = {
 
 
 def _get_ecos_api_key() -> tuple[str, str]:
-    """Secrets(`st.secrets["ECOS_API_KEY"]`)에서 한국은행 API 키를 우선 조회"""
+    """Secrets(`st.secrets["ECOS_API_KEY"]`)에서 한국은행 API 키 조회"""
     try:
-        if "ECOS_API_KEY" in st.secrets and str(st.secrets["ECOS_API_KEY"]).strip():
-            return str(st.secrets["ECOS_API_KEY"]).strip(), "Secrets (`ECOS_API_KEY`)"
-    except Exception:
-        pass
+        if "ECOS_API_KEY" in st.secrets:
+            raw = st.secrets["ECOS_API_KEY"]
+            if raw is not None and str(raw).strip():
+                return str(raw).strip(), "Secrets (`ECOS_API_KEY`)"
+    except Exception as e:
+        return "", f"Secrets 읽기 오류 ({e})"
 
     env_key = os.environ.get("ECOS_API_KEY", "").strip()
     if env_key:
@@ -54,65 +56,101 @@ def _get_ecos_api_key() -> tuple[str, str]:
     return "", "미등록"
 
 
+def _parse_ecos_rows_to_series(rows: list[dict]) -> pd.Series:
+    dates = []
+    vals = []
+    for r in rows:
+        t_str = str(r.get("TIME", "")).strip()
+        v_str = str(r.get("DATA_VALUE", "")).replace(",", "").strip()
+        if len(t_str) == 6 and v_str:
+            try:
+                dt = pd.to_datetime(t_str + "01", format="%Y%m%d") + pd.offsets.MonthEnd(0)
+                vals.append(float(v_str) / 1000.0)  # 십억원 -> 조원
+                dates.append(dt)
+            except ValueError:
+                continue
+    if not dates:
+        return pd.Series(dtype=float)
+    s = pd.Series(vals, index=pd.DatetimeIndex(dates), name="M2_조원")
+    return s[~s.index.duplicated(keep="last")].sort_index()
+
+
 # ==============================================================================
 # 1. M2 (광의통화) 월별 시계열 수집 (단위: 조원)
 # ==============================================================================
-@st.cache_data(ttl=3600, show_spinner=False)
-def _fetch_m2_ecos(api_key: str, start_ym: str, end_ym: str) -> pd.Series:
-    """한국은행 ECOS API로 M2 월별 시계열 조회 -> 단위: 조원"""
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_m2_ecos(api_key: str, start_ym: str, end_ym: str) -> tuple[pd.Series, list[str]]:
+    """한국은행 ECOS API로 M2 월별 시계열 조회 -> (Series, 진단로그)"""
+    logs: list[str] = []
     if not api_key:
-        return pd.Series(dtype=float)
+        return pd.Series(dtype=float), ["ECOS API 키가 비어 있습니다."]
 
-    for stat_code, cycle, item_code in ECOS_M2_CANDIDATES:
-        url = (
-            f"{ECOS_BASE_URL}/{api_key}/json/kr/1/500/"
-            f"{stat_code}/{cycle}/{start_ym}/{end_ym}/{item_code}"
-        )
+    for stat_code, cycle, item1, item2, desc in ECOS_M2_CANDIDATES:
+        if item2:
+            url = (
+                f"{ECOS_BASE_URL}/{api_key}/json/kr/1/1000/"
+                f"{stat_code}/{cycle}/{start_ym}/{end_ym}/{item1}/{item2}"
+            )
+        else:
+            url = (
+                f"{ECOS_BASE_URL}/{api_key}/json/kr/1/1000/"
+                f"{stat_code}/{cycle}/{start_ym}/{end_ym}/{item1}"
+            )
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
+            resp = requests.get(url, headers=HEADERS, timeout=12)
             if resp.status_code != 200:
-                continue
-            data = resp.json()
-            rows = data.get("StatisticSearch", {}).get("row", [])
-            if not rows:
+                logs.append(f"[{desc}] HTTP {resp.status_code}")
                 continue
 
-            dates = []
-            vals = []
-            for r in rows:
-                t_str = str(r.get("TIME", "")).strip()
-                v_str = str(r.get("DATA_VALUE", "")).replace(",", "").strip()
-                if len(t_str) == 6 and v_str:
-                    dt = pd.to_datetime(t_str + "01", format="%Y%m%d") + pd.offsets.MonthEnd(0)
-                    dates.append(dt)
-                    vals.append(float(v_str) / 1000.0)  # 십억원 -> 조원
-            if dates:
-                s = pd.Series(vals, index=pd.DatetimeIndex(dates), name="M2_조원")
-                s = s[~s.index.duplicated(keep="last")].sort_index()
-                if len(s) >= 6:
-                    return s
-        except Exception:
-            continue
-    return pd.Series(dtype=float)
+            try:
+                data = resp.json()
+            except Exception:
+                logs.append(f"[{desc}] JSON 파싱 실패: {resp.text[:120]}")
+                continue
+
+            if "StatisticSearch" in data:
+                rows = data["StatisticSearch"].get("row", [])
+                s = _parse_ecos_rows_to_series(rows)
+                if len(s) >= 2:
+                    return s, [f"[{desc}] {len(s)}개월 조회 성공"]
+                logs.append(f"[{desc}] 데이터 행 부족 ({len(rows)}행)")
+            elif "RESULT" in data:
+                res = data["RESULT"]
+                code = res.get("CODE", "")
+                msg = res.get("MESSAGE", "")
+                logs.append(f"[{desc}] ECOS 응답 ({code}): {msg}")
+            else:
+                logs.append(f"[{desc}] 알 수 없는 응답 구조: {str(data)[:120]}")
+        except Exception as e:
+            logs.append(f"[{desc}] 요청 예외: {e}")
+
+    return pd.Series(dtype=float), logs
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def _fetch_m2_fred(start_date: str, end_date: str) -> pd.Series:
-    """FRED 공개 CSV에서 한국 M2 월별 시계열 조회 -> 단위: 조원"""
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_m2_fred(start_date: str, end_date: str) -> tuple[pd.Series, list[str]]:
+    """FRED 공개 CSV에서 한국 M2 월별 시계열 조회 -> (Series, 진단로그)"""
+    logs: list[str] = []
     for sid in FRED_KR_M2_SERIES:
-        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}&cosd={start_date}&coed={end_date}"
+        url = (
+            f"https://fred.stlouisfed.org/graph/fredgraph.csv"
+            f"?id={sid}&cosd={start_date}&coed={end_date}"
+        )
         try:
             resp = requests.get(url, headers=HEADERS, timeout=12)
             if resp.status_code != 200 or not resp.text.strip():
+                logs.append(f"[FRED {sid}] HTTP {resp.status_code}")
                 continue
             df = pd.read_csv(BytesIO(resp.content))
             if df.shape[1] < 2:
+                logs.append(f"[FRED {sid}] 컬럼 부족")
                 continue
             d_col, v_col = df.columns[0], df.columns[1]
             df[d_col] = pd.to_datetime(df[d_col], errors="coerce") + pd.offsets.MonthEnd(0)
             df[v_col] = pd.to_numeric(df[v_col], errors="coerce")
             df = df.dropna(subset=[d_col, v_col])
             if df.empty:
+                logs.append(f"[FRED {sid}] 유효 숫자 데이터 없음")
                 continue
 
             vals = df[v_col].astype(float)
@@ -128,35 +166,44 @@ def _fetch_m2_fred(start_date: str, end_date: str) -> pd.Series:
 
             s = pd.Series(vals.values, index=pd.DatetimeIndex(df[d_col]), name="M2_조원")
             s = s[~s.index.duplicated(keep="last")].sort_index()
-            if len(s) >= 6:
-                return s
-        except Exception:
-            continue
-    return pd.Series(dtype=float)
+            if len(s) >= 2:
+                return s, [f"[FRED {sid}] {len(s)}개월 조회 성공"]
+            logs.append(f"[FRED {sid}] 데이터 부족 ({len(s)}개월)")
+        except Exception as e:
+            logs.append(f"[FRED {sid}] 예외: {e}")
+
+    return pd.Series(dtype=float), logs
 
 
-def _get_m2_series(start_dt: pd.Timestamp, end_dt: pd.Timestamp) -> tuple[pd.Series, str]:
+def _get_m2_series(
+    start_dt: pd.Timestamp, end_dt: pd.Timestamp
+) -> tuple[pd.Series, str, list[str]]:
     api_key, key_source = _get_ecos_api_key()
     start_ym = start_dt.strftime("%Y%m")
     end_ym = end_dt.strftime("%Y%m")
+    all_logs: list[str] = [f"키 소스: {key_source} (길이: {len(api_key)}자)"]
+
     if api_key:
-        s_ecos = _fetch_m2_ecos(api_key, start_ym, end_ym)
+        s_ecos, ecos_logs = _fetch_m2_ecos(api_key, start_ym, end_ym)
+        all_logs.extend(ecos_logs)
         if not s_ecos.empty:
-            return s_ecos, f"한국은행 ECOS API ({key_source})"
+            return s_ecos, f"한국은행 ECOS API ({key_source})", all_logs
 
-    s_fred = _fetch_m2_fred(start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d"))
+    s_fred, fred_logs = _fetch_m2_fred(start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d"))
+    all_logs.extend(fred_logs)
     if not s_fred.empty:
-        return s_fred, f"FRED 한국 M2 ({key_source} 폴백)"
+        return s_fred, "FRED 한국 M2 (ECOS 폴백)", all_logs
 
-    return pd.Series(dtype=float), f"조회 실패 ({key_source})"
+    return pd.Series(dtype=float), "조회 실패", all_logs
 
 
 # ==============================================================================
 # 2. KOSPI 시가총액 월별 시계열 수집 (단위: 조원)
 # ==============================================================================
-@st.cache_data(ttl=3600, show_spinner=False)
-def _fetch_kospi_index_monthly(start_str: str, end_str: str) -> pd.Series:
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_kospi_index_monthly(start_str: str, end_str: str) -> tuple[pd.Series, list[str]]:
     """FinanceDataReader -> yfinance 순으로 KOSPI 월말 지수 조회"""
+    logs: list[str] = []
     try:
         import FinanceDataReader as fdr
 
@@ -165,10 +212,11 @@ def _fetch_kospi_index_monthly(start_str: str, end_str: str) -> pd.Series:
             df.index = pd.to_datetime(df.index)
             s = pd.to_numeric(df["Close"], errors="coerce").dropna()
             s_m = s.resample("ME").last().dropna()
-            if len(s_m) >= 6:
-                return s_m
-    except Exception:
-        pass
+            if len(s_m) >= 2:
+                return s_m, [f"[FDR KS11] {len(s_m)}개월 조회 성공"]
+        logs.append("[FDR KS11] 데이터 비어 있음")
+    except Exception as e:
+        logs.append(f"[FDR KS11] 예외: {e}")
 
     try:
         yf_df = yf.download("^KS11", start=start_str, end=end_str, auto_adjust=True, progress=False)
@@ -178,17 +226,17 @@ def _fetch_kospi_index_monthly(start_str: str, end_str: str) -> pd.Series:
             yf_df.index = pd.to_datetime(yf_df.index)
             s = pd.to_numeric(yf_df["Close"], errors="coerce").dropna()
             s_m = s.resample("ME").last().dropna()
-            if len(s_m) >= 6:
-                return s_m
-    except Exception:
-        pass
+            if len(s_m) >= 2:
+                return s_m, [f"[yfinance ^KS11] {len(s_m)}개월 조회 성공"]
+        logs.append("[yfinance ^KS11] 데이터 비어 있음")
+    except Exception as e:
+        logs.append(f"[yfinance ^KS11] 예외: {e}")
 
-    return pd.Series(dtype=float)
+    return pd.Series(dtype=float), logs
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_kospi_mcap_anchor_krx() -> tuple[float, float] | None:
-    """최근 기준 KOSPI 전체 시가총액(조원)과 지수(pt) 비율(pt당 조원) 산출 시도"""
     try:
         from pykrx import stock
 
@@ -211,32 +259,32 @@ def _get_kospi_mcap_series(
     start_dt: pd.Timestamp,
     end_dt: pd.Timestamp,
     mcap_per_pt_override: float | None = None,
-) -> tuple[pd.Series, pd.Series, str]:
+) -> tuple[pd.Series, pd.Series, str, list[str]]:
     start_str = start_dt.strftime("%Y-%m-%d")
     end_str = (end_dt + timedelta(days=7)).strftime("%Y-%m-%d")
-    idx_m = _fetch_kospi_index_monthly(start_str, end_str)
+    idx_m, idx_logs = _fetch_kospi_index_monthly(start_str, end_str)
     if idx_m.empty:
-        return pd.Series(dtype=float), pd.Series(dtype=float), "KOSPI 지수 조회 실패"
+        return pd.Series(dtype=float), pd.Series(dtype=float), "KOSPI 지수 조회 실패", idx_logs
 
     if mcap_per_pt_override and mcap_per_pt_override > 0:
         ratio = mcap_per_pt_override
-        src_desc = f"KOSPI 지수 × 사용자 지정 환산계수 ({ratio:.3f}조원/pt)"
+        src_desc = f"KOSPI 지수 × 사용자 환산계수 ({ratio:.3f}조원/pt)"
     else:
         anchor = _fetch_kospi_mcap_anchor_krx()
         if anchor is not None:
             mcap_tril, idx_pt = anchor
             ratio = mcap_tril / idx_pt
-            src_desc = f"KOSPI 지수 × KRX 최근 시총 앵커 ({ratio:.3f}조원/pt)"
+            src_desc = f"KOSPI 지수 × KRX 시총 앵커 ({ratio:.3f}조원/pt)"
         else:
             ratio = 0.85
             src_desc = "KOSPI 지수 × 기본 환산계수 (0.850조원/pt)"
 
     mcap_m = (idx_m * ratio).rename("KOSPI_시가총액_조원")
-    return mcap_m, idx_m.rename("KOSPI_지수"), src_desc
+    return mcap_m, idx_m.rename("KOSPI_지수"), src_desc, idx_logs
 
 
 # ==============================================================================
-# 3. Plotly 차트 생성 (평균선 점선 + ±1σ 밴드 + 시가총액/M2 보조 차트)
+# 3. Plotly 차트 생성 (평균선 점선)
 # ==============================================================================
 def _build_mcap_m2_chart(
     df: pd.DataFrame,
@@ -260,10 +308,7 @@ def _build_mcap_m2_chart(
             mode="lines",
             name="KOSPI 시가총액 / M2 (%)",
             line=dict(color="#38bdf8", width=2.5),
-            hovertemplate=(
-                "기준월: %{x|%Y-%m}<br>"
-                "시총 / M2: <b>%{y:.2f}%</b><extra></extra>"
-            ),
+            hovertemplate="기준월: %{x|%Y-%m}<br>시총 / M2: <b>%{y:.2f}%</b><extra></extra>",
         ),
         row=1,
         col=1,
@@ -405,14 +450,13 @@ def render():
         st.markdown("## 🏛️ 시장분석(중장기) — KOSPI 시가총액 / M2 비율")
         st.caption(
             f"시가총액을 광의통화(M2)로 나눈 중장기 유동성 대비 증시 밸류에이션 지표입니다. "
-            f"(기본 조회 기간: 10년 | ECOS 키 상태: **{key_source}**)"
+            f"(기본 조회 기간: 10년 | 키 상태: **{key_source}**)"
         )
     with col_ref:
         if st.button("🔄 데이터 새로고침", key="mma_refresh_btn", use_container_width=True):
             st.cache_data.clear()
             st.rerun()
 
-    # 간편 기간 버튼
     q_cols = st.columns([1.1, 1.1, 1.1, 1.8, 4.9])
     with q_cols[0]:
         if st.button("최근 5년", use_container_width=True, key="mma_q5"):
@@ -435,7 +479,6 @@ def render():
             st.session_state["mma_end_date"] = datetime(2025, 12, 31).date()
             st.rerun()
 
-    # 기간 직접 입력 + 옵션
     c_in1, c_in2, c_in3 = st.columns([2.5, 2.5, 5.0])
     with c_in1:
         start_date = st.date_input(
@@ -468,14 +511,18 @@ def render():
     end_ts = pd.Timestamp(end_date)
 
     with st.spinner("KOSPI 시가총액 및 M2 통화량 데이터를 불러오는 중입니다..."):
-        m2_s, m2_src = _get_m2_series(start_ts, end_ts)
-        mcap_s, idx_s, mcap_src = _get_kospi_mcap_series(start_ts, end_ts)
+        m2_s, m2_src, m2_logs = _get_m2_series(start_ts, end_ts)
+        mcap_s, idx_s, mcap_src, mcap_logs = _get_kospi_mcap_series(start_ts, end_ts)
 
     if m2_s.empty or mcap_s.empty:
-        st.error(
-            f"데이터 조회에 실패했습니다. (M2: {m2_src} / KOSPI: {mcap_src})\n\n"
-            "Secrets에 `ECOS_API_KEY = \"V2U\"`가 정상 등록되었는지 또는 네트워크 연결을 확인해 주세요."
-        )
+        st.error(f"데이터 조회에 실패했습니다. (M2: {m2_src} / KOSPI: {mcap_src})")
+        with st.expander("🔍 상세 진단 로그 보기", expanded=True):
+            st.markdown("**[M2 조회 로그]**")
+            for line in m2_logs:
+                st.code(line, language="text")
+            st.markdown("**[KOSPI 조회 로그]**")
+            for line in mcap_logs:
+                st.code(line, language="text")
         return
 
     combined = pd.DataFrame({
