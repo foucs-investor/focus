@@ -25,13 +25,9 @@ except Exception:
     HAS_YFINANCE = False
 
 MENU_NAME = "시장분석"
-DEFAULT_KOFIA_API_KEY = "8e6163d2e4f4de6c5a77fd7cd7540b9a81b425621b2ba8808b97e9570242fb73"
-DEFAULT_ECOS_API_KEY = "V2U5JDCVDL40A0G5DSC3"
 DEFAULT_ECOS_NSI_STAT_CD = "AUTO"
 DEFAULT_ECOS_NSI_ITEM_CD = "A001"
 FALLBACK_ECOS_NSI_CODES = ["523Y001", "522Y001", "521Y001", "524Y001", "525Y001", "901Y009"]
-DEFAULT_NAVER_CLIENT_ID = "b0IWGOne3WaxxRJD4tV_"
-DEFAULT_NAVER_CLIENT_SECRET = "YOyQkfImmL"
 NAVER_DATALAB_SEARCH_URL = "https://openapi.naver.com/v1/datalab/search"
 
 DEFAULT_WEIGHTS = {
@@ -57,56 +53,33 @@ KOFIA_CREDIT_URL = f"{KOFIA_BASE_URL}/getGrantingOfCreditBalanceInfo"
 KOFIA_CAPITAL_URL = f"{KOFIA_BASE_URL}/getSecuritiesMarketTotalCapitalInfo"
 
 
+def _get_secret_value(key: str) -> str:
+    """App settings -> Secrets(st.secrets) 우선 조회, 없으면 환경변수 폴백"""
+    try:
+        if key in st.secrets and st.secrets[key] is not None:
+            val = str(st.secrets[key]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return os.getenv(key, "").strip()
+
+
 def _get_data_go_kr_key(override_key: str = "") -> str:
     if override_key and override_key.strip():
         return override_key.strip()
-    try:
-        if "DATA_GO_KR_API_KEY" in st.secrets and str(st.secrets["DATA_GO_KR_API_KEY"]).strip():
-            return str(st.secrets["DATA_GO_KR_API_KEY"]).strip()
-    except Exception:
-        pass
-    env_key = os.getenv("DATA_GO_KR_API_KEY", "").strip()
-    return env_key if env_key else DEFAULT_KOFIA_API_KEY
+    return _get_secret_value("DATA_GO_KR_API_KEY")
 
 
 def _get_ecos_api_key(override_key: str = "") -> str:
     if override_key and override_key.strip():
         return override_key.strip()
-    try:
-        if "BOK_ECOS_API_KEY" in st.secrets and str(st.secrets["BOK_ECOS_API_KEY"]).strip():
-            return str(st.secrets["BOK_ECOS_API_KEY"]).strip()
-    except Exception:
-        pass
-    env_key = os.getenv("BOK_ECOS_API_KEY", "").strip()
-    return env_key if env_key else DEFAULT_ECOS_API_KEY
+    return _get_secret_value("BOK_ECOS_API_KEY")
 
 
 def _get_naver_datalab_credentials(override_id: str = "", override_secret: str = "") -> tuple[str, str]:
-    client_id = (override_id or "").strip()
-    client_secret = (override_secret or "").strip()
-
-    if not client_id:
-        try:
-            if "NAVER_CLIENT_ID" in st.secrets and str(st.secrets["NAVER_CLIENT_ID"]).strip():
-                client_id = str(st.secrets["NAVER_CLIENT_ID"]).strip()
-        except Exception:
-            pass
-    if not client_id:
-        client_id = os.getenv("NAVER_CLIENT_ID", "").strip()
-    if not client_id:
-        client_id = DEFAULT_NAVER_CLIENT_ID
-
-    if not client_secret:
-        try:
-            if "NAVER_CLIENT_SECRET" in st.secrets and str(st.secrets["NAVER_CLIENT_SECRET"]).strip():
-                client_secret = str(st.secrets["NAVER_CLIENT_SECRET"]).strip()
-        except Exception:
-            pass
-    if not client_secret:
-        client_secret = os.getenv("NAVER_CLIENT_SECRET", "").strip()
-    if not client_secret:
-        client_secret = DEFAULT_NAVER_CLIENT_SECRET
-
+    client_id = (override_id or "").strip() or _get_secret_value("NAVER_CLIENT_ID")
+    client_secret = (override_secret or "").strip() or _get_secret_value("NAVER_CLIENT_SECRET")
     return client_id, client_secret
 
 
@@ -692,16 +665,22 @@ def _fetch_index_from_yfinance(start_dt: datetime, end_dt: datetime) -> pd.DataF
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
 def fetch_market_bottom_data(
     years: int = 5,
-    api_key: str = DEFAULT_KOFIA_API_KEY,
-    ecos_key: str = DEFAULT_ECOS_API_KEY,
+    api_key: str = "",
+    ecos_key: str = "",
     ecos_stat_cd: str = DEFAULT_ECOS_NSI_STAT_CD,
     ecos_item_cd: str = DEFAULT_ECOS_NSI_ITEM_CD,
-    naver_client_id: str = DEFAULT_NAVER_CLIENT_ID,
-    naver_client_secret: str = DEFAULT_NAVER_CLIENT_SECRET,
+    naver_client_id: str = "",
+    naver_client_secret: str = "",
     search_keyword: str = "주식",
     refresh_nonce: int = 0,
 ) -> tuple[pd.DataFrame, str]:
     _ = refresh_nonce
+    resolved_api_key = _get_data_go_kr_key(api_key)
+    resolved_ecos_key = _get_ecos_api_key(ecos_key)
+    resolved_naver_id, resolved_naver_secret = _get_naver_datalab_credentials(
+        naver_client_id, naver_client_secret
+    )
+
     end_dt = datetime.today()
     start_dt = end_dt - timedelta(days=365 * (years + 1))
     start_str = start_dt.strftime("%Y%m%d")
@@ -740,7 +719,9 @@ def fetch_market_bottom_data(
     df["RVOL_20"] = df["RET"].rolling(20).std() * np.sqrt(252) * 100
     df["TV_MA20"] = df["KOSPI_TV"].rolling(20, min_periods=5).mean()
 
-    df_kofia, kofia_status = _fetch_kofia_deposit_and_credit(start_str, end_str, api_key, refresh_nonce=refresh_nonce)
+    df_kofia, kofia_status = _fetch_kofia_deposit_and_credit(
+        start_str, end_str, resolved_api_key, refresh_nonce=refresh_nonce
+    )
     if not df_kofia.empty:
         df = df.join(df_kofia, how="left")
         sources.append(f"금투협 API({kofia_status})")
@@ -778,7 +759,7 @@ def fetch_market_bottom_data(
     df_nsi, nsi_status = _fetch_nsi_from_ecos(
         start_str,
         end_str,
-        ecos_key,
+        resolved_ecos_key,
         stat_cd=ecos_stat_cd,
         item_cd=ecos_item_cd,
         refresh_nonce=refresh_nonce,
@@ -794,8 +775,8 @@ def fetch_market_bottom_data(
     df_search, search_status = _fetch_stock_search_trend_from_datalab(
         start_dt,
         end_dt,
-        naver_client_id,
-        naver_client_secret,
+        resolved_naver_id,
+        resolved_naver_secret,
         keyword=search_keyword,
         refresh_nonce=refresh_nonce,
     )
@@ -968,11 +949,6 @@ def _detect_recent_ma_breakouts(
     vol_avg_window: int = 20,
     vol_mult_min: float = 2.0,
 ) -> list[dict]:
-    """
-    13_rs.py 스타일 최근 돌파 탐지:
-    직전 봉 종가가 이평선 아래(<)였다가 현재 봉 종가가 이평선 위로(>=) 상향 돌파하며,
-    직전 N일(기본 20일) 평균 거래량/거래대금 대비 배수를 산출(기본 2.0배 이상 강조).
-    """
     valid = price_full.notna() & ma_full.notna()
     if valid.sum() < 2:
         return []
@@ -1038,14 +1014,12 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
         vol_label = f"거래대금 (조원, {target_idx})"
     vol_plot = vol_full.reindex(plot_df.index)
 
-    # 최근 돌파 탐지 (50일선 / 200일선 상향 돌파 + 직전 20일 평균 대비 거래량/거래대금 배수)
     breakouts_50 = _detect_recent_ma_breakouts(idx_full, ma50_full, vol_full, plot_df.index, vol_avg_window=20, vol_mult_min=2.0)
     breakouts_200 = _detect_recent_ma_breakouts(idx_full, ma200_full, vol_full, plot_df.index, vol_avg_window=20, vol_mult_min=2.0)
 
     latest_50 = breakouts_50[-1] if breakouts_50 else None
     latest_200 = breakouts_200[-1] if breakouts_200 else None
 
-    # 상단 돌파 배지 요약
     b1, b2 = st.columns(2)
     with b1:
         if latest_50:
@@ -1081,42 +1055,19 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
         ),
     )
 
-    # 기본축(row=1, secondary_y=False): 지수 및 50일·200일 이동평균선(실선)
     fig_cmp.add_trace(
-        go.Scatter(
-            x=plot_df.index,
-            y=idx_plot,
-            name=f"{target_idx} 지수",
-            line=dict(color="#38bdf8", width=2.2, dash="solid"),
-        ),
-        row=1,
-        col=1,
-        secondary_y=False,
+        go.Scatter(x=plot_df.index, y=idx_plot, name=f"{target_idx} 지수", line=dict(color="#38bdf8", width=2.2, dash="solid")),
+        row=1, col=1, secondary_y=False,
     )
     fig_cmp.add_trace(
-        go.Scatter(
-            x=plot_df.index,
-            y=ma50_plot,
-            name=f"{target_idx} 50일선",
-            line=dict(color="#facc15", width=1.6, dash="solid"),
-        ),
-        row=1,
-        col=1,
-        secondary_y=False,
+        go.Scatter(x=plot_df.index, y=ma50_plot, name=f"{target_idx} 50일선", line=dict(color="#facc15", width=1.6, dash="solid")),
+        row=1, col=1, secondary_y=False,
     )
     fig_cmp.add_trace(
-        go.Scatter(
-            x=plot_df.index,
-            y=ma200_plot,
-            name=f"{target_idx} 200일선",
-            line=dict(color="#c084fc", width=1.7, dash="solid"),
-        ),
-        row=1,
-        col=1,
-        secondary_y=False,
+        go.Scatter(x=plot_df.index, y=ma200_plot, name=f"{target_idx} 200일선", line=dict(color="#c084fc", width=1.7, dash="solid")),
+        row=1, col=1, secondary_y=False,
     )
 
-    # 최근 돌파 삼각형 마커(▲) 및 수직 점선 가이드
     if breakouts_50:
         fig_cmp.add_trace(
             go.Scatter(
@@ -1127,15 +1078,12 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
                 marker=dict(color="#facc15", size=9, symbol="triangle-up", line=dict(color="#111827", width=1)),
                 text=[
                     f"50일선 돌파 ({ev['date'].strftime('%Y-%m-%d')}) | 거래배수: {ev['vol_ratio']:.2f}배"
-                    if pd.notna(ev["vol_ratio"])
-                    else f"50일선 돌파 ({ev['date'].strftime('%Y-%m-%d')})"
+                    if pd.notna(ev["vol_ratio"]) else f"50일선 돌파 ({ev['date'].strftime('%Y-%m-%d')})"
                     for ev in breakouts_50
                 ],
                 hoverinfo="text+y",
             ),
-            row=1,
-            col=1,
-            secondary_y=False,
+            row=1, col=1, secondary_y=False,
         )
         for ev in breakouts_50[-3:]:
             fig_cmp.add_vline(x=ev["date"], line_dash="dot", line_color="rgba(250, 204, 21, 0.45)", line_width=1)
@@ -1150,46 +1098,25 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
                 marker=dict(color="#22c55e", size=11, symbol="triangle-up", line=dict(color="#111827", width=1)),
                 text=[
                     f"200일선 돌파 ({ev['date'].strftime('%Y-%m-%d')}) | 거래배수: {ev['vol_ratio']:.2f}배"
-                    if pd.notna(ev["vol_ratio"])
-                    else f"200일선 돌파 ({ev['date'].strftime('%Y-%m-%d')})"
+                    if pd.notna(ev["vol_ratio"]) else f"200일선 돌파 ({ev['date'].strftime('%Y-%m-%d')})"
                     for ev in breakouts_200
                 ],
                 hoverinfo="text+y",
             ),
-            row=1,
-            col=1,
-            secondary_y=False,
+            row=1, col=1, secondary_y=False,
         )
         for ev in breakouts_200[-3:]:
             fig_cmp.add_vline(x=ev["date"], line_dash="dot", line_color="rgba(34, 197, 94, 0.55)", line_width=1.2)
 
-    # 보조축(row=1, secondary_y=True): 통합저점 지수 (역축: 0~100점 반전)
     fig_cmp.add_trace(
-        go.Scatter(
-            x=plot_df.index,
-            y=bottom_plot,
-            name="통합저점 지수 (보조축·역축)",
-            line=dict(color="#f97316", width=1.9, dash="solid"),
-        ),
-        row=1,
-        col=1,
-        secondary_y=True,
+        go.Scatter(x=plot_df.index, y=bottom_plot, name="통합저점 지수 (보조축·역축)", line=dict(color="#f97316", width=1.9, dash="solid")),
+        row=1, col=1, secondary_y=True,
     )
 
-    # 하단 패널(row=2): 거래대금/거래량
     if vol_plot.notna().any():
         vol_tril = vol_plot / 1e12
         bar_colors = np.where(idx_plot.diff().fillna(0) >= 0, "rgba(239, 68, 68, 0.65)", "rgba(59, 130, 246, 0.65)")
-        fig_cmp.add_trace(
-            go.Bar(
-                x=plot_df.index,
-                y=vol_tril,
-                name="거래대금 (조원)",
-                marker=dict(color=bar_colors),
-            ),
-            row=2,
-            col=1,
-        )
+        fig_cmp.add_trace(go.Bar(x=plot_df.index, y=vol_tril, name="거래대금 (조원)", marker=dict(color=bar_colors)), row=2, col=1)
 
     fig_cmp.update_layout(
         height=680,
@@ -1199,19 +1126,10 @@ def _render_bottom_vs_index_tab(full_df: pd.DataFrame, plot_df: pd.DataFrame, de
         margin=dict(l=20, r=20, t=55, b=20),
     )
     fig_cmp.update_yaxes(title_text=f"{target_idx} 지수 (pt)", row=1, col=1, secondary_y=False)
-    fig_cmp.update_yaxes(
-        title_text="통합저점 지수 (역축, 0~100점)",
-        range=[105, 0],
-        autorange="reversed",
-        row=1,
-        col=1,
-        secondary_y=True,
-        showgrid=False,
-    )
+    fig_cmp.update_yaxes(title_text="통합저점 지수 (역축, 0~100점)", range=[105, 0], autorange="reversed", row=1, col=1, secondary_y=True, showgrid=False)
     fig_cmp.update_yaxes(title_text="거래대금 (조원)", row=2, col=1)
     st.plotly_chart(fig_cmp, use_container_width=True)
 
-    # 최근 돌파 이력 표 (최신순)
     st.markdown("#### 🔎 최근 이평선 상향 돌파 이력 (20일 평균 대비 거래량/대금 배수)")
     combined_rows = []
     for ma_name, ev_list in [(f"{target_idx} 50일선", breakouts_50), (f"{target_idx} 200일선", breakouts_200)]:
@@ -1252,11 +1170,28 @@ def render():
         "네이버 데이터랩 '주식' 검색량을 결합해 시장의 저점 및 신용 과열 구간을 진단합니다."
     )
 
-    default_kofia_key = _get_data_go_kr_key()
-    default_ecos_key = _get_ecos_api_key()
-    default_naver_id, default_naver_secret = _get_naver_datalab_credentials()
+    secret_kofia_key = _get_data_go_kr_key()
+    secret_ecos_key = _get_ecos_api_key()
+    secret_naver_id, secret_naver_secret = _get_naver_datalab_credentials()
 
-    with st.expander("⚙️ 분석 기간, 기준선 및 API 키 설정", expanded=False):
+    missing_keys = [
+        name
+        for name, val in [
+            ("DATA_GO_KR_API_KEY", secret_kofia_key),
+            ("BOK_ECOS_API_KEY", secret_ecos_key),
+            ("NAVER_CLIENT_ID", secret_naver_id),
+            ("NAVER_CLIENT_SECRET", secret_naver_secret),
+        ]
+        if not val
+    ]
+    if missing_keys:
+        st.info(
+            "App settings → Secrets에서 미등록된 키: "
+            + ", ".join(f"`{k}`" for k in missing_keys)
+            + " (해당 API는 폴백 또는 미조회 상태로 동작합니다.)"
+        )
+
+    with st.expander("⚙️ 분석 기간, 기준선 및 API 키 설정 (Secrets 우선)", expanded=False):
         col1, col2, col3, col4 = st.columns(4)
         with col1:
             target_market = st.selectbox("비교 기준 지수", ["KOSPI", "KOSDAQ"], index=0)
@@ -1269,9 +1204,19 @@ def render():
 
         k1, k2, k3, k4 = st.columns(4)
         with k1:
-            api_key_input = st.text_input("공공데이터포털 서비스 키 (금투협)", value=default_kofia_key, type="password")
+            api_key_input = st.text_input(
+                "공공데이터포털 서비스 키 (임시 오버라이드)",
+                value="",
+                placeholder="Secrets: DATA_GO_KR_API_KEY",
+                type="password",
+            )
         with k2:
-            ecos_key_input = st.text_input("한국은행 ECOS 인증키", value=default_ecos_key, type="password")
+            ecos_key_input = st.text_input(
+                "한국은행 ECOS 인증키 (임시 오버라이드)",
+                value="",
+                placeholder="Secrets: BOK_ECOS_API_KEY",
+                type="password",
+            )
         with k3:
             ecos_stat_input = st.text_input("ECOS 뉴스심리지수 통계표 코드 (AUTO=자동탐색)", value=DEFAULT_ECOS_NSI_STAT_CD)
         with k4:
@@ -1279,9 +1224,19 @@ def render():
 
         n1, n2, n3 = st.columns(3)
         with n1:
-            naver_id_input = st.text_input("네이버 데이터랩 Client ID", value=default_naver_id, type="password")
+            naver_id_input = st.text_input(
+                "네이버 데이터랩 Client ID (임시 오버라이드)",
+                value="",
+                placeholder="Secrets: NAVER_CLIENT_ID",
+                type="password",
+            )
         with n2:
-            naver_secret_input = st.text_input("네이버 데이터랩 Client Secret", value=default_naver_secret, type="password")
+            naver_secret_input = st.text_input(
+                "네이버 데이터랩 Client Secret (임시 오버라이드)",
+                value="",
+                placeholder="Secrets: NAVER_CLIENT_SECRET",
+                type="password",
+            )
         with n3:
             search_kw_input = st.text_input("데이터랩 검색어 주제어", value="주식")
 
