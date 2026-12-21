@@ -24,10 +24,6 @@ import yfinance as yf
 MENU_NAME = "자료찾기_FROM_NAVER"
 KST = ZoneInfo("Asia/Seoul")
 
-# 기본 API 키 설정 (필요시 UI에서 직접 수정 가능)
-DEFAULT_CLIENT_ID = "b0IWGOne3WaxxRJD4tV_"
-DEFAULT_CLIENT_SECRET = "YOyQkfImmL"
-
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
 
 # 08_company_blogs.py 공유 저장소 설정 (must_read_blogs.json)
@@ -78,6 +74,16 @@ def _get_secret_or_env(key: str, default: str = "") -> str:
         pass
     env_val = str(os.environ.get(key, "")).strip()
     return env_val if env_val else default
+
+
+def _get_naver_credentials(
+    override_id: str = "", override_secret: str = ""
+) -> tuple[str, str]:
+    client_id = (override_id or "").strip() or _get_secret_or_env("NAVER_CLIENT_ID", "")
+    client_secret = (override_secret or "").strip() or _get_secret_or_env(
+        "NAVER_CLIENT_SECRET", ""
+    )
+    return client_id, client_secret
 
 
 def _get_gist_config() -> tuple[str, str, str]:
@@ -639,7 +645,8 @@ def _save_recommended_blogs(
 # 2. 네이버 블로그 검색 함수
 # ==============================================================================
 def search_naver_blog(query, client_id, client_secret, display=100, start=1):
-    if not client_id.strip() or not client_secret.strip():
+    resolved_id, resolved_secret = _get_naver_credentials(client_id, client_secret)
+    if not resolved_id or not resolved_secret:
         return []
 
     enc_text = urllib.parse.quote(query)
@@ -649,8 +656,8 @@ def search_naver_blog(query, client_id, client_secret, display=100, start=1):
     )
 
     request = urllib.request.Request(url)
-    request.add_header("X-Naver-Client-Id", client_id.strip())
-    request.add_header("X-Naver-Client-Secret", client_secret.strip())
+    request.add_header("X-Naver-Client-Id", resolved_id)
+    request.add_header("X-Naver-Client-Secret", resolved_secret)
 
     try:
         response = urllib.request.urlopen(request, timeout=15)
@@ -691,6 +698,7 @@ def fetch_blog_items_across_months(
     최근 2개월에 글이 몰려 1,000건 한도에 걸리는 현상을 줄이기 위해
     전체 최신순 수집과 월별 구간 수집을 함께 수행합니다.
     """
+    resolved_id, resolved_secret = _get_naver_credentials(client_id, client_secret)
     collected: list[dict] = []
     seen_keys: set[str] = set()
 
@@ -712,7 +720,7 @@ def fetch_blog_items_across_months(
             f"전체 최신순 데이터 수집 중... ({start}~{start + page_display - 1}건)"
         )
         items = search_naver_blog(
-            query, client_id, client_secret, display=page_display, start=start
+            query, resolved_id, resolved_secret, display=page_display, start=start
         )
         if not items:
             break
@@ -734,8 +742,8 @@ def fetch_blog_items_across_months(
             page_display = min(100, per_month_max - start + 1)
             items = search_naver_blog(
                 month_query,
-                client_id,
-                client_secret,
+                resolved_id,
+                resolved_secret,
                 display=page_display,
                 start=start,
             )
@@ -1806,7 +1814,6 @@ def _render_bottom_tabs(search_state: dict) -> None:
     all_records, source_list = _fetch_all_recommended_sources(force_refresh=False)
     all_df = _format_links_dataframe(all_records, sort_company_asc=True)
 
-    # 첫 번째 탭: 현재 검색중인 기업들 중 저장된 내용
     with tab1:
         st.caption(
             f"대상 기업: `{', '.join(active_companies) if active_companies else '-'}` · "
@@ -1844,32 +1851,23 @@ def _render_bottom_tabs(search_state: dict) -> None:
                     f"현재 검색 중인 기업({', '.join(active_companies)})에 해당하는 저장 항목이 없습니다."
                 )
             else:
-                st.success(
-                    f"총 **{len(matched_df)}건**의 저장 항목을 찾았습니다."
-                )
+                st.success(f"총 **{len(matched_df)}건**의 저장 항목을 찾았습니다.")
                 st.dataframe(
                     matched_df,
                     use_container_width=True,
                     hide_index=True,
                     column_config={
-                        "기업명": st.column_config.TextColumn(
-                            "기업명", width="medium"
-                        ),
+                        "기업명": st.column_config.TextColumn("기업명", width="medium"),
                         "제목": st.column_config.TextColumn("제목", width="large"),
                         "블로그링크": st.column_config.LinkColumn(
                             "블로그링크", display_text="링크 이동"
                         ),
                         "메모": st.column_config.TextColumn("메모", width="medium"),
-                        "등록일시": st.column_config.TextColumn(
-                            "등록일시", width="medium"
-                        ),
-                        "저장소": st.column_config.TextColumn(
-                            "저장소", width="medium"
-                        ),
+                        "등록일시": st.column_config.TextColumn("등록일시", width="medium"),
+                        "저장소": st.column_config.TextColumn("저장소", width="medium"),
                     },
                 )
 
-    # 두 번째 탭: 추천링크 전체 (기업명 기준 오름차순 정렬)
     with tab2:
         st.caption("저장된 추천링크 전체 목록입니다. (기업명 기준 오름차순 정렬)")
         if all_df.empty:
@@ -1889,12 +1887,8 @@ def _render_bottom_tabs(search_state: dict) -> None:
                         "블로그링크", display_text="링크 이동"
                     ),
                     "메모": st.column_config.TextColumn("메모", width="medium"),
-                    "등록일시": st.column_config.TextColumn(
-                        "등록일시", width="medium"
-                    ),
-                    "저장소": st.column_config.TextColumn(
-                        "저장소", width="medium"
-                    ),
+                    "등록일시": st.column_config.TextColumn("등록일시", width="medium"),
+                    "저장소": st.column_config.TextColumn("저장소", width="medium"),
                 },
             )
 
@@ -2057,7 +2051,6 @@ def _render_search_results_section(search_state: dict) -> None:
 
         st.plotly_chart(fig, use_container_width=True)
 
-    # 현재 결과 아래 탭 영역 렌더링
     _render_bottom_tabs(search_state)
 
 
@@ -2071,16 +2064,41 @@ def render():
         "**최근 1년 주가 차트(주가·이평선·주가 단계·돌파)·거래량(4주 평균 배수)·Mansfield RS·블로그 검색량**을 함께 비교합니다."
     )
 
-    with st.expander("🔑 네이버 API 키 설정", expanded=False):
+    secret_client_id, secret_client_secret = _get_naver_credentials()
+    missing_naver = [
+        name
+        for name, val in [
+            ("NAVER_CLIENT_ID", secret_client_id),
+            ("NAVER_CLIENT_SECRET", secret_client_secret),
+        ]
+        if not val
+    ]
+    if missing_naver:
+        st.warning(
+            "App settings → Secrets에서 미등록된 네이버 키: "
+            + ", ".join(f"`{k}`" for k in missing_naver)
+        )
+
+    with st.expander("🔑 네이버 API 키 설정 (Secrets 우선)", expanded=False):
         col_api1, col_api2 = st.columns(2)
         with col_api1:
-            client_id = st.text_input(
-                "Client ID", value=DEFAULT_CLIENT_ID, type="password"
+            client_id_input = st.text_input(
+                "Client ID (임시 오버라이드)",
+                value="",
+                placeholder="Secrets: NAVER_CLIENT_ID",
+                type="password",
             )
         with col_api2:
-            client_secret = st.text_input(
-                "Client Secret", value=DEFAULT_CLIENT_SECRET, type="password"
+            client_secret_input = st.text_input(
+                "Client Secret (임시 오버라이드)",
+                value="",
+                placeholder="Secrets: NAVER_CLIENT_SECRET",
+                type="password",
             )
+
+    client_id, client_secret = _get_naver_credentials(
+        client_id_input, client_secret_input
+    )
 
     st.subheader("📌 검색 옵션")
 
@@ -2186,7 +2204,9 @@ def render():
             return
 
         if not client_id or not client_secret:
-            st.error("⚠️ 네이버 API Client ID와 Client Secret을 입력해 주세요.")
+            st.error(
+                "⚠️ App settings → Secrets에 `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`를 등록하거나 임시 오버라이드에 입력해 주세요."
+            )
             return
 
         now_kst = datetime.now(KST).replace(tzinfo=None)
