@@ -28,6 +28,99 @@ MENU_NAME = "테이프 읽기"
 
 
 # ---------------------------------------------------------
+# 0. KRX 상장 종목 리스트 로드 및 기업명 -> (코드, 시장, 벤치마크) 매핑
+# ---------------------------------------------------------
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_krx_listing() -> pd.DataFrame:
+    """KRX 전체 상장 종목(KOSPI/KOSDAQ) 목록을 캐시하여 로드합니다."""
+    if not HAS_FDR:
+        return pd.DataFrame()
+    try:
+        df = fdr.StockListing("KRX")
+        if df is not None and not df.empty:
+            cols = [c for c in ["Code", "Name", "Market"] if c in df.columns]
+            df = df[cols].copy()
+            df["Code"] = df["Code"].astype(str).str.zfill(6)
+            return df
+    except Exception:
+        pass
+    return pd.DataFrame()
+
+
+def resolve_company_input(user_input: str) -> dict:
+    """
+    기업명(예: 삼성전자, 알테오젠) 또는 6자리 코드/미국 티커를 입력받아
+    종목코드, 표시명, 소속 시장(KOSPI/KOSDAQ/US), 자동 벤치마크를 반환합니다.
+    """
+    query = user_input.strip()
+    if not query:
+        return {"code": "", "name": "", "market": "UNKNOWN", "benchmark": "^KS11", "bench_label": "코스피(^KS11)"}
+
+    krx_df = load_krx_listing()
+
+    if not krx_df.empty:
+        # 1) 6자리 종목코드 직접 입력
+        if query.isdigit():
+            q_code = query.zfill(6)
+            hit = krx_df[krx_df["Code"] == q_code]
+            if not hit.empty:
+                row = hit.iloc[0]
+                market = str(row["Market"]).upper()
+                bench, bench_label = _market_to_benchmark(market)
+                return {
+                    "code": row["Code"],
+                    "name": row["Name"],
+                    "market": market,
+                    "benchmark": bench,
+                    "bench_label": bench_label,
+                }
+
+        # 2) 기업명 정확 일치 우선
+        hit_exact = krx_df[krx_df["Name"].str.lower() == query.lower()]
+        if not hit_exact.empty:
+            row = hit_exact.iloc[0]
+            market = str(row["Market"]).upper()
+            bench, bench_label = _market_to_benchmark(market)
+            return {
+                "code": row["Code"],
+                "name": row["Name"],
+                "market": market,
+                "benchmark": bench,
+                "bench_label": bench_label,
+            }
+
+        # 3) 기업명 부분 일치 (첫 번째 매칭 종목)
+        hit_part = krx_df[krx_df["Name"].str.contains(query, case=False, na=False, regex=False)]
+        if not hit_part.empty:
+            row = hit_part.iloc[0]
+            market = str(row["Market"]).upper()
+            bench, bench_label = _market_to_benchmark(market)
+            return {
+                "code": row["Code"],
+                "name": row["Name"],
+                "market": market,
+                "benchmark": bench,
+                "bench_label": bench_label,
+            }
+
+    # KRX 목록에 없으면 미국 티커로 간주 (S&P 500 기본)
+    return {
+        "code": query.upper(),
+        "name": query.upper(),
+        "market": "US",
+        "benchmark": "^GSPC",
+        "bench_label": "S&P 500(^GSPC)",
+    }
+
+
+def _market_to_benchmark(market: str) -> tuple[str, str]:
+    """소속 시장에 따라 코스피/코스닥 벤치마크를 자동 매핑합니다."""
+    if "KOSDAQ" in market:
+        return "^KQ11", "코스닥(^KQ11)"
+    return "^KS11", "코스피(^KS11)"
+
+
+# ---------------------------------------------------------
 # 1. 데이터 로드 & 주봉 30주선/거래량/RS 지표 계산
 # ---------------------------------------------------------
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -47,16 +140,20 @@ def load_weekly_data(ticker: str, benchmark: str = "^KS11", period_years: int = 
     if ticker.isdigit() and HAS_FDR:
         try:
             df = fdr.DataReader(ticker, start_str)
-            bench_code = "KS11" if benchmark in ("^KS11", "KS11") else "KQ11"
+            bench_code = "KQ11" if benchmark in ("^KQ11", "KQ11") else "KS11"
             bench = fdr.DataReader(bench_code, start_str)
         except Exception:
             df = pd.DataFrame()
 
     if df.empty and HAS_YF:
-        yf_ticker = f"{ticker}.KS" if ticker.isdigit() else ticker
-        df = yf.download(yf_ticker, start=start_str, progress=False, auto_adjust=True)
-        if df.empty and ticker.isdigit():
-            df = yf.download(f"{ticker}.KQ", start=start_str, progress=False, auto_adjust=True)
+        if ticker.isdigit():
+            yf_suffix = ".KQ" if benchmark == "^KQ11" else ".KS"
+            df = yf.download(f"{ticker}{yf_suffix}", start=start_str, progress=False, auto_adjust=True)
+            if df.empty:
+                alt_suffix = ".KS" if yf_suffix == ".KQ" else ".KQ"
+                df = yf.download(f"{ticker}{alt_suffix}", start=start_str, progress=False, auto_adjust=True)
+        else:
+            df = yf.download(ticker, start=start_str, progress=False, auto_adjust=True)
         bench = yf.download(benchmark, start=start_str, progress=False, auto_adjust=True)
 
     if df.empty:
@@ -108,8 +205,6 @@ def load_weekly_data(ticker: str, benchmark: str = "^KS11", period_years: int = 
             return "Stage 2 (상승)"
         elif price_vs_ma < -0.02 and slope < -0.5:
             return "Stage 4 (하락)"
-        elif slope >= -0.5 and row["Close"] >= row["MA30"] * 0.95:
-            return "Stage 1/3 (횡보·전환)"
         return "Stage 1/3 (횡보·전환)"
 
     weekly["Auto_Stage"] = weekly.apply(estimate_stage, axis=1)
@@ -119,16 +214,16 @@ def load_weekly_data(ticker: str, benchmark: str = "^KS11", period_years: int = 
 # ---------------------------------------------------------
 # 2. Plotly 주봉 + 30주선 + 거래량 + RS 차트 생성
 # ---------------------------------------------------------
-def build_tape_chart(df: pd.DataFrame, ticker: str, reveal_mode: bool = False) -> go.Figure:
+def build_tape_chart(df: pd.DataFrame, display_title: str, bench_label: str, reveal_mode: bool = False) -> go.Figure:
     fig = make_subplots(
         rows=3, cols=1,
         shared_xaxes=True,
         vertical_spacing=0.04,
         row_heights=[0.58, 0.22, 0.20],
         subplot_titles=(
-            f"{ticker} 주봉 & 30주 이동평균선 ({'복기 공개' if reveal_mode else '블라인드 훈련 중'})",
+            f"{display_title} 주봉 & 30주 이동평균선 ({'복기 공개' if reveal_mode else '블라인드 훈련 중'})",
             "거래량 (10주 평균 대비 배수)",
-            "상대강도 (RS, 30주 평균=100)",
+            f"상대강도 (RS vs {bench_label}, 30주 평균=100)",
         ),
     )
 
@@ -189,37 +284,54 @@ def build_tape_chart(df: pd.DataFrame, ticker: str, reveal_mode: bool = False) -
 # ---------------------------------------------------------
 def render():
     st.title(f"🎞️ {MENU_NAME} — 와인스타인 4단계 블라인드 훈련")
-    st.caption("우측 미래 차트를 가린 상태에서 주봉 30주선·거래량·RS만으로 단계를 판별하고, 한 주씩 전진하며 테이프를 읽습니다.")
+    st.caption("기업명을 입력하면 소속 시장(코스피/코스닥)을 자동 판별해 벤치마크를 맞춥니다. 우측 미래 차트를 가리고 한 주씩 전진하며 테이프를 읽습니다.")
 
     # 세션 상태 초기화
     if "tr_cursor" not in st.session_state:
         st.session_state.tr_cursor = 60
     if "tr_logs" not in st.session_state:
         st.session_state.tr_logs = []
-    if "tr_loaded_ticker" not in st.session_state:
-        st.session_state.tr_loaded_ticker = ""
+    if "tr_loaded_key" not in st.session_state:
+        st.session_state.tr_loaded_key = ""
 
-    # 상단 컨트롤 바
-    c1, c2, c3, c4 = st.columns([2, 2, 1.5, 1.5])
+    # 상단 컨트롤 바 (기업명 입력 + 자동 벤치마크 표시)
+    c1, c2, c3, c4 = st.columns([2.2, 2.0, 1.3, 1.5])
     with c1:
-        ticker = st.text_input("종목코드 / 티커", value="005930", help="예: 005930(삼성전자), NVDA, AAPL")
+        company_input = st.text_input("기업명 (또는 코드/미국 티커)", value="삼성전자", help="예: 삼성전자, SK하이닉스, 알테오젠, 에코프로, NVDA")
+
+    resolved = resolve_company_input(company_input)
+    ticker = resolved["code"]
+    display_name = resolved["name"]
+    market = resolved["market"]
+    auto_benchmark = resolved["benchmark"]
+    auto_bench_label = resolved["bench_label"]
+
     with c2:
-        benchmark = st.selectbox("벤치마크 지수", ["^KS11", "^KQ11", "^GSPC", "^IXIC"], index=0)
+        st.text_input(
+            "자동 설정된 벤치마크",
+            value=f"{auto_bench_label} ({market})",
+            disabled=True,
+        )
     with c3:
         period_years = st.selectbox("조회 기간(년)", [3, 4, 5], index=1)
     with c4:
         st.write("")
         load_btn = st.button("차트 불러오기", use_container_width=True, type="primary")
 
-    if load_btn or (st.session_state.tr_loaded_ticker != ticker):
-        st.session_state.tr_loaded_ticker = ticker
+    current_key = f"{ticker}_{auto_benchmark}_{period_years}"
+    if load_btn or (st.session_state.tr_loaded_key != current_key):
+        st.session_state.tr_loaded_key = current_key
         st.session_state.tr_cursor = 60
 
-    with st.spinner("주봉 데이터 및 상대강도 계산 중..."):
-        df_all = load_weekly_data(ticker.strip(), benchmark=benchmark, period_years=period_years)
+    if not ticker:
+        st.info("기업명을 입력해 주세요.")
+        return
+
+    with st.spinner(f"{display_name}({ticker}) 주봉 데이터 및 {auto_bench_label} 상대강도 계산 중..."):
+        df_all = load_weekly_data(ticker, benchmark=auto_benchmark, period_years=period_years)
 
     if df_all.empty or len(df_all) < 70:
-        st.warning("데이터가 부족하거나 종목코드를 찾을 수 없습니다. (한국 종목은 6자리 숫자, 미국 종목은 영문 티커)")
+        st.warning(f"'{company_input}'의 데이터를 찾을 수 없거나 기간이 부족합니다. 정확한 기업명(예: 삼성전자, 알테오젠)을 입력해 주세요.")
         return
 
     max_idx = len(df_all) - 1
@@ -238,7 +350,13 @@ def render():
     m5.metric("52주 신고가 대비", f"{last['Near_52W_Pct']:+.1f}%")
 
     # 차트 렌더링
-    fig = build_tape_chart(view_df, ticker, reveal_mode=(st.session_state.tr_cursor == max_idx))
+    title_label = f"{display_name} ({ticker})" if display_name != ticker else ticker
+    fig = build_tape_chart(
+        view_df,
+        display_title=title_label,
+        bench_label=auto_bench_label,
+        reveal_mode=(st.session_state.tr_cursor == max_idx),
+    )
     st.plotly_chart(fig, use_container_width=True)
 
     # 바 리플레이(Bar Replay) 컨트롤 & 단계 태깅
@@ -262,12 +380,12 @@ def render():
         note = st.text_input("짧은 근거 메모", placeholder="예: 거래량 2배 돌파, RS 선행", label_visibility="collapsed")
     with r5:
         if st.button("기록 저장", use_container_width=True):
-            # 4주 후 실제 수익률 계산 (사후 복기용)
             future_idx = min(st.session_state.tr_cursor + 4, max_idx)
             fwd_ret_4w = (df_all.iloc[future_idx]["Close"] / last["Close"] - 1) * 100
             st.session_state.tr_logs.append({
                 "날짜": last["Date"].strftime("%Y-%m-%d"),
-                "종목": ticker,
+                "기업명": display_name,
+                "시장": market,
                 "내 판단": selected_stage,
                 "자동 추정": last["Auto_Stage"],
                 "거래량배수": round(last["Vol_Ratio"], 2),
