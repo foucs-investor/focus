@@ -287,6 +287,49 @@ def _load_saved_blog_links() -> dict[str, list[dict]]:
     return {}
 
 
+def _load_company_blog_links_from_firebase(code: str, name: str) -> list[dict]:
+    """Firebase 노드(navigator_saved_blog_links)에서 해당 기업의 저장된 블로그 링크 목록을 조회"""
+    c_key = str(code or "").strip()
+    n_key = str(name or "").strip()
+    keys_to_check = [k for k in (c_key, n_key) if k]
+    if not keys_to_check:
+        return []
+
+    raw_map: object = {}
+    if is_firebase_configured():
+        raw_map = load_from_firebase(FIREBASE_BLOG_LINKS_PATH, default={})
+    elif BLOG_LINKS_CACHE_FILE.exists():
+        try:
+            raw_map = json.loads(BLOG_LINKS_CACHE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            raw_map = {}
+
+    normalized = _normalize_blog_links_map(raw_map)
+    merged: list[dict] = []
+    seen_u: set[str] = set()
+
+    for k in keys_to_check:
+        for it in normalized.get(k, []):
+            u = str(it.get("url") or "").strip()
+            if u and u not in seen_u:
+                seen_u.add(u)
+                merged.append(it)
+
+    # 기존에 키가 다르게 저장된 항목도 code/name 기준으로 보완
+    for map_k, items in normalized.items():
+        for it in items:
+            it_code = str(it.get("code") or "").strip()
+            it_name = str(it.get("name") or "").strip()
+            if (c_key and it_code == c_key) or (n_key and it_name == n_key):
+                u = str(it.get("url") or "").strip()
+                if u and u not in seen_u:
+                    seen_u.add(u)
+                    merged.append(it)
+
+    merged.sort(key=lambda x: (str(x.get("date") or ""), str(x.get("saved_at") or "")), reverse=True)
+    return merged
+
+
 def _save_blog_links_to_firebase(blog_links_map: dict[str, list[dict]]) -> str:
     _ensure_storage_dir()
     cleaned = _normalize_blog_links_map(blog_links_map)
@@ -3167,3 +3210,27 @@ def render():
                         f"✅ **{sel_name}** 블로그 링크 **{added_cnt}건**을 Firebase(`{FIREBASE_BLOG_LINKS_PATH}`)에 저장했습니다 ({save_msg})."
                     )
                     st.rerun()
+
+                # 선택 블로그 링크 저장 버튼 아래: Firebase에서 불러온 해당 기업 저장 블로그 링크 전체 표
+                saved_comp_blogs = _load_company_blog_links_from_firebase(sel_code, sel_name)
+                st.markdown(f"#### 🗂️ Firebase 저장 블로그 목록 ({sel_name} · {len(saved_comp_blogs)}건)")
+                if not saved_comp_blogs:
+                    st.caption("Firebase에 저장된 블로그 링크가 아직 없습니다.")
+                else:
+                    saved_table_rows = [
+                        {
+                            "날짜": it.get("date", ""),
+                            "제목": it.get("title", ""),
+                            "블로그링크": it.get("url", ""),
+                            "저장일시": it.get("saved_at", ""),
+                        }
+                        for it in saved_comp_blogs
+                    ]
+                    st.dataframe(
+                        pd.DataFrame(saved_table_rows, columns=["날짜", "제목", "블로그링크", "저장일시"]),
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "블로그링크": st.column_config.LinkColumn("블로그링크", display_text="링크 열기"),
+                        },
+                    )
