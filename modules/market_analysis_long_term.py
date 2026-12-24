@@ -67,7 +67,7 @@ def _fetch_index_series_yf(start_str: str, end_str: str, market: str) -> pd.Seri
 
 
 # ==============================================================================
-# 3. 키움증권 MCP / REST API 기반 [0251] 시장별 등락종목수 추이 조회
+# 3. 데이터 정규화 & 키움증권 MCP / REST API 조회 ([0251] 시장별 등락종목수 추이)
 # ==============================================================================
 def _normalize_breadth_df(
     raw_df: pd.DataFrame,
@@ -105,15 +105,27 @@ def _normalize_breadth_df(
         df[col_map["Date"]].astype(str).str.replace(".", "-", regex=False).str.replace("/", "-", regex=False),
         errors="coerce",
     )
-    out["ADV"] = pd.to_numeric(df[col_map["ADV"]].astype(str).str.replace(",", "", regex=False).str.replace("+", "", regex=False), errors="coerce")
-    out["DEC"] = pd.to_numeric(df[col_map["DEC"]].astype(str).str.replace(",", "", regex=False).str.replace("-", "", regex=False), errors="coerce")
+    out["ADV"] = pd.to_numeric(
+        df[col_map["ADV"]].astype(str).str.replace(",", "", regex=False).str.replace("+", "", regex=False),
+        errors="coerce",
+    )
+    out["DEC"] = pd.to_numeric(
+        df[col_map["DEC"]].astype(str).str.replace(",", "", regex=False).str.replace("-", "", regex=False),
+        errors="coerce",
+    )
     if "UNCH" in col_map:
-        out["UNCH"] = pd.to_numeric(df[col_map["UNCH"]].astype(str).str.replace(",", "", regex=False), errors="coerce").fillna(0)
+        out["UNCH"] = pd.to_numeric(
+            df[col_map["UNCH"]].astype(str).str.replace(",", "", regex=False),
+            errors="coerce",
+        ).fillna(0)
     else:
         out["UNCH"] = 0
 
     if "INDEX" in col_map:
-        out["INDEX"] = pd.to_numeric(df[col_map["INDEX"]].astype(str).str.replace(",", "", regex=False).str.replace("+", "", regex=False).str.replace("-", "", regex=False), errors="coerce")
+        out["INDEX"] = pd.to_numeric(
+            df[col_map["INDEX"]].astype(str).str.replace(",", "", regex=False).str.replace("+", "", regex=False).str.replace("-", "", regex=False),
+            errors="coerce",
+        )
     else:
         out["INDEX"] = np.nan
 
@@ -125,7 +137,6 @@ def _normalize_breadth_df(
     out = out.drop_duplicates("Date").set_index("Date").sort_index()
     out["TOTAL"] = out["ADV"] + out["DEC"] + out["UNCH"]
 
-    # 지수가 비어있으면 yfinance로 보완
     if out["INDEX"].isna().all():
         bench_s = _fetch_index_series_yf(start_dt.strftime("%Y%m%d"), end_dt.strftime("%Y%m%d"), market)
         if not bench_s.empty:
@@ -144,26 +155,69 @@ def _normalize_breadth_df(
     return out
 
 
+def _extract_rows_from_mcp_payload(payload) -> list[dict]:
+    """다양한 MCP 응답 형태(REST 래퍼, JSON-RPC 2.0, content 텍스트 JSON)에서 레코드 목록을 추출합니다."""
+    if isinstance(payload, list):
+        return [r for r in payload if isinstance(r, dict)]
+
+    if not isinstance(payload, dict):
+        return []
+
+    # JSON-RPC 2.0 result 래퍼 해제
+    if "result" in payload and isinstance(payload["result"], dict):
+        result = payload["result"]
+        if isinstance(result.get("structuredContent"), dict):
+            rows = _extract_rows_from_mcp_payload(result["structuredContent"])
+            if rows:
+                return rows
+        content = result.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    try:
+                        parsed = json.loads(item["text"])
+                        rows = _extract_rows_from_mcp_payload(parsed)
+                        if rows:
+                            return rows
+                    except Exception:
+                        continue
+
+    for key in ("data", "items", "rows", "output", "records", "series", "result"):
+        val = payload.get(key)
+        if isinstance(val, list):
+            return [r for r in val if isinstance(r, dict)]
+        if isinstance(val, dict):
+            rows = _extract_rows_from_mcp_payload(val)
+            if rows:
+                return rows
+
+    return []
+
+
 def _fetch_from_kiwoom_mcp(
     start_dt: datetime,
     end_dt: datetime,
     market: str,
     mcp_url: str,
     mcp_token: str = "",
+    tool_name: str = "kiwoom_0251_breadth",
 ) -> tuple[pd.DataFrame, str]:
     """
-    키움증권 MCP HTTP 브릿지 서버를 호출해 [0251] 시장별 등락종목수 추이를 가져옵니다.
-    요청/응답 스키마는 JSON-RPC 또는 단순 REST POST를 모두 지원합니다.
+    키움증권 MCP 서버에서 [0251] 시장별 등락종목수 추이를 조회합니다.
+    1차: JSON-RPC 2.0 (tools/call) / 2차: 단순 REST POST / SSE 응답 모두 지원
     """
     if not mcp_url:
         return pd.DataFrame(), "KIWOOM_MCP_URL 미설정"
 
     mrkt_tp = "001" if market == "KOSPI" else "101"
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
     if mcp_token:
         headers["Authorization"] = f"Bearer {mcp_token}"
 
-    payload = {
+    arguments = {
         "screen": "0251",
         "market": market,
         "mrkt_tp": mrkt_tp,
@@ -171,24 +225,50 @@ def _fetch_from_kiwoom_mcp(
         "end_date": end_dt.strftime("%Y%m%d"),
     }
 
-    try:
-        resp = requests.post(mcp_url, json=payload, headers=headers, timeout=20)
-        if resp.status_code != 200:
-            return pd.DataFrame(), f"MCP HTTP {resp.status_code}: {resp.text[:160]}"
-        data = resp.json()
-        rows = None
-        if isinstance(data, list):
-            rows = data
-        elif isinstance(data, dict):
-            for k in ("data", "items", "rows", "output", "result"):
-                if isinstance(data.get(k), list):
-                    rows = data[k]
-                    break
-        if not rows:
-            return pd.DataFrame(), "MCP 응답에 행 데이터가 없습니다."
-        return pd.DataFrame(rows), f"키움 MCP({mcp_url}) 조회 성공"
-    except Exception as e:
-        return pd.DataFrame(), f"키움 MCP 호출 실패: {e}"
+    requests_plan = [
+        (
+            "JSON-RPC",
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            },
+        ),
+        ("REST", arguments),
+    ]
+
+    last_err = ""
+    for mode, body in requests_plan:
+        try:
+            resp = requests.post(mcp_url, json=body, headers=headers, timeout=20)
+            if resp.status_code != 200:
+                last_err = f"{mode} HTTP {resp.status_code}: {resp.text[:160]}"
+                continue
+
+            text = resp.text.strip()
+            if "data:" in text and not text.startswith("{"):
+                data_lines = [
+                    line[5:].strip()
+                    for line in text.splitlines()
+                    if line.startswith("data:") and line[5:].strip() != "[DONE]"
+                ]
+                data = json.loads(data_lines[-1]) if data_lines else {}
+            else:
+                data = resp.json()
+
+            if isinstance(data, dict) and data.get("error"):
+                last_err = f"{mode} error: {data['error']}"
+                continue
+
+            rows = _extract_rows_from_mcp_payload(data)
+            if rows:
+                return pd.DataFrame(rows), f"키움 MCP({mode}) 조회 성공"
+            last_err = f"{mode} 응답에서 행 데이터를 찾지 못했습니다."
+        except Exception as e:
+            last_err = f"{mode} 호출 실패: {e}"
+
+    return pd.DataFrame(), last_err
 
 
 def _fetch_kiwoom_rest_token(app_key: str, app_secret: str, base_url: str) -> tuple[str, str]:
@@ -220,9 +300,7 @@ def _fetch_from_kiwoom_rest(
     app_secret: str,
     base_url: str = "https://api.kiwoom.com",
 ) -> tuple[pd.DataFrame, str]:
-    """
-    키움증권 REST API로 업종/시장 등락종목수 추이([0251] 대응 TR)를 조회합니다.
-    """
+    """키움증권 REST API로 업종/시장 등락종목수 추이([0251] 대응 TR)를 조회합니다."""
     if not (app_key and app_secret):
         return pd.DataFrame(), "KIWOOM_APP_KEY / KIWOOM_APP_SECRET 미설정"
 
@@ -230,7 +308,6 @@ def _fetch_from_kiwoom_rest(
     if not token:
         return pd.DataFrame(), t_msg
 
-    # 키움 REST 시장별 등락/업종지수 엔드포인트 (ka20001 / ka20002 계열 환경에 맞춰 응답 파싱)
     mrkt_tp = "001" if market == "KOSPI" else "101"
     url = f"{base_url.rstrip('/')}/api/dostk/sect"
     headers = {
@@ -255,7 +332,10 @@ def _fetch_from_kiwoom_rest(
                     rows = data[k]
                     break
         if not rows:
-            return pd.DataFrame(), f"키움 REST 응답에 일별 등락 배열이 없습니다. ({list(data.keys()) if isinstance(data, dict) else type(data).__name__})"
+            return pd.DataFrame(), (
+                f"키움 REST 응답에 일별 등락 배열이 없습니다. "
+                f"({list(data.keys()) if isinstance(data, dict) else type(data).__name__})"
+            )
         return pd.DataFrame(rows), "키움 REST API 조회 성공"
     except Exception as e:
         return pd.DataFrame(), f"키움 REST 호출 실패: {e}"
@@ -268,12 +348,15 @@ def fetch_market_breadth_kiwoom(
     base_value: int,
     mcp_url: str,
     mcp_token: str,
+    mcp_tool_name: str,
     app_key: str,
     app_secret: str,
 ) -> tuple[pd.DataFrame, str]:
     # 1순위: 키움증권 MCP 서버
     if mcp_url:
-        raw_df, msg = _fetch_from_kiwoom_mcp(start_dt, end_dt, market, mcp_url, mcp_token)
+        raw_df, msg = _fetch_from_kiwoom_mcp(
+            start_dt, end_dt, market, mcp_url, mcp_token, tool_name=mcp_tool_name
+        )
         if not raw_df.empty:
             norm = _normalize_breadth_df(raw_df, market, start_dt, end_dt, base_value)
             if not norm.empty:
@@ -289,7 +372,9 @@ def fetch_market_breadth_kiwoom(
                 return norm, msg
         return pd.DataFrame(), msg
 
-    return pd.DataFrame(), "KIWOOM_MCP_URL 또는 KIWOOM_APP_KEY/KIWOOM_APP_SECRET을 설정하거나 [0251] CSV/엑셀 파일을 업로드해 주세요."
+    return pd.DataFrame(), (
+        "KIWOOM_MCP_URL 또는 KIWOOM_APP_KEY/KIWOOM_APP_SECRET을 설정하거나 [0251] CSV/엑셀 파일을 업로드해 주세요."
+    )
 
 
 # ==============================================================================
@@ -483,6 +568,7 @@ def render():
 
     mcp_url_default = _get_secret("KIWOOM_MCP_URL", "")
     mcp_token_default = _get_secret("KIWOOM_MCP_TOKEN", "")
+    mcp_tool_default = _get_secret("KIWOOM_MCP_TOOL", "kiwoom_0251_breadth")
     app_key_default = _get_secret("KIWOOM_APP_KEY", "")
     app_secret_default = _get_secret("KIWOOM_APP_SECRET", "")
 
@@ -517,12 +603,22 @@ def render():
 
     if kospi_file is not None:
         raw_kp = pd.read_csv(kospi_file) if kospi_file.name.lower().endswith(".csv") else pd.read_excel(kospi_file)
-        df_kospi = _normalize_breadth_df(raw_kp, "KOSPI", datetime.combine(start_date, datetime.min.time()), datetime.combine(end_date, datetime.min.time()), base_value)
+        df_kospi = _normalize_breadth_df(
+            raw_kp, "KOSPI",
+            datetime.combine(start_date, datetime.min.time()),
+            datetime.combine(end_date, datetime.min.time()),
+            base_value,
+        )
         status_msgs.append("KOSPI: 업로드 파일 반영 완료")
 
     if kosdaq_file is not None:
         raw_kd = pd.read_csv(kosdaq_file) if kosdaq_file.name.lower().endswith(".csv") else pd.read_excel(kosdaq_file)
-        df_kosdaq = _normalize_breadth_df(raw_kd, "KOSDAQ", datetime.combine(start_date, datetime.min.time()), datetime.combine(end_date, datetime.min.time()), base_value)
+        df_kosdaq = _normalize_breadth_df(
+            raw_kd, "KOSDAQ",
+            datetime.combine(start_date, datetime.min.time()),
+            datetime.combine(end_date, datetime.min.time()),
+            base_value,
+        )
         status_msgs.append("KOSDAQ: 업로드 파일 반영 완료")
 
     if run_btn or ("lt_kiwoom_initialized" not in st.session_state and kospi_file is None and kosdaq_file is None):
@@ -533,14 +629,16 @@ def render():
         if df_kospi.empty:
             df_kospi, m_kp = fetch_market_breadth_kiwoom(
                 s_dt, e_dt, "KOSPI", base_value,
-                mcp_url_default, mcp_token_default, app_key_default, app_secret_default,
+                mcp_url_default, mcp_token_default, mcp_tool_default,
+                app_key_default, app_secret_default,
             )
             status_msgs.append(f"KOSPI: {m_kp}")
 
         if df_kosdaq.empty:
             df_kosdaq, m_kd = fetch_market_breadth_kiwoom(
                 s_dt, e_dt, "KOSDAQ", base_value,
-                mcp_url_default, mcp_token_default, app_key_default, app_secret_default,
+                mcp_url_default, mcp_token_default, mcp_tool_default,
+                app_key_default, app_secret_default,
             )
             status_msgs.append(f"KOSDAQ: {m_kd}")
 
