@@ -3001,14 +3001,111 @@ def render():
             elif blog_df.empty:
                 st.info(f"최근 {blog_months}개월 내 '{sel_name}' 제목 일치 블로그 검색 결과가 없습니다.")
             else:
-                st.dataframe(
-                    blog_df,
+                # 블로그 검색 결과: 블로그링크 오른쪽에 저장 체크박스 적용
+                h_col1, h_col2, h_col3, h_col4 = st.columns([1.3, 4.7, 1.8, 1.0])
+                h_col1.markdown("**날짜**")
+                h_col2.markdown("**제목**")
+                h_col3.markdown("**블로그링크**")
+                h_col4.markdown("**저장**")
+
+                saved_urls = {
+                    str(r.get("url") or r.get("블로그링크") or r.get("link") or "").strip()
+                    for r in records
+                    if isinstance(r, dict)
+                }
+                for r in records:
+                    if isinstance(r, dict):
+                        for sl in r.get("saved_blog_links") or []:
+                            if isinstance(sl, dict) and sl.get("url"):
+                                saved_urls.add(str(sl["url"]).strip())
+
+                checked_blog_rows: list[dict] = []
+
+                with st.container(height=360):
+                    for idx_b, row_b in blog_df.iterrows():
+                        b_date = str(row_b.get("날짜") or "").strip()
+                        b_title = str(row_b.get("제목") or "").strip()
+                        b_url = str(row_b.get("블로그링크") or "").strip()
+                        already_saved = bool(b_url and b_url in saved_urls)
+
+                        rc1, rc2, rc3, rc4 = st.columns([1.3, 4.7, 1.8, 1.0])
+                        rc1.caption(b_date)
+                        rc2.write(b_title)
+                        if b_url:
+                            rc3.link_button("링크 이동", b_url, use_container_width=True)
+                        else:
+                            rc3.caption("-")
+
+                        cb_key = f"nav_blog_save_cb_{sel_code}_{idx_b}_{abs(hash(b_url)) % 1000000}"
+                        is_checked = rc4.checkbox(
+                            "저장",
+                            value=False,
+                            key=cb_key,
+                            label_visibility="collapsed",
+                            disabled=already_saved,
+                            help="이미 저장된 링크입니다." if already_saved else "선택한 블로그 링크를 저장합니다.",
+                        )
+                        if already_saved:
+                            rc4.caption("저장됨")
+                        elif is_checked:
+                            checked_blog_rows.append({
+                                "날짜": b_date,
+                                "제목": b_title,
+                                "블로그링크": b_url,
+                            })
+
+                if st.button(
+                    f"💾 선택 블로그 링크 저장 ({len(checked_blog_rows)}건)",
+                    key=f"nav_save_blog_links_btn_{sel_code}_{blog_months}_{blog_only_latest}",
+                    type="primary",
                     use_container_width=True,
-                    hide_index=True,
-                    height=360,
-                    column_config={
-                        "날짜": st.column_config.TextColumn("날짜", width="small"),
-                        "제목": st.column_config.TextColumn("제목", width="large"),
-                        "블로그링크": st.column_config.LinkColumn("블로그링크", display_text="링크 이동"),
-                    },
-                )
+                    disabled=len(checked_blog_rows) == 0,
+                ):
+                    added_cnt = 0
+                    target_rec = next(
+                        (r for r in records if r.get("id") == selected_rec.get("id")),
+                        None,
+                    )
+                    saved_links_list = list(target_rec.get("saved_blog_links") or []) if target_rec else []
+
+                    for item_b in checked_blog_rows:
+                        u = item_b["블로그링크"]
+                        if u and u not in saved_urls:
+                            saved_urls.add(u)
+                            saved_links_list.append({
+                                "date": item_b["날짜"],
+                                "title": item_b["제목"],
+                                "url": u,
+                                "saved_at": now_str,
+                            })
+                            added_cnt += 1
+
+                    if target_rec is not None:
+                        target_rec["saved_blog_links"] = saved_links_list
+                        target_rec["updated_at"] = now_str
+                    else:
+                        records.insert(0, {
+                            "id": sel_code or sel_name,
+                            "code": sel_code,
+                            "name": sel_name,
+                            "market": sel_market,
+                            "wishlists": sel_wish,
+                            "industry": sel_wish,
+                            "tags": list(selected_rec.get("tags") or []),
+                            "tag_descriptions": list(selected_rec.get("tag_descriptions") or []),
+                            "schedule": selected_rec.get("schedule", ""),
+                            "idea": selected_rec.get("idea", ""),
+                            "bm": selected_rec.get("bm", ""),
+                            "value_chain": selected_rec.get("value_chain", ""),
+                            "spike_reason": selected_rec.get("spike_reason", ""),
+                            "peers": selected_rec.get("peers", ""),
+                            "saved_blog_links": saved_links_list,
+                            "updated_at": now_str,
+                        })
+
+                    save_msg = _save_records(records)
+                    st.session_state["nav_records"] = records
+                    st.session_state["nav_flash_msg"] = (
+                        f"✅ **{sel_name}** 블로그 링크 **{added_cnt}건**을 저장했습니다 ({save_msg})."
+                    )
+                    st.rerun()
