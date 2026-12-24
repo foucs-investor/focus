@@ -24,6 +24,11 @@ MENU_NAME = "시장분석(장기)"
 KST = ZoneInfo("Asia/Seoul")
 BASE_AD_VALUE = 1000
 
+KIWOOM_ENDPOINTS = {
+    "real": "https://api.kiwoom.com",
+    "demo": "https://mockapi.kiwoom.com",
+}
+
 
 def _get_secret(key: str, default: str = "") -> str:
     try:
@@ -34,6 +39,23 @@ def _get_secret(key: str, default: str = "") -> str:
     except Exception:
         pass
     return str(os.environ.get(key, default)).strip()
+
+
+def _resolve_kiwoom_credentials(mode: str = "real") -> tuple[str, str, str]:
+    """
+    Kiwoom-Securities/Kiwoom-REST-API 규칙에 맞춰 환경별(real/demo) base_url, app_key, app_secret을 반환합니다.
+    """
+    mode_norm = "demo" if str(mode).lower() in ("demo", "mock", "모의") else "real"
+    base_url = _get_secret("KIWOOM_BASE_URL", KIWOOM_ENDPOINTS[mode_norm])
+
+    if mode_norm == "demo":
+        app_key = _get_secret("APP_KEY_MOCK") or _get_secret("KIWOOM_APP_KEY_MOCK") or _get_secret("KIWOOM_APP_KEY")
+        app_secret = _get_secret("APP_SECRET_MOCK") or _get_secret("KIWOOM_APP_SECRET_MOCK") or _get_secret("KIWOOM_APP_SECRET")
+    else:
+        app_key = _get_secret("APP_KEY") or _get_secret("KIWOOM_APP_KEY")
+        app_secret = _get_secret("APP_SECRET") or _get_secret("KIWOOM_APP_SECRET")
+
+    return base_url.rstrip("/"), app_key, app_secret
 
 
 # ==============================================================================
@@ -67,8 +89,65 @@ def _fetch_index_series_yf(start_str: str, end_str: str, market: str) -> pd.Seri
 
 
 # ==============================================================================
-# 3. 데이터 정규화 & 키움증권 MCP / REST API 조회 ([0251] 시장별 등락종목수 추이)
+# 3. Kiwoom-REST-API 공식 스펙 기반 인증 및 업종/시장 등락 조회
 # ==============================================================================
+@st.cache_data(ttl=3600 * 12, show_spinner=False)
+def _issue_kiwoom_token(base_url: str, app_key: str, app_secret: str) -> tuple[str, str]:
+    """
+    키움 REST API 공식 토큰 발급 (/oauth2/token, au10001 호환).
+    """
+    if not (app_key and app_secret):
+        return "", "APP_KEY / APP_SECRET 미설정"
+
+    url = f"{base_url}/oauth2/token"
+    headers = {"Content-Type": "application/json;charset=UTF-8"}
+    payload = {
+        "grant_type": "client_credentials",
+        "appkey": app_key,
+        "secretkey": app_secret,
+    }
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            return "", f"토큰 발급 실패 (HTTP {resp.status_code}): {resp.text[:140]}"
+        data = resp.json()
+        token = data.get("token") or data.get("access_token") or ""
+        if not token:
+            return "", f"토큰 필드 누락: {list(data.keys()) if isinstance(data, dict) else type(data).__name__}"
+        return str(token).strip(), "OK"
+    except Exception as e:
+        return "", f"토큰 발급 예외: {e}"
+
+
+def _extract_rows_from_kiwoom_payload(payload) -> list[dict]:
+    """Kiwoom-REST-API 응답(단일/복수 테이블, output/data/list 등)에서 행 목록을 추출합니다."""
+    if isinstance(payload, list):
+        return [r for r in payload if isinstance(r, dict)]
+    if not isinstance(payload, dict):
+        return []
+
+    for key in (
+        "inds_cur_prc_tm",
+        "inds_cur_prc_daly",
+        "inds_all_cur_prc",
+        "output",
+        "output1",
+        "output2",
+        "data",
+        "items",
+        "rows",
+        "list",
+    ):
+        val = payload.get(key)
+        if isinstance(val, list) and val and isinstance(val[0], dict):
+            return val
+        if isinstance(val, dict):
+            rows = _extract_rows_from_kiwoom_payload(val)
+            if rows:
+                return rows
+    return []
+
+
 def _normalize_breadth_df(
     raw_df: pd.DataFrame,
     market: str,
@@ -76,7 +155,7 @@ def _normalize_breadth_df(
     end_dt: datetime,
     base_value: int,
 ) -> pd.DataFrame:
-    """MCP/API/업로드 원본 DataFrame을 표준 컬럼으로 정규화하고 누적 AD 추이를 계산합니다."""
+    """키움 REST API / 업로드 원본 DataFrame을 표준 컬럼으로 정규화하고 누적 AD 추이를 계산합니다."""
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
 
@@ -84,17 +163,17 @@ def _normalize_breadth_df(
     col_map: dict[str, str] = {}
     for c in df.columns:
         cn = str(c).strip().replace(" ", "").lower()
-        if any(k in cn for k in ["일자", "날짜", "dt", "date", "bas_dt", "stnd_date"]):
+        if any(k in cn for k in ["일자", "날짜", "dt", "date", "bas_dt", "stnd_date", "cur_dt"]):
             col_map["Date"] = c
-        elif any(k in cn for k in ["상승", "adv", "up", "uplmt", "rise"]):
+        elif any(k in cn for k in ["상승", "adv", "up", "rise", "prdy_vrss_sign_up", "rising"]):
             if "상한" not in cn:
                 col_map["ADV"] = c
-        elif any(k in cn for k in ["하락", "dec", "down", "dnlmt", "fall"]):
+        elif any(k in cn for k in ["하락", "dec", "down", "fall", "falling"]):
             if "하한" not in cn:
                 col_map["DEC"] = c
         elif any(k in cn for k in ["보합", "unch", "flat", "steady"]):
             col_map["UNCH"] = c
-        elif any(k in cn for k in ["지수", "현재가", "종가", "index", "close"]):
+        elif any(k in cn for k in ["지수", "현재가", "종가", "index", "close", "cur_prc"]):
             col_map["INDEX"] = c
 
     if "Date" not in col_map or "ADV" not in col_map or "DEC" not in col_map:
@@ -155,226 +234,77 @@ def _normalize_breadth_df(
     return out
 
 
-def _extract_rows_from_mcp_payload(payload) -> list[dict]:
-    """다양한 MCP 응답 형태(REST 래퍼, JSON-RPC 2.0, content 텍스트 JSON)에서 레코드 목록을 추출합니다."""
-    if isinstance(payload, list):
-        return [r for r in payload if isinstance(r, dict)]
-
-    if not isinstance(payload, dict):
-        return []
-
-    # JSON-RPC 2.0 result 래퍼 해제
-    if "result" in payload and isinstance(payload["result"], dict):
-        result = payload["result"]
-        if isinstance(result.get("structuredContent"), dict):
-            rows = _extract_rows_from_mcp_payload(result["structuredContent"])
-            if rows:
-                return rows
-        content = result.get("content")
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict) and isinstance(item.get("text"), str):
-                    try:
-                        parsed = json.loads(item["text"])
-                        rows = _extract_rows_from_mcp_payload(parsed)
-                        if rows:
-                            return rows
-                    except Exception:
-                        continue
-
-    for key in ("data", "items", "rows", "output", "records", "series", "result"):
-        val = payload.get(key)
-        if isinstance(val, list):
-            return [r for r in val if isinstance(r, dict)]
-        if isinstance(val, dict):
-            rows = _extract_rows_from_mcp_payload(val)
-            if rows:
-                return rows
-
-    return []
-
-
-def _fetch_from_kiwoom_mcp(
-    start_dt: datetime,
-    end_dt: datetime,
+def _fetch_kiwoom_rest_sect(
+    base_url: str,
+    token: str,
+    api_id: str,
     market: str,
-    mcp_url: str,
-    mcp_token: str = "",
-    tool_name: str = "kiwoom_0251_breadth",
+    base_dt_str: str,
 ) -> tuple[pd.DataFrame, str]:
     """
-    키움증권 MCP 서버에서 [0251] 시장별 등락종목수 추이를 조회합니다.
-    1차: JSON-RPC 2.0 (tools/call) / 2차: 단순 REST POST / SSE 응답 모두 지원
+    Kiwoom-REST-API 공식 업종 엔드포인트(/api/dostk/sect) 호출.
+    ka20001(업종별주가) / ka20003(업종현재가일별) / ka20002(전업종지수) 순서로 시도합니다.
     """
-    if not mcp_url:
-        return pd.DataFrame(), "KIWOOM_MCP_URL 미설정"
-
     mrkt_tp = "001" if market == "KOSPI" else "101"
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-    }
-    if mcp_token:
-        headers["Authorization"] = f"Bearer {mcp_token}"
-
-    arguments = {
-        "screen": "0251",
-        "market": market,
-        "mrkt_tp": mrkt_tp,
-        "start_date": start_dt.strftime("%Y%m%d"),
-        "end_date": end_dt.strftime("%Y%m%d"),
-    }
-
-    requests_plan = [
-        (
-            "JSON-RPC",
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": arguments},
-            },
-        ),
-        ("REST", arguments),
-    ]
-
-    last_err = ""
-    for mode, body in requests_plan:
-        try:
-            resp = requests.post(mcp_url, json=body, headers=headers, timeout=20)
-            if resp.status_code != 200:
-                last_err = f"{mode} HTTP {resp.status_code}: {resp.text[:160]}"
-                continue
-
-            text = resp.text.strip()
-            if "data:" in text and not text.startswith("{"):
-                data_lines = [
-                    line[5:].strip()
-                    for line in text.splitlines()
-                    if line.startswith("data:") and line[5:].strip() != "[DONE]"
-                ]
-                data = json.loads(data_lines[-1]) if data_lines else {}
-            else:
-                data = resp.json()
-
-            if isinstance(data, dict) and data.get("error"):
-                last_err = f"{mode} error: {data['error']}"
-                continue
-
-            rows = _extract_rows_from_mcp_payload(data)
-            if rows:
-                return pd.DataFrame(rows), f"키움 MCP({mode}) 조회 성공"
-            last_err = f"{mode} 응답에서 행 데이터를 찾지 못했습니다."
-        except Exception as e:
-            last_err = f"{mode} 호출 실패: {e}"
-
-    return pd.DataFrame(), last_err
-
-
-def _fetch_kiwoom_rest_token(app_key: str, app_secret: str, base_url: str) -> tuple[str, str]:
-    try:
-        url = f"{base_url.rstrip('/')}/oauth2/token"
-        resp = requests.post(
-            url,
-            json={
-                "grant_type": "client_credentials",
-                "appkey": app_key,
-                "secretkey": app_secret,
-            },
-            headers={"Content-Type": "application/json;charset=UTF-8"},
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            return "", f"토큰 발급 실패 (HTTP {resp.status_code})"
-        token = resp.json().get("token") or resp.json().get("access_token") or ""
-        return token, "OK" if token else "응답에 토큰 없음"
-    except Exception as e:
-        return "", f"토큰 예외: {e}"
-
-
-def _fetch_from_kiwoom_rest(
-    start_dt: datetime,
-    end_dt: datetime,
-    market: str,
-    app_key: str,
-    app_secret: str,
-    base_url: str = "https://api.kiwoom.com",
-) -> tuple[pd.DataFrame, str]:
-    """키움증권 REST API로 업종/시장 등락종목수 추이([0251] 대응 TR)를 조회합니다."""
-    if not (app_key and app_secret):
-        return pd.DataFrame(), "KIWOOM_APP_KEY / KIWOOM_APP_SECRET 미설정"
-
-    token, t_msg = _fetch_kiwoom_rest_token(app_key, app_secret, base_url)
-    if not token:
-        return pd.DataFrame(), t_msg
-
-    mrkt_tp = "001" if market == "KOSPI" else "101"
-    url = f"{base_url.rstrip('/')}/api/dostk/sect"
+    url = f"{base_url}/api/dostk/sect"
     headers = {
         "Content-Type": "application/json;charset=UTF-8",
         "authorization": f"Bearer {token}",
-        "api-id": "ka20001",
+        "api-id": api_id,
     }
     body = {
         "mrkt_tp": mrkt_tp,
         "inds_cd": mrkt_tp,
-        "base_dt": end_dt.strftime("%Y%m%d"),
+        "base_dt": base_dt_str,
     }
     try:
         resp = requests.post(url, json=body, headers=headers, timeout=15)
         if resp.status_code != 200:
-            return pd.DataFrame(), f"키움 REST HTTP {resp.status_code}: {resp.text[:160]}"
+            return pd.DataFrame(), f"{api_id} HTTP {resp.status_code}: {resp.text[:140]}"
         data = resp.json()
-        rows = None
-        if isinstance(data, dict):
-            for k in ("inds_cur_prc_tm", "output", "data", "list"):
-                if isinstance(data.get(k), list):
-                    rows = data[k]
-                    break
+        if isinstance(data, dict) and str(data.get("return_code", "0")) not in ("0", "", "None"):
+            return pd.DataFrame(), f"{api_id} return_code={data.get('return_code')} ({data.get('return_msg', '')})"
+        rows = _extract_rows_from_kiwoom_payload(data)
         if not rows:
-            return pd.DataFrame(), (
-                f"키움 REST 응답에 일별 등락 배열이 없습니다. "
-                f"({list(data.keys()) if isinstance(data, dict) else type(data).__name__})"
-            )
-        return pd.DataFrame(rows), "키움 REST API 조회 성공"
+            keys = list(data.keys()) if isinstance(data, dict) else type(data).__name__
+            return pd.DataFrame(), f"{api_id} 응답 행 없음 (keys={keys})"
+        return pd.DataFrame(rows), f"Kiwoom REST ({api_id}) 조회 성공"
     except Exception as e:
-        return pd.DataFrame(), f"키움 REST 호출 실패: {e}"
+        return pd.DataFrame(), f"{api_id} 호출 예외: {e}"
 
 
-def fetch_market_breadth_kiwoom(
+def fetch_market_breadth_kiwoom_sdk(
     start_dt: datetime,
     end_dt: datetime,
     market: str,
     base_value: int,
-    mcp_url: str,
-    mcp_token: str,
-    mcp_tool_name: str,
-    app_key: str,
-    app_secret: str,
+    mode: str = "real",
 ) -> tuple[pd.DataFrame, str]:
-    # 1순위: 키움증권 MCP 서버
-    if mcp_url:
-        raw_df, msg = _fetch_from_kiwoom_mcp(
-            start_dt, end_dt, market, mcp_url, mcp_token, tool_name=mcp_tool_name
-        )
+    """
+    Kiwoom-Securities/Kiwoom-REST-API 인증/호출 규격에 따라 일별 등락종목수 추이를 조회합니다.
+    """
+    base_url, app_key, app_secret = _resolve_kiwoom_credentials(mode)
+    if not (app_key and app_secret):
+        env_hint = "APP_KEY_MOCK / APP_SECRET_MOCK" if mode == "demo" else "APP_KEY / APP_SECRET"
+        return pd.DataFrame(), f"{env_hint} 미설정 (Streamlit Secrets 또는 환경변수 확인)"
+
+    token, t_msg = _issue_kiwoom_token(base_url, app_key, app_secret)
+    if not token:
+        return pd.DataFrame(), t_msg
+
+    end_str = end_dt.strftime("%Y%m%d")
+    errors: list[str] = []
+    for api_id in ("ka20003", "ka20001", "ka20002"):
+        raw_df, msg = _fetch_kiwoom_rest_sect(base_url, token, api_id, market, end_str)
         if not raw_df.empty:
             norm = _normalize_breadth_df(raw_df, market, start_dt, end_dt, base_value)
             if not norm.empty:
                 return norm, msg
-        return pd.DataFrame(), msg
+            errors.append(f"{api_id}: 응답 컬럼에 일자/상승/하락 필드 매핑 실패 (cols={list(raw_df.columns)[:8]})")
+        else:
+            errors.append(msg)
 
-    # 2순위: 키움증권 REST API
-    if app_key and app_secret:
-        raw_df, msg = _fetch_from_kiwoom_rest(start_dt, end_dt, market, app_key, app_secret)
-        if not raw_df.empty:
-            norm = _normalize_breadth_df(raw_df, market, start_dt, end_dt, base_value)
-            if not norm.empty:
-                return norm, msg
-        return pd.DataFrame(), msg
-
-    return pd.DataFrame(), (
-        "KIWOOM_MCP_URL 또는 KIWOOM_APP_KEY/KIWOOM_APP_SECRET을 설정하거나 [0251] CSV/엑셀 파일을 업로드해 주세요."
-    )
+    return pd.DataFrame(), " | ".join(errors)
 
 
 # ==============================================================================
@@ -555,43 +485,45 @@ def _render_market_section(df: pd.DataFrame, market_name: str, base_value: int, 
 # 6. Streamlit 화면 렌더링
 # ==============================================================================
 def render():
-    st.title(f"📈 {MENU_NAME} : 키움증권 [0251] KOSPI · KOSDAQ 지수 vs 누적 순상승(AD)")
+    st.title(f"📈 {MENU_NAME} : Kiwoom REST API KOSPI · KOSDAQ 지수 vs 누적 순상승(AD)")
     st.caption(
-        "기본 조회 기간은 **최근 3개월**, 기준값은 **1,000**입니다. "
-        "**키움증권 MCP(`KIWOOM_MCP_URL`)** 또는 **키움 REST API**로 **[0251] 시장별 등락종목수 추이**를 조회하며, "
-        "영웅문 `[0251]`에서 저장한 CSV/엑셀 파일 업로드도 지원합니다."
+        "공식 **Kiwoom-Securities/Kiwoom-REST-API** 인증/호출 규격(`real`/`demo`, `/oauth2/token`, `/api/dostk/sect`)을 사용합니다. "
+        "기본 조회 기간은 **최근 3개월**, 기준값은 **1,000**이며, CSV/엑셀 파일 업로드 폴백도 지원합니다."
     )
 
     now_kst = datetime.now(KST).replace(tzinfo=None)
     default_start = (pd.Timestamp(now_kst) - pd.DateOffset(months=3)).date()
     default_end = now_kst.date()
 
-    mcp_url_default = _get_secret("KIWOOM_MCP_URL", "")
-    mcp_token_default = _get_secret("KIWOOM_MCP_TOKEN", "")
-    mcp_tool_default = _get_secret("KIWOOM_MCP_TOOL", "kiwoom_0251_breadth")
-    app_key_default = _get_secret("KIWOOM_APP_KEY", "")
-    app_secret_default = _get_secret("KIWOOM_APP_SECRET", "")
+    default_mode = "demo" if _get_secret("KIWOOM_MODE", "real").lower() in ("demo", "mock", "모의") else "real"
 
-    with st.expander("⚙️ 조회 기간 · 기준값 · 키움증권 MCP 설정", expanded=True):
-        c1, c2, c3, c4 = st.columns([1.3, 1.3, 1.1, 1.0])
+    with st.expander("⚙️ 조회 기간 · 기준값 · Kiwoom REST API 설정", expanded=True):
+        c1, c2, c3, c4, c5 = st.columns([1.2, 1.2, 1.0, 1.0, 1.0])
         with c1:
-            start_date = st.date_input("시작일", value=default_start, max_value=default_end, key="lt_start_date")
+            start_date = st.date_input("시작일", value=default_start, max_value=default_end, key="kw_sdk_start")
         with c2:
-            end_date = st.date_input("종료일", value=default_end, min_value=start_date, max_value=default_end, key="lt_end_date")
+            end_date = st.date_input("종료일", value=default_end, min_value=start_date, max_value=default_end, key="kw_sdk_end")
         with c3:
             base_value = int(
-                st.number_input("기준값 (기본 1000)", min_value=0, max_value=100000, value=BASE_AD_VALUE, step=100, key="lt_base_val")
+                st.number_input("기준값 (기본 1000)", min_value=0, max_value=100000, value=BASE_AD_VALUE, step=100, key="kw_sdk_base")
             )
         with c4:
+            mode = st.selectbox(
+                "환경",
+                options=["real", "demo"],
+                index=0 if default_mode == "real" else 1,
+                key="kw_sdk_mode",
+            )
+        with c5:
             st.write("")
             st.write("")
-            run_btn = st.button("🔄 [0251] 조회 실행", type="primary", use_container_width=True)
+            run_btn = st.button("🔄 조회 실행", type="primary", use_container_width=True)
 
         u1, u2 = st.columns([1, 1])
         with u1:
-            kospi_file = st.file_uploader("KOSPI [0251] 파일 업로드 (선택, .csv/.xlsx)", type=["csv", "xlsx"], key="lt_kospi_up")
+            kospi_file = st.file_uploader("KOSPI 등락 파일 업로드 (선택, .csv/.xlsx)", type=["csv", "xlsx"], key="kw_sdk_kp_up")
         with u2:
-            kosdaq_file = st.file_uploader("KOSDAQ [0251] 파일 업로드 (선택, .csv/.xlsx)", type=["csv", "xlsx"], key="lt_kosdaq_up")
+            kosdaq_file = st.file_uploader("KOSDAQ 등락 파일 업로드 (선택, .csv/.xlsx)", type=["csv", "xlsx"], key="kw_sdk_kd_up")
 
     if start_date >= end_date:
         st.warning("시작일은 종료일보다 이전이어야 합니다.")
@@ -601,60 +533,41 @@ def render():
     df_kosdaq = pd.DataFrame()
     status_msgs: list[str] = []
 
+    s_dt = datetime.combine(start_date, datetime.min.time())
+    e_dt = datetime.combine(end_date, datetime.min.time())
+
     if kospi_file is not None:
         raw_kp = pd.read_csv(kospi_file) if kospi_file.name.lower().endswith(".csv") else pd.read_excel(kospi_file)
-        df_kospi = _normalize_breadth_df(
-            raw_kp, "KOSPI",
-            datetime.combine(start_date, datetime.min.time()),
-            datetime.combine(end_date, datetime.min.time()),
-            base_value,
-        )
+        df_kospi = _normalize_breadth_df(raw_kp, "KOSPI", s_dt, e_dt, base_value)
         status_msgs.append("KOSPI: 업로드 파일 반영 완료")
 
     if kosdaq_file is not None:
         raw_kd = pd.read_csv(kosdaq_file) if kosdaq_file.name.lower().endswith(".csv") else pd.read_excel(kosdaq_file)
-        df_kosdaq = _normalize_breadth_df(
-            raw_kd, "KOSDAQ",
-            datetime.combine(start_date, datetime.min.time()),
-            datetime.combine(end_date, datetime.min.time()),
-            base_value,
-        )
+        df_kosdaq = _normalize_breadth_df(raw_kd, "KOSDAQ", s_dt, e_dt, base_value)
         status_msgs.append("KOSDAQ: 업로드 파일 반영 완료")
 
-    if run_btn or ("lt_kiwoom_initialized" not in st.session_state and kospi_file is None and kosdaq_file is None):
-        st.session_state["lt_kiwoom_initialized"] = True
-        s_dt = datetime.combine(start_date, datetime.min.time())
-        e_dt = datetime.combine(end_date, datetime.min.time())
-
+    if run_btn or ("kw_sdk_init" not in st.session_state and kospi_file is None and kosdaq_file is None):
+        st.session_state["kw_sdk_init"] = True
         if df_kospi.empty:
-            df_kospi, m_kp = fetch_market_breadth_kiwoom(
-                s_dt, e_dt, "KOSPI", base_value,
-                mcp_url_default, mcp_token_default, mcp_tool_default,
-                app_key_default, app_secret_default,
-            )
+            df_kospi, m_kp = fetch_market_breadth_kiwoom_sdk(s_dt, e_dt, "KOSPI", base_value, mode=mode)
             status_msgs.append(f"KOSPI: {m_kp}")
-
         if df_kosdaq.empty:
-            df_kosdaq, m_kd = fetch_market_breadth_kiwoom(
-                s_dt, e_dt, "KOSDAQ", base_value,
-                mcp_url_default, mcp_token_default, mcp_tool_default,
-                app_key_default, app_secret_default,
-            )
+            df_kosdaq, m_kd = fetch_market_breadth_kiwoom_sdk(s_dt, e_dt, "KOSDAQ", base_value, mode=mode)
             status_msgs.append(f"KOSDAQ: {m_kd}")
 
-        st.session_state["lt_kw_kospi_df"] = df_kospi
-        st.session_state["lt_kw_kosdaq_df"] = df_kosdaq
-        st.session_state["lt_kw_msgs"] = status_msgs
+        st.session_state["kw_sdk_kp_df"] = df_kospi
+        st.session_state["kw_sdk_kd_df"] = df_kosdaq
+        st.session_state["kw_sdk_msgs"] = status_msgs
     else:
         if df_kospi.empty:
-            df_kospi = st.session_state.get("lt_kw_kospi_df", pd.DataFrame())
+            df_kospi = st.session_state.get("kw_sdk_kp_df", pd.DataFrame())
         if df_kosdaq.empty:
-            df_kosdaq = st.session_state.get("lt_kw_kosdaq_df", pd.DataFrame())
+            df_kosdaq = st.session_state.get("kw_sdk_kd_df", pd.DataFrame())
         if not status_msgs:
-            status_msgs = st.session_state.get("lt_kw_msgs", [])
+            status_msgs = st.session_state.get("kw_sdk_msgs", [])
 
     if (df_kospi is None or df_kospi.empty) and (df_kosdaq is None or df_kosdaq.empty):
-        st.warning("조회된 데이터가 없습니다. 아래 연결 상태를 확인하거나 영웅문 [0251] CSV/엑셀 파일을 업로드해 주세요.")
+        st.warning("조회된 데이터가 없습니다. 아래 연결 상태를 확인하거나 CSV/엑셀 파일을 업로드해 주세요.")
         for msg in status_msgs:
             st.caption(f"• {msg}")
         return
@@ -662,7 +575,7 @@ def render():
     st.download_button(
         label="📥 KOSPI · KOSDAQ 통합 엑셀 다운로드 (.xlsx)",
         data=to_excel_bytes(df_kospi, df_kosdaq, base_value=base_value),
-        file_name=f"market_0251_ad_{start_date}_{end_date}.xlsx",
+        file_name=f"market_kiwoom_ad_{start_date}_{end_date}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
