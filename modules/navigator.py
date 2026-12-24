@@ -336,7 +336,7 @@ def _make_saved_link_id(now_kst: datetime, idx: int = 0) -> str:
 
 
 def _fetch_raw_saved_links_from_firebase() -> dict[str, dict]:
-    """Firebase saved_links 노드에서 레코드 dict를 조회 (실패 시 로컬 캐시 폴백)"""
+    """Firebase recommended_links 노드에서 레코드 dict를 조회 (실패 시 로컬 캐시 폴백)"""
     if is_firebase_configured():
         remote = load_from_firebase(FIREBASE_BLOG_LINKS_PATH, default={})
         if isinstance(remote, dict):
@@ -367,7 +367,7 @@ def _save_blog_links_to_firebase(
     company_code: str,
     now_kst: datetime,
 ) -> tuple[bool, str, int]:
-    """선택한 블로그 링크들을 Firebase `saved_links/{id}` 구조로 실제 저장"""
+    """선택한 블로그 링크들을 Firebase `recommended_links/{id}` 구조로 실제 저장"""
     _ensure_storage_dir()
     existing_map = _fetch_raw_saved_links_from_firebase()
 
@@ -417,7 +417,7 @@ def _save_blog_links_to_firebase(
     if not is_firebase_configured():
         return False, "FIREBASE_DB_URL 미설정(로컬 캐시만 저장됨)", added_cnt
 
-    # Firebase RTDB REST PATCH로 saved_links/{rid} 직접 저장 (save_to_firebase 실패 시 REST 직접 호출)
+    # Firebase RTDB REST PATCH로 recommended_links/{rid} 직접 저장 (save_to_firebase 실패 시 REST 직접 호출)
     ok, msg = save_to_firebase(FIREBASE_BLOG_LINKS_PATH, existing_map)
     if ok:
         return True, f"Firebase {FIREBASE_BLOG_LINKS_PATH} 저장 완료", added_cnt
@@ -437,7 +437,7 @@ def _save_blog_links_to_firebase(
 
 
 def _load_company_blog_links_from_firebase(code: str, name: str) -> list[dict]:
-    """Firebase `saved_links` 노드에서 해당 기업의 저장된 블로그 링크 전체 조회"""
+    """Firebase `recommended_links` 노드에서 해당 기업의 저장된 블로그 링크 전체 조회"""
     c_key = str(code or "").strip()
     n_key = str(name or "").strip()
     raw_map = _fetch_raw_saved_links_from_firebase()
