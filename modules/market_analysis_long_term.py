@@ -17,6 +17,12 @@ try:
 except Exception:
     HAS_YFINANCE = False
 
+try:
+    from pykrx import stock as krx_stock
+    HAS_PYKRX = True
+except Exception:
+    HAS_PYKRX = False
+
 # ==============================================================================
 # 1. 메뉴명 및 기본 설정
 # ==============================================================================
@@ -49,8 +55,16 @@ def _resolve_kiwoom_credentials(mode: str = "real") -> tuple[str, str, str]:
     base_url = _get_secret("KIWOOM_BASE_URL", KIWOOM_ENDPOINTS[mode_norm])
 
     if mode_norm == "demo":
-        app_key = _get_secret("APP_KEY_MOCK") or _get_secret("KIWOOM_APP_KEY_MOCK") or _get_secret("KIWOOM_APP_KEY")
-        app_secret = _get_secret("APP_SECRET_MOCK") or _get_secret("KIWOOM_APP_SECRET_MOCK") or _get_secret("KIWOOM_APP_SECRET")
+        app_key = (
+            _get_secret("APP_KEY_MOCK")
+            or _get_secret("KIWOOM_APP_KEY_MOCK")
+            or _get_secret("KIWOOM_APP_KEY")
+        )
+        app_secret = (
+            _get_secret("APP_SECRET_MOCK")
+            or _get_secret("KIWOOM_APP_SECRET_MOCK")
+            or _get_secret("KIWOOM_APP_SECRET")
+        )
     else:
         app_key = _get_secret("APP_KEY") or _get_secret("KIWOOM_APP_KEY")
         app_secret = _get_secret("APP_SECRET") or _get_secret("KIWOOM_APP_SECRET")
@@ -59,7 +73,7 @@ def _resolve_kiwoom_credentials(mode: str = "real") -> tuple[str, str, str]:
 
 
 # ==============================================================================
-# 2. 지수 조회 함수 (보조 폴백: yfinance)
+# 2. 지수 조회 함수 (보조 폴백: yfinance / pykrx)
 # ==============================================================================
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
 def _fetch_index_series_yf(start_str: str, end_str: str, market: str) -> pd.Series:
@@ -88,14 +102,29 @@ def _fetch_index_series_yf(start_str: str, end_str: str, market: str) -> pd.Seri
     return pd.Series(dtype=float)
 
 
+@st.cache_data(ttl=3600 * 6, show_spinner=False)
+def _fetch_index_series_krx(start_str: str, end_str: str, market: str) -> pd.Series:
+    """pykrx로 KOSPI(1001) / KOSDAQ(2001) 지수 일별 종가를 조회합니다."""
+    if not HAS_PYKRX:
+        return pd.Series(dtype=float)
+    try:
+        idx_code = "2001" if market == "KOSDAQ" else "1001"
+        df_idx = krx_stock.get_index_ohlcv(start_str, end_str, idx_code)
+        if df_idx is not None and not df_idx.empty and "종가" in df_idx.columns:
+            s = pd.to_numeric(df_idx["종가"], errors="coerce").dropna()
+            s.index = pd.to_datetime(s.index)
+            return s.sort_index()
+    except Exception:
+        pass
+    return pd.Series(dtype=float)
+
+
 # ==============================================================================
-# 3. Kiwoom-REST-API 공식 스펙 기반 인증 및 업종/시장 등락 조회
+# 3. Kiwoom-REST-API 인증/조회 + pykrx 자동 폴백
 # ==============================================================================
 @st.cache_data(ttl=3600 * 12, show_spinner=False)
 def _issue_kiwoom_token(base_url: str, app_key: str, app_secret: str) -> tuple[str, str]:
-    """
-    키움 REST API 공식 토큰 발급 (/oauth2/token, au10001 호환).
-    """
+    """키움 REST API 공식 토큰 발급 (/oauth2/token, au10001 호환)."""
     if not (app_key and app_secret):
         return "", "APP_KEY / APP_SECRET 미설정"
 
@@ -120,7 +149,7 @@ def _issue_kiwoom_token(base_url: str, app_key: str, app_secret: str) -> tuple[s
 
 
 def _extract_rows_from_kiwoom_payload(payload) -> list[dict]:
-    """Kiwoom-REST-API 응답(단일/복수 테이블, output/data/list 등)에서 행 목록을 추출합니다."""
+    """Kiwoom-REST-API 응답에서 행 목록을 추출합니다."""
     if isinstance(payload, list):
         return [r for r in payload if isinstance(r, dict)]
     if not isinstance(payload, dict):
@@ -155,7 +184,7 @@ def _normalize_breadth_df(
     end_dt: datetime,
     base_value: int,
 ) -> pd.DataFrame:
-    """키움 REST API / 업로드 원본 DataFrame을 표준 컬럼으로 정규화하고 누적 AD 추이를 계산합니다."""
+    """키움 REST API / pykrx / 업로드 원본 DataFrame을 표준 컬럼으로 정규화하고 누적 AD 추이를 계산합니다."""
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
 
@@ -217,13 +246,13 @@ def _normalize_breadth_df(
     out["TOTAL"] = out["ADV"] + out["DEC"] + out["UNCH"]
 
     if out["INDEX"].isna().all():
-        bench_s = _fetch_index_series_yf(start_dt.strftime("%Y%m%d"), end_dt.strftime("%Y%m%d"), market)
+        bench_s = _fetch_index_series_krx(start_dt.strftime("%Y%m%d"), end_dt.strftime("%Y%m%d"), market)
+        if bench_s.empty:
+            bench_s = _fetch_index_series_yf(start_dt.strftime("%Y%m%d"), end_dt.strftime("%Y%m%d"), market)
         if not bench_s.empty:
             out["INDEX"] = bench_s.reindex(out.index).ffill()
 
-    # 일별 순상승 = 상승종목수 - 하락종목수
     out["NET_AD"] = out["ADV"] - out["DEC"]
-    # 기준값(기본 1000)에서 출발하는 누적 AD 추이
     out["AD_CUM_INDEX"] = base_value + out["NET_AD"].cumsum()
     out["ADV_PCT"] = np.where(out["TOTAL"] > 0, (out["ADV"] / out["TOTAL"]) * 100.0, 0.0)
     out["DEC_PCT"] = np.where(out["TOTAL"] > 0, (out["DEC"] / out["TOTAL"]) * 100.0, 0.0)
@@ -241,10 +270,7 @@ def _fetch_kiwoom_rest_sect(
     market: str,
     base_dt_str: str,
 ) -> tuple[pd.DataFrame, str]:
-    """
-    Kiwoom-REST-API 공식 업종 엔드포인트(/api/dostk/sect) 호출.
-    ka20001(업종별주가) / ka20003(업종현재가일별) / ka20002(전업종지수) 순서로 시도합니다.
-    """
+    """Kiwoom-REST-API 공식 업종 엔드포인트(/api/dostk/sect) 호출."""
     mrkt_tp = "001" if market == "KOSPI" else "101"
     url = f"{base_url}/api/dostk/sect"
     headers = {
@@ -273,38 +299,94 @@ def _fetch_kiwoom_rest_sect(
         return pd.DataFrame(), f"{api_id} 호출 예외: {e}"
 
 
+@st.cache_data(ttl=3600 * 6, show_spinner=False)
+def _fetch_pykrx_breadth_fallback(start_str: str, end_str: str, market: str, base_value: int) -> pd.DataFrame:
+    """키움 키 미설정 시 pykrx 전종목 등락률 기준으로 일별 상승/하락/보합 종목수를 집계합니다."""
+    if not HAS_PYKRX:
+        return pd.DataFrame()
+    idx_s = _fetch_index_series_krx(start_str, end_str, market)
+    if idx_s.empty:
+        return pd.DataFrame()
+
+    rows: list[dict] = []
+    for dt in idx_s.index:
+        d_str = dt.strftime("%Y%m%d")
+        try:
+            df_day = krx_stock.get_market_ohlcv_by_ticker(d_str, market=market)
+            if df_day is None or df_day.empty or "등락률" not in df_day.columns:
+                continue
+            chg = pd.to_numeric(df_day["등락률"], errors="coerce").dropna()
+            if chg.empty:
+                continue
+            adv = int((chg > 0).sum())
+            dec = int((chg < 0).sum())
+            unch = int((chg == 0).sum())
+            rows.append({
+                "Date": dt,
+                "ADV": adv,
+                "DEC": dec,
+                "UNCH": unch,
+                "INDEX": float(idx_s.loc[dt]),
+            })
+        except Exception:
+            continue
+
+    if not rows:
+        return pd.DataFrame()
+
+    raw = pd.DataFrame(rows)
+    s_dt = datetime.strptime(start_str, "%Y%m%d")
+    e_dt = datetime.strptime(end_str, "%Y%m%d")
+    return _normalize_breadth_df(raw, market, s_dt, e_dt, base_value)
+
+
 def fetch_market_breadth_kiwoom_sdk(
     start_dt: datetime,
     end_dt: datetime,
     market: str,
     base_value: int,
     mode: str = "real",
+    allow_pykrx_fallback: bool = True,
 ) -> tuple[pd.DataFrame, str]:
     """
-    Kiwoom-Securities/Kiwoom-REST-API 인증/호출 규격에 따라 일별 등락종목수 추이를 조회합니다.
+    1순위: Kiwoom-REST-API 인증/호출
+    2순위(선택/기본 ON): pykrx 전종목 등락률 집계 폴백
     """
     base_url, app_key, app_secret = _resolve_kiwoom_credentials(mode)
-    if not (app_key and app_secret):
-        env_hint = "APP_KEY_MOCK / APP_SECRET_MOCK" if mode == "demo" else "APP_KEY / APP_SECRET"
-        return pd.DataFrame(), f"{env_hint} 미설정 (Streamlit Secrets 또는 환경변수 확인)"
+    kw_err = ""
 
-    token, t_msg = _issue_kiwoom_token(base_url, app_key, app_secret)
-    if not token:
-        return pd.DataFrame(), t_msg
-
-    end_str = end_dt.strftime("%Y%m%d")
-    errors: list[str] = []
-    for api_id in ("ka20003", "ka20001", "ka20002"):
-        raw_df, msg = _fetch_kiwoom_rest_sect(base_url, token, api_id, market, end_str)
-        if not raw_df.empty:
-            norm = _normalize_breadth_df(raw_df, market, start_dt, end_dt, base_value)
-            if not norm.empty:
-                return norm, msg
-            errors.append(f"{api_id}: 응답 컬럼에 일자/상승/하락 필드 매핑 실패 (cols={list(raw_df.columns)[:8]})")
+    if app_key and app_secret:
+        token, t_msg = _issue_kiwoom_token(base_url, app_key, app_secret)
+        if token:
+            end_str = end_dt.strftime("%Y%m%d")
+            errors: list[str] = []
+            for api_id in ("ka20003", "ka20001", "ka20002"):
+                raw_df, msg = _fetch_kiwoom_rest_sect(base_url, token, api_id, market, end_str)
+                if not raw_df.empty:
+                    norm = _normalize_breadth_df(raw_df, market, start_dt, end_dt, base_value)
+                    if not norm.empty:
+                        return norm, msg
+                    errors.append(f"{api_id}: 컬럼 매핑 실패 (cols={list(raw_df.columns)[:8]})")
+                else:
+                    errors.append(msg)
+            kw_err = " | ".join(errors)
         else:
-            errors.append(msg)
+            kw_err = t_msg
+    else:
+        env_hint = "APP_KEY_MOCK / APP_SECRET_MOCK" if mode == "demo" else "APP_KEY / APP_SECRET"
+        kw_err = f"{env_hint} 미설정"
 
-    return pd.DataFrame(), " | ".join(errors)
+    if allow_pykrx_fallback:
+        df_fb = _fetch_pykrx_breadth_fallback(
+            start_dt.strftime("%Y%m%d"),
+            end_dt.strftime("%Y%m%d"),
+            market,
+            base_value,
+        )
+        if not df_fb.empty:
+            return df_fb, f"키움 미연결({kw_err}) → pykrx 자동 폴백 조회 완료"
+
+    return pd.DataFrame(), kw_err
 
 
 # ==============================================================================
@@ -487,8 +569,8 @@ def _render_market_section(df: pd.DataFrame, market_name: str, base_value: int, 
 def render():
     st.title(f"📈 {MENU_NAME} : Kiwoom REST API KOSPI · KOSDAQ 지수 vs 누적 순상승(AD)")
     st.caption(
-        "공식 **Kiwoom-Securities/Kiwoom-REST-API** 인증/호출 규격(`real`/`demo`, `/oauth2/token`, `/api/dostk/sect`)을 사용합니다. "
-        "기본 조회 기간은 **최근 3개월**, 기준값은 **1,000**이며, CSV/엑셀 파일 업로드 폴백도 지원합니다."
+        "공식 **Kiwoom-Securities/Kiwoom-REST-API** 인증/호출 규격(`real`/`demo`, `/oauth2/token`, `/api/dostk/sect`)을 우선 사용하며, "
+        "키 미설정 시 **pykrx 자동 폴백** 및 **CSV/엑셀 업로드**를 지원합니다. 기본 기간은 **최근 3개월**, 기준값은 **1,000**입니다."
     )
 
     now_kst = datetime.now(KST).replace(tzinfo=None)
@@ -518,6 +600,12 @@ def render():
             st.write("")
             st.write("")
             run_btn = st.button("🔄 조회 실행", type="primary", use_container_width=True)
+
+        allow_fallback = st.checkbox(
+            "키움 키 미설정/실패 시 pykrx 자동 폴백 사용",
+            value=True,
+            key="kw_sdk_pykrx_fallback",
+        )
 
         u1, u2 = st.columns([1, 1])
         with u1:
@@ -549,10 +637,14 @@ def render():
     if run_btn or ("kw_sdk_init" not in st.session_state and kospi_file is None and kosdaq_file is None):
         st.session_state["kw_sdk_init"] = True
         if df_kospi.empty:
-            df_kospi, m_kp = fetch_market_breadth_kiwoom_sdk(s_dt, e_dt, "KOSPI", base_value, mode=mode)
+            df_kospi, m_kp = fetch_market_breadth_kiwoom_sdk(
+                s_dt, e_dt, "KOSPI", base_value, mode=mode, allow_pykrx_fallback=allow_fallback
+            )
             status_msgs.append(f"KOSPI: {m_kp}")
         if df_kosdaq.empty:
-            df_kosdaq, m_kd = fetch_market_breadth_kiwoom_sdk(s_dt, e_dt, "KOSDAQ", base_value, mode=mode)
+            df_kosdaq, m_kd = fetch_market_breadth_kiwoom_sdk(
+                s_dt, e_dt, "KOSDAQ", base_value, mode=mode, allow_pykrx_fallback=allow_fallback
+            )
             status_msgs.append(f"KOSDAQ: {m_kd}")
 
         st.session_state["kw_sdk_kp_df"] = df_kospi
@@ -566,10 +658,11 @@ def render():
         if not status_msgs:
             status_msgs = st.session_state.get("kw_sdk_msgs", [])
 
+    for msg in status_msgs:
+        st.caption(f"• {msg}")
+
     if (df_kospi is None or df_kospi.empty) and (df_kosdaq is None or df_kosdaq.empty):
-        st.warning("조회된 데이터가 없습니다. 아래 연결 상태를 확인하거나 CSV/엑셀 파일을 업로드해 주세요.")
-        for msg in status_msgs:
-            st.caption(f"• {msg}")
+        st.warning("조회된 데이터가 없습니다. Secrets/환경변수를 확인하거나 CSV/엑셀 파일을 업로드해 주세요.")
         return
 
     st.download_button(
