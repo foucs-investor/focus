@@ -121,13 +121,13 @@ def _market_to_benchmark(market: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------
-# 1. 데이터 로드 & 주봉 30주선/거래량/RS 지표 계산
+# 1. 데이터 로드 & 주봉 30주선/거래량(4주)/맨스필드 RS 지표 계산
 # ---------------------------------------------------------
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_weekly_data(ticker: str, benchmark: str = "^KS11", period_years: int = 4) -> pd.DataFrame:
     """
     일봉 데이터를 불러와 주봉(W-FRI)으로 리샘플링하고
-    30주 이동평균선, 기울기, 거래량 배수, 벤치마크 대비 상대강도(RS)를 계산합니다.
+    30주 이동평균선, 기울기, 4주 평균 거래량 대비 배수, 맨스필드 상대강도(Mansfield RS)를 계산합니다.
     """
     end_dt = datetime.today()
     start_dt = end_dt - timedelta(days=365 * period_years)
@@ -178,22 +178,23 @@ def load_weekly_data(ticker: str, benchmark: str = "^KS11", period_years: int = 
     weekly["MA30"] = weekly["Close"].rolling(30).mean()
     weekly["MA30_Slope"] = weekly["MA30"].pct_change(4) * 100
 
-    # 10주 평균 거래량 대비 배수
-    weekly["Vol_MA10"] = weekly["Volume"].rolling(10).mean()
-    weekly["Vol_Ratio"] = weekly["Volume"] / weekly["Vol_MA10"].replace(0, np.nan)
+    # 4주 평균 거래량 대비 배수
+    weekly["Vol_MA4"] = weekly["Volume"].rolling(4).mean()
+    weekly["Vol_Ratio"] = weekly["Volume"] / weekly["Vol_MA4"].replace(0, np.nan)
 
     # 52주 신고가 근접도
     weekly["High_52W"] = weekly["High"].rolling(52, min_periods=20).max()
     weekly["Near_52W_Pct"] = (weekly["Close"] / weekly["High_52W"] - 1) * 100
 
-    # 벤치마크 대비 상대강도(RS Line = Close / Bench_Close)
+    # 벤치마크 대비 맨스필드 상대강도 (Mansfield RS = ((RP / SMA52(RP)) - 1) * 100)
     if not bench.empty and "Close" in bench.columns:
         bench = bench.rename(columns={c: c.capitalize() for c in bench.columns})
         bench_w = bench["Close"].resample("W-FRI").last().reindex(weekly.index).ffill()
-        weekly["RS_Line"] = (weekly["Close"] / bench_w)
-        weekly["RS_Norm"] = (weekly["RS_Line"] / weekly["RS_Line"].rolling(30).mean()) * 100
+        weekly["RP"] = weekly["Close"] / bench_w.replace(0, np.nan)
+        rp_ma52 = weekly["RP"].rolling(52, min_periods=20).mean()
+        weekly["Mansfield_RS"] = ((weekly["RP"] / rp_ma52) - 1) * 100
     else:
-        weekly["RS_Norm"] = 100.0
+        weekly["Mansfield_RS"] = 0.0
 
     # 자동 참고용 단계(Stage) 추정 (블라인드 해제 시 비교용)
     def estimate_stage(row):
@@ -212,18 +213,18 @@ def load_weekly_data(ticker: str, benchmark: str = "^KS11", period_years: int = 
 
 
 # ---------------------------------------------------------
-# 2. Plotly 주봉 + 30주선 + 거래량 + RS 차트 생성
+# 2. Plotly 주봉 + 30주선 + 거래량(4주 평균선) + 맨스필드 RS 차트 생성
 # ---------------------------------------------------------
 def build_tape_chart(df: pd.DataFrame, display_title: str, bench_label: str, reveal_mode: bool = False) -> go.Figure:
     fig = make_subplots(
         rows=3, cols=1,
         shared_xaxes=True,
         vertical_spacing=0.04,
-        row_heights=[0.58, 0.22, 0.20],
+        row_heights=[0.56, 0.22, 0.22],
         subplot_titles=(
             f"{display_title} 주봉 & 30주 이동평균선 ({'복기 공개' if reveal_mode else '블라인드 훈련 중'})",
-            "거래량 (10주 평균 대비 배수)",
-            f"상대강도 (RS vs {bench_label}, 30주 평균=100)",
+            "거래량 & 4주 평균선 (1.5배 이상 돌파 시 강조)",
+            f"맨스필드 RS (vs {bench_label}, 52주 기준=0)",
         ),
     )
 
@@ -248,7 +249,7 @@ def build_tape_chart(df: pd.DataFrame, display_title: str, bench_label: str, rev
         row=1, col=1,
     )
 
-    # 거래량 막대 (1.5배 이상 돌파 시 강조)
+    # 거래량 막대 (4주 평균 대비 1.5배 이상 양봉 시 강조)
     vol_colors = [
         "#ffca28" if (r >= 1.5 and c >= o) else ("#ef5350" if c >= o else "#26a69a")
         for r, c, o in zip(df["Vol_Ratio"].fillna(0), df["Close"], df["Open"])
@@ -258,19 +259,32 @@ def build_tape_chart(df: pd.DataFrame, display_title: str, bench_label: str, rev
         row=2, col=1,
     )
 
-    # 상대강도(RS)
+    # 거래량 4주 평균선
     fig.add_trace(
         go.Scatter(
-            x=df["Date"], y=df["RS_Norm"],
+            x=df["Date"], y=df["Vol_MA4"],
+            mode="lines", line=dict(color="#ab47bc", width=1.8),
+            name="거래량 4주 평균",
+        ),
+        row=2, col=1,
+    )
+
+    # 맨스필드 RS (0선 기준 양수/음수 색상 구분)
+    mrs_vals = df["Mansfield_RS"].fillna(0)
+    fig.add_trace(
+        go.Scatter(
+            x=df["Date"], y=mrs_vals,
             mode="lines", line=dict(color="#42a5f5", width=1.8),
-            name="RS Norm",
+            fill="tozeroy",
+            fillcolor="rgba(66, 165, 245, 0.15)",
+            name="Mansfield RS",
         ),
         row=3, col=1,
     )
-    fig.add_hline(y=100, line_dash="dash", line_color="gray", row=3, col=1)
+    fig.add_hline(y=0, line_dash="dash", line_color="#e53935", line_width=1.2, row=3, col=1)
 
     fig.update_layout(
-        height=720,
+        height=740,
         template="plotly_dark",
         xaxis_rangeslider_visible=False,
         showlegend=False,
@@ -327,7 +341,7 @@ def render():
         st.info("기업명을 입력해 주세요.")
         return
 
-    with st.spinner(f"{display_name}({ticker}) 주봉 데이터 및 {auto_bench_label} 상대강도 계산 중..."):
+    with st.spinner(f"{display_name}({ticker}) 주봉 데이터 및 {auto_bench_label} 맨스필드 RS 계산 중..."):
         df_all = load_weekly_data(ticker, benchmark=auto_benchmark, period_years=period_years)
 
     if df_all.empty or len(df_all) < 70:
@@ -346,8 +360,8 @@ def render():
     m1.metric("현재 주봉 날짜", last["Date"].strftime("%Y-%m-%d"))
     m2.metric("종가", f"{last['Close']:,.0f}" if ticker.isdigit() else f"{last['Close']:,.2f}")
     m3.metric("30주선 기울기(4주)", f"{last['MA30_Slope']:+.2f}%")
-    m4.metric("거래량 배수(vs 10주)", f"{last['Vol_Ratio']:.2f}x")
-    m5.metric("52주 신고가 대비", f"{last['Near_52W_Pct']:+.1f}%")
+    m4.metric("거래량 배수(vs 4주)", f"{last['Vol_Ratio']:.2f}x")
+    m5.metric("맨스필드 RS", f"{last['Mansfield_RS']:+.2f}")
 
     # 차트 렌더링
     title_label = f"{display_name} ({ticker})" if display_name != ticker else ticker
@@ -377,7 +391,7 @@ def render():
             label_visibility="collapsed",
         )
     with r4:
-        note = st.text_input("짧은 근거 메모", placeholder="예: 거래량 2배 돌파, RS 선행", label_visibility="collapsed")
+        note = st.text_input("짧은 근거 메모", placeholder="예: 4주 평균 대비 거래량 2배, MRS 0선 돌파", label_visibility="collapsed")
     with r5:
         if st.button("기록 저장", use_container_width=True):
             future_idx = min(st.session_state.tr_cursor + 4, max_idx)
@@ -388,7 +402,8 @@ def render():
                 "시장": market,
                 "내 판단": selected_stage,
                 "자동 추정": last["Auto_Stage"],
-                "거래량배수": round(last["Vol_Ratio"], 2),
+                "거래량배수(4주)": round(last["Vol_Ratio"], 2),
+                "맨스필드RS": round(last["Mansfield_RS"], 2),
                 "MA30기울기(%)": round(last["MA30_Slope"], 2),
                 "4주후 수익률(%)": round(fwd_ret_4w, 2),
                 "메모": note,
