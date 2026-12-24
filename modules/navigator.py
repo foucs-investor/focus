@@ -1977,6 +1977,11 @@ def _build_naver_style_4panel_chart(
 
     brk_info = {
         "has_recent_breakout": False,
+        "breakout_date": None,
+        "breakout_date_str": "",
+        "breakout_price": None,
+        "breakout_vol_ratio_4w": 0.0,
+        "breakout_rs": 0.0,
         "breakout_summary_text": "",
         "curr_vol_ratio_4w": 0.0,
         "curr_rs": 0.0,
@@ -2019,9 +2024,19 @@ def _build_naver_style_4panel_chart(
 
         if not s_close.empty:
             s_vol_ratio_4w = _nav_compute_vol_ratio_4w(s_vol)
-            stages = _classify_stage_sequence(s_close, s_ma150.combine_first(s_ma50), slope_lookback=20)
+            ma_ref = s_ma150.combine_first(s_ma50)
+            stages = _classify_stage_sequence(s_close, ma_ref, slope_lookback=20)
             stage_series = pd.Series(stages, index=s_close.index, dtype=str)
             stage_blocks = _build_stage_blocks(s_close.index, stages)
+
+            # 최근 돌파(150일선/50일선 상향돌파 + 4주 평균 대비 거래량 2배 이상) 탐지
+            recent_brk = _find_most_recent_breakout(
+                s_close, ma_ref, s_vol, vol_lookback=20, vol_mult=2.0
+            )
+            if not recent_brk.get("has_recent_breakout"):
+                recent_brk = _find_most_recent_breakout(
+                    s_close, ma_ref, s_vol, vol_lookback=4, vol_mult=1.5
+                )
 
             for blk in stage_blocks:
                 st_lbl = blk["stage"]
@@ -2136,6 +2151,89 @@ def _build_naver_style_4panel_chart(
             brk_info["curr_vol_ratio_4w"] = float(s_vol_ratio_4w.iloc[-1]) if not s_vol_ratio_4w.empty else 0.0
             brk_info["curr_rs"] = float(s_mrs.iloc[-1]) if not s_mrs.empty else 0.0
 
+            # 최근 돌파일 세로선(4개 패널 전체) + 주가 차트 삼각형 마커 + 범례/배지
+            if recent_brk.get("has_recent_breakout") and recent_brk.get("latest_breakout_date") is not None:
+                brk_ts = pd.Timestamp(recent_brk["latest_breakout_date"])
+                brk_dt_val = brk_ts.to_pydatetime()
+                brk_date_str = str(recent_brk.get("latest_breakout_date_str") or brk_ts.strftime("%Y-%m-%d"))
+                brk_px = float(recent_brk.get("latest_breakout_price") or s_close.loc[brk_ts])
+
+                nearest_pos = int(np.argmin(np.abs(s_close.index - brk_ts)))
+                brk_vol_ratio = float(s_vol_ratio_4w.iloc[nearest_pos]) if len(s_vol_ratio_4w) > nearest_pos else float(recent_brk.get("vol_ratio_4w", 0.0))
+                brk_rs_val = float(s_mrs.iloc[nearest_pos]) if len(s_mrs) > nearest_pos else 0.0
+
+                brk_legend_label = f"최근돌파: {brk_date_str}, {brk_vol_ratio:.2f}배, RS {brk_rs_val:+.2f}%"
+                brk_info.update({
+                    "has_recent_breakout": True,
+                    "breakout_date": brk_ts,
+                    "breakout_date_str": brk_date_str,
+                    "breakout_price": brk_px,
+                    "breakout_vol_ratio_4w": brk_vol_ratio,
+                    "breakout_rs": brk_rs_val,
+                    "breakout_summary_text": brk_legend_label,
+                })
+
+                # 1) 주가 차트 해당일 삼각형 마커 (범례에도 표시)
+                fig.add_trace(
+                    go.Scatter(
+                        x=[brk_dt_val],
+                        y=[brk_px],
+                        mode="markers",
+                        name=brk_legend_label,
+                        marker=dict(
+                            symbol="triangle-up",
+                            size=15,
+                            color="#facc15",
+                            line=dict(color="#0f172a", width=1.5),
+                        ),
+                        hovertemplate=(
+                            f"최근 돌파일: {brk_date_str}<br>"
+                            f"돌파 종가: {brk_px:,.0f}원<br>"
+                            f"거래량(4주비): {brk_vol_ratio:.2f}배<br>"
+                            f"Mansfield RS: {brk_rs_val:+.2f}%<extra></extra>"
+                        ),
+                    ),
+                    row=1,
+                    col=1,
+                )
+
+                # 2) 4개 패널(주가, 거래량, Mansfield RS, 블로그 검색량) 모두에 점선 세로선 추가
+                for xref_name, yref_name in [
+                    ("x", "y domain"),
+                    ("x2", "y2 domain"),
+                    ("x3", "y3 domain"),
+                    ("x4", "y4 domain"),
+                ]:
+                    fig.add_shape(
+                        type="line",
+                        x0=brk_dt_val,
+                        x1=brk_dt_val,
+                        y0=0,
+                        y1=1,
+                        xref=xref_name,
+                        yref=yref_name,
+                        line=dict(color="#facc15", width=1.4, dash="dot"),
+                        opacity=0.9,
+                        layer="above",
+                    )
+
+                # 3) 주가 차트 좌측 상단 요약 배지
+                fig.add_annotation(
+                    x=0.012,
+                    y=0.95,
+                    xref="x domain",
+                    yref="y domain",
+                    text=f"<b>최근돌파: {brk_date_str}, {brk_vol_ratio:.2f}배, RS {brk_rs_val:+.2f}%</b>",
+                    showarrow=False,
+                    xanchor="left",
+                    yanchor="top",
+                    bgcolor="rgba(146, 64, 14, 0.92)",
+                    bordercolor="#facc15",
+                    borderwidth=1.2,
+                    borderpad=4,
+                    font=dict(size=11, color="#fef9c3"),
+                )
+
     fig.add_trace(
         go.Bar(
             x=blog_merged["dt"],
@@ -2158,8 +2256,8 @@ def _build_naver_style_4panel_chart(
         template="plotly_dark",
         paper_bgcolor="#0b1120",
         plot_bgcolor="#0f172a",
-        height=860,
-        margin=dict(l=55, r=20, t=120, b=50),
+        height=880,
+        margin=dict(l=55, r=20, t=132, b=50),
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.05, xanchor="left", x=0.0, font=dict(size=9.5)),
     )
