@@ -27,7 +27,7 @@ from firebase_store import is_firebase_configured, load_from_firebase, save_to_f
 # 사이드바 라디오 버튼에 표시될 메뉴명
 MENU_NAME = "navigator"
 FIREBASE_NODE_PATH = "navigator_tags"
-FIREBASE_BLOG_LINKS_PATH = "navigator_saved_blog_links"
+FIREBASE_BLOG_LINKS_PATH = "saved_links"
 KST = ZoneInfo("Asia/Seoul")
 FNGUIDE_URL_TEMPLATE = "https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}"
 
@@ -330,22 +330,153 @@ def _load_company_blog_links_from_firebase(code: str, name: str) -> list[dict]:
     return merged
 
 
-def _save_blog_links_to_firebase(blog_links_map: dict[str, list[dict]]) -> str:
+def _make_saved_link_id(now_kst: datetime, idx: int = 0) -> str:
+    base = now_kst.strftime("%Y%m%d%H%M%S%f")[:18]
+    return f"{base}_{idx}"
+
+
+def _fetch_raw_saved_links_from_firebase() -> dict[str, dict]:
+    """Firebase saved_links 노드에서 레코드 dict를 조회 (실패 시 로컬 캐시 폴백)"""
+    if is_firebase_configured():
+        remote = load_from_firebase(FIREBASE_BLOG_LINKS_PATH, default={})
+        if isinstance(remote, dict):
+            return {
+                str(k): v for k, v in remote.items()
+                if isinstance(v, dict)
+            }
+        if isinstance(remote, list):
+            out: dict[str, dict] = {}
+            for i, v in enumerate(remote):
+                if isinstance(v, dict):
+                    rid = str(v.get("id") or f"item_{i}")
+                    out[rid] = v
+            return out
+    if BLOG_LINKS_CACHE_FILE.exists():
+        try:
+            cached = json.loads(BLOG_LINKS_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(cached, dict):
+                return {str(k): v for k, v in cached.items() if isinstance(v, dict)}
+        except Exception:
+            pass
+    return {}
+
+
+def _save_blog_links_to_firebase(
+    entries: list[dict],
+    company_name: str,
+    company_code: str,
+    now_kst: datetime,
+) -> tuple[bool, str, int]:
+    """선택한 블로그 링크들을 Firebase `saved_links/{id}` 구조로 실제 저장"""
     _ensure_storage_dir()
-    cleaned = _normalize_blog_links_map(blog_links_map)
+    existing_map = _fetch_raw_saved_links_from_firebase()
+
+    existing_urls: set[str] = set()
+    for rec in existing_map.values():
+        u = str(rec.get("url") or rec.get("블로그링크") or rec.get("link") or "").strip()
+        if u:
+            existing_urls.add(u)
+
+    created_at_str = now_kst.strftime("%Y-%m-%d %H:%M")
+    added_records: dict[str, dict] = {}
+    added_cnt = 0
+
+    for idx, item in enumerate(entries):
+        url = str(item.get("url") or item.get("블로그링크") or "").strip()
+        if not url or url in existing_urls:
+            continue
+        existing_urls.add(url)
+        rid = _make_saved_link_id(now_kst, idx)
+        title = str(item.get("title") or item.get("제목") or company_name).strip()
+        post_date = str(item.get("date") or item.get("날짜") or "").strip()
+        record = {
+            "id": rid,
+            "company": company_name,
+            "code": company_code,
+            "date": post_date,
+            "title": title,
+            "url": url,
+            "memo": "자료찾기_FROM_NAVER 추천링크",
+            "created_at": created_at_str,
+        }
+        existing_map[rid] = record
+        added_records[rid] = record
+        added_cnt += 1
+
     try:
         BLOG_LINKS_CACHE_FILE.write_text(
-            json.dumps(cleaned, ensure_ascii=False, indent=2),
+            json.dumps(existing_map, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception:
         pass
 
-    if not is_firebase_configured():
-        return "로컬 캐시만 반영됨 (FIREBASE_DB_URL 미설정)"
+    if added_cnt == 0:
+        return True, "중복 링크로 신규 추가 건 없음", 0
 
-    ok, msg = save_to_firebase(FIREBASE_BLOG_LINKS_PATH, cleaned)
-    return msg if ok else f"로컬 캐시 완료 / {msg}"
+    if not is_firebase_configured():
+        return False, "FIREBASE_DB_URL 미설정(로컬 캐시만 저장됨)", added_cnt
+
+    # Firebase RTDB REST PATCH로 saved_links/{rid} 직접 저장 (save_to_firebase 실패 시 REST 직접 호출)
+    ok, msg = save_to_firebase(FIREBASE_BLOG_LINKS_PATH, existing_map)
+    if ok:
+        return True, f"Firebase {FIREBASE_BLOG_LINKS_PATH} 저장 완료", added_cnt
+
+    db_url = _nav_get_secret_or_env("FIREBASE_DB_URL", "").rstrip("/")
+    if db_url:
+        try:
+            patch_url = f"{db_url}/{FIREBASE_BLOG_LINKS_PATH}.json"
+            resp = requests.patch(patch_url, json=added_records, timeout=12)
+            if resp.status_code in (200, 204):
+                return True, f"Firebase {FIREBASE_BLOG_LINKS_PATH} PATCH 저장 완료", added_cnt
+            return False, f"Firebase 저장 실패 (HTTP {resp.status_code}: {resp.text[:120]})", added_cnt
+        except Exception as e:
+            return False, f"Firebase 저장 예외: {e}", added_cnt
+
+    return False, msg, added_cnt
+
+
+def _load_company_blog_links_from_firebase(code: str, name: str) -> list[dict]:
+    """Firebase `saved_links` 노드에서 해당 기업의 저장된 블로그 링크 전체 조회"""
+    c_key = str(code or "").strip()
+    n_key = str(name or "").strip()
+    raw_map = _fetch_raw_saved_links_from_firebase()
+
+    results: list[dict] = []
+    seen_urls: set[str] = set()
+
+    for rid, rec in raw_map.items():
+        if not isinstance(rec, dict):
+            continue
+        r_comp = str(rec.get("company") or rec.get("name") or "").strip()
+        r_code = str(rec.get("code") or "").strip()
+        r_title = str(rec.get("title") or "").strip()
+        r_url = str(rec.get("url") or rec.get("블로그링크") or rec.get("link") or "").strip()
+
+        matched = False
+        if c_key and r_code == c_key:
+            matched = True
+        elif n_key and (r_comp == n_key or r_comp.startswith(n_key) or n_key in r_comp):
+            matched = True
+
+        if not matched:
+            continue
+        if r_url and r_url in seen_urls:
+            continue
+        if r_url:
+            seen_urls.add(r_url)
+
+        results.append({
+            "id": str(rec.get("id") or rid),
+            "date": str(rec.get("date") or rec.get("created_at") or "")[:10],
+            "title": r_title or r_comp,
+            "url": r_url,
+            "memo": str(rec.get("memo") or ""),
+            "saved_at": str(rec.get("created_at") or rec.get("saved_at") or ""),
+        })
+
+    results.sort(key=lambda x: (x.get("saved_at", ""), x.get("date", "")), reverse=True)
+    return results
 
 
 def _parse_multi_items(raw_text: str) -> list[str]:
@@ -3131,17 +3262,13 @@ def render():
                 h_col3.markdown("**블로그링크**")
                 h_col4.markdown("**저장**")
 
-                blog_links_map: dict[str, list[dict]] = st.session_state.get("nav_saved_blog_links") or {}
-                comp_blog_key = sel_code or sel_name
-
+                raw_saved_links_map = _fetch_raw_saved_links_from_firebase()
                 saved_urls: set[str] = set()
-                for comp_items in blog_links_map.values():
-                    if isinstance(comp_items, list):
-                        for sl in comp_items:
-                            if isinstance(sl, dict):
-                                u_val = str(sl.get("url") or sl.get("블로그링크") or sl.get("link") or "").strip()
-                                if u_val:
-                                    saved_urls.add(u_val)
+                for sl in raw_saved_links_map.values():
+                    if isinstance(sl, dict):
+                        u_val = str(sl.get("url") or sl.get("블로그링크") or sl.get("link") or "").strip()
+                        if u_val:
+                            saved_urls.add(u_val)
 
                 checked_blog_rows: list[dict] = []
 
@@ -3185,30 +3312,20 @@ def render():
                     use_container_width=True,
                     disabled=len(checked_blog_rows) == 0,
                 ):
-                    added_cnt = 0
-                    updated_map = _normalize_blog_links_map(blog_links_map)
-                    comp_list = list(updated_map.get(comp_blog_key) or [])
-
-                    for item_b in checked_blog_rows:
-                        u = item_b["블로그링크"]
-                        if u and u not in saved_urls:
-                            saved_urls.add(u)
-                            comp_list.append({
-                                "date": item_b["날짜"],
-                                "title": item_b["제목"],
-                                "url": u,
-                                "code": sel_code,
-                                "name": sel_name,
-                                "saved_at": now_str,
-                            })
-                            added_cnt += 1
-
-                    updated_map[comp_blog_key] = comp_list
-                    save_msg = _save_blog_links_to_firebase(updated_map)
-                    st.session_state["nav_saved_blog_links"] = updated_map
-                    st.session_state["nav_flash_msg"] = (
-                        f"✅ **{sel_name}** 블로그 링크 **{added_cnt}건**을 Firebase(`{FIREBASE_BLOG_LINKS_PATH}`)에 저장했습니다 ({save_msg})."
+                    ok_save, save_msg, added_cnt = _save_blog_links_to_firebase(
+                        entries=checked_blog_rows,
+                        company_name=sel_name,
+                        company_code=sel_code,
+                        now_kst=now,
                     )
+                    if ok_save:
+                        st.session_state["nav_flash_msg"] = (
+                            f"✅ **{sel_name}** 블로그 링크 **{added_cnt}건**을 Firebase(`{FIREBASE_BLOG_LINKS_PATH}`)에 저장했습니다 ({save_msg})."
+                        )
+                    else:
+                        st.session_state["nav_flash_msg"] = (
+                            f"⚠️ **{sel_name}** 블로그 링크 저장 경고: {save_msg}"
+                        )
                     st.rerun()
 
                 # 선택 블로그 링크 저장 버튼 아래: Firebase에서 불러온 해당 기업 저장 블로그 링크 전체 표
