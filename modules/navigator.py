@@ -228,7 +228,7 @@ def _save_records(records: list[dict]) -> str:
     return msg if ok else f"로컬 저장 완료 / {msg}"
 
 
-BLOG_LINKS_CACHE_FILE = DATA_DIR / "navigator_saved_blog_links.json"
+BLOG_LINKS_CACHE_FILE = DATA_DIR / "recommended_links.json"
 
 
 def _normalize_blog_links_map(raw: object) -> dict[str, list[dict]]:
@@ -288,7 +288,7 @@ def _load_saved_blog_links() -> dict[str, list[dict]]:
 
 
 def _load_company_blog_links_from_firebase(code: str, name: str) -> list[dict]:
-    """Firebase 노드(navigator_saved_blog_links)에서 해당 기업의 저장된 블로그 링크 목록을 조회"""
+    """Firebase 노드(recommended_links)에서 해당 기업의 저장된 블로그 링크 목록을 조회"""
     c_key = str(code or "").strip()
     n_key = str(name or "").strip()
     keys_to_check = [k for k in (c_key, n_key) if k]
