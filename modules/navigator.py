@@ -1660,6 +1660,45 @@ def _nav_compute_mansfield_rs_daily(s_series: pd.Series, bench_series: pd.Series
         .fillna(0.0)
     )
 
+def _build_stage_blocks(index: pd.Index, stages) -> list[dict]:
+    if index is None or len(index) == 0 or stages is None:
+        return []
+
+    stage_arr = np.asarray(stages)
+    if stage_arr.ndim != 1 or len(stage_arr) == 0:
+        return []
+
+    n = min(len(index), len(stage_arr))
+    idx = index[:n]
+    stage_arr = stage_arr[:n]
+
+    blocks: list[dict] = []
+    start_idx = 0
+    cur_stage = stage_arr[0]
+
+    for i in range(1, n):
+        if stage_arr[i] != cur_stage:
+            blocks.append({
+                "stage": cur_stage,
+                "start_idx": start_idx,
+                "end_idx": i - 1,
+                "start_date": idx[start_idx],
+                "end_date": idx[i - 1],
+            })
+            start_idx = i
+            cur_stage = stage_arr[i]
+
+    # 마지막 구간 추가 (범위 보장)
+    if 0 <= start_idx < n:
+        blocks.append({
+            "stage": cur_stage,
+            "start_idx": start_idx,
+            "end_idx": n - 1,
+            "start_date": idx[start_idx],
+            "end_date": idx[n - 1],
+        })
+
+    return blocks
 
 def _build_naver_style_4panel_chart(
     result_df: pd.DataFrame,
