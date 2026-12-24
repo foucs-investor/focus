@@ -1,10 +1,14 @@
 # modules/navigator.py
-from datetime import datetime
+from datetime import datetime, timedelta
+import html
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import re
+import urllib.parse
 from urllib.parse import quote_plus
+import urllib.request
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -2433,6 +2437,404 @@ def render():
                         f"- **PEERS:** {sel_obj.get('peers') or '-'}"
                     )
 
+
+# ==============================================================================
+# 03_search_naver_2.py 기반 블로그 검색 & 4단 차트(주가/거래량/RS/블로그검색량)
+# ==============================================================================
+def _nav_get_secret_or_env(key: str, default: str = "") -> str:
+    try:
+        if hasattr(st, "secrets") and key in st.secrets:
+            val = str(st.secrets[key]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    env_val = str(os.environ.get(key, "")).strip()
+    return env_val if env_val else default
+
+
+def _nav_get_naver_credentials() -> tuple[str, str]:
+    client_id = _nav_get_secret_or_env("NAVER_CLIENT_ID", "")
+    client_secret = _nav_get_secret_or_env("NAVER_CLIENT_SECRET", "")
+    return client_id, client_secret
+
+
+def _nav_clean_html_text(text: str) -> str:
+    if not text:
+        return ""
+    no_tags = re.sub(r"<.*?>", "", str(text))
+    return html.unescape(no_tags).strip()
+
+
+def _nav_title_contains_keyword(title: str, keyword: str) -> bool:
+    if not title or not keyword:
+        return False
+    t_lower = title.lower()
+    k_lower = keyword.lower()
+    if k_lower in t_lower:
+        return True
+    t_nospace = re.sub(r"\s+", "", t_lower)
+    k_nospace = re.sub(r"\s+", "", k_lower)
+    return bool(k_nospace) and (k_nospace in t_nospace)
+
+
+def _nav_extract_blog_key(row: pd.Series) -> str:
+    for col in ("bloggerlink", "link"):
+        raw = str(row.get(col, "") or "").strip()
+        if not raw:
+            continue
+        parsed = urllib.parse.urlparse(raw)
+        host = parsed.netloc.lower().replace("www.", "")
+        path_parts = [p for p in parsed.path.split("/") if p]
+        if "blog.naver.com" in host and path_parts:
+            return f"naver:{path_parts[0].lower()}"
+        if "tistory.com" in host:
+            return f"tistory:{host}"
+        if host and path_parts:
+            return f"{host}/{path_parts[0].lower()}"
+        if host:
+            return host
+    return str(row.get("link", ""))
+
+
+def _nav_search_naver_blog(query: str, client_id: str, client_secret: str, display: int = 100, start: int = 1) -> list[dict]:
+    if not client_id or not client_secret:
+        return []
+    enc_text = urllib.parse.quote(query)
+    url = (
+        f"https://openapi.naver.com/v1/search/blog.json"
+        f"?query={enc_text}&display={display}&start={start}&sort=date"
+    )
+    req = urllib.request.Request(url)
+    req.add_header("X-Naver-Client-Id", client_id)
+    req.add_header("X-Naver-Client-Secret", client_secret)
+    try:
+        resp = urllib.request.urlopen(req, timeout=12)
+        if resp.getcode() == 200:
+            return json.loads(resp.read().decode("utf-8")).get("items", [])
+        return []
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _nav_fetch_company_blogs(query: str, months: int = 6, max_fetch: int = 300, only_latest_per_blog: bool = True) -> pd.DataFrame:
+    client_id, client_secret = _nav_get_naver_credentials()
+    clean_kw = (query or "").strip()
+    if not clean_kw or not client_id or not client_secret:
+        return pd.DataFrame(columns=["날짜", "제목", "블로그링크"])
+
+    now_kst = datetime.now(KST).replace(tzinfo=None)
+    cutoff_ts = pd.Timestamp(now_kst) - pd.DateOffset(months=months)
+    end_cutoff_ts = pd.Timestamp(now_kst.strftime("%Y-%m-%d"))
+
+    collected: list[dict] = []
+    seen_keys: set[str] = set()
+
+    def _add(items: list[dict]) -> None:
+        for it in items:
+            link = str(it.get("link", "") or "").strip()
+            title = str(it.get("title", "") or "").strip()
+            pdate = str(it.get("postdate", "") or "").strip()
+            k = link or f"{title}|{pdate}"
+            if k not in seen_keys:
+                seen_keys.add(k)
+                collected.append(it)
+
+    limit = min(max_fetch, 1000)
+    for start in range(1, limit + 1, 100):
+        disp = min(100, limit - start + 1)
+        items = _nav_search_naver_blog(clean_kw, client_id, client_secret, display=disp, start=start)
+        if not items:
+            break
+        _add(items)
+        if len(items) < disp:
+            break
+
+    # 최근 2개월 구간 월별 보완
+    cur = datetime(now_kst.year, now_kst.month, 1)
+    for _ in range(min(3, months)):
+        ym_dot = cur.strftime("%Y.%m")
+        items = _nav_search_naver_blog(f"{clean_kw} {ym_dot}", client_id, client_secret, display=100, start=1)
+        if items:
+            _add(items)
+        cur = datetime(cur.year - 1, 12, 1) if cur.month == 1 else datetime(cur.year, cur.month - 1, 1)
+
+    if not collected:
+        return pd.DataFrame(columns=["날짜", "제목", "블로그링크"])
+
+    df = pd.DataFrame(collected)
+    if "link" in df.columns:
+        df = df.drop_duplicates(subset=["link"], keep="first")
+    df["postDate"] = pd.to_datetime(df.get("postdate", ""), format="%Y%m%d", errors="coerce")
+    df = df.dropna(subset=["postDate"])
+    df = df[(df["postDate"] >= cutoff_ts) & (df["postDate"] <= end_cutoff_ts)]
+    if df.empty:
+        return pd.DataFrame(columns=["날짜", "제목", "블로그링크"])
+
+    df["clean_title"] = df["title"].apply(_nav_clean_html_text)
+    df = df[df["clean_title"].apply(lambda t: _nav_title_contains_keyword(t, clean_kw))]
+    if df.empty:
+        return pd.DataFrame(columns=["날짜", "제목", "블로그링크"])
+
+    df = df.sort_values("postDate", ascending=False)
+    if only_latest_per_blog:
+        df["_blog_key"] = df.apply(_nav_extract_blog_key, axis=1)
+        df = df.drop_duplicates(subset=["_blog_key"], keep="first")
+
+    out = df[["postDate", "clean_title", "link"]].copy()
+    out["날짜"] = out["postDate"].dt.strftime("%Y-%m-%d")
+    out.rename(columns={"clean_title": "제목", "link": "블로그링크"}, inplace=True)
+    return out[["날짜", "제목", "블로그링크"]].reset_index(drop=True)
+
+
+def _nav_compute_vol_ratio_4w(vol_s: pd.Series) -> pd.Series:
+    v_clean = pd.to_numeric(vol_s, errors="coerce").fillna(0.0)
+    win_20 = v_clean.shift(1).rolling(window=20, min_periods=5).mean()
+    win_4 = v_clean.shift(1).rolling(window=4, min_periods=1).mean()
+    avg_prior = win_20.combine_first(win_4)
+    ratio = np.where(avg_prior > 0, v_clean / avg_prior, 0.0)
+    return pd.Series(ratio, index=v_clean.index, dtype=float)
+
+
+def _nav_compute_mansfield_rs_daily(s_series: pd.Series, bench_series: pd.Series) -> pd.Series:
+    s_clean = pd.to_numeric(s_series, errors="coerce").ffill().bfill()
+    if bench_series is None or bench_series.empty:
+        return pd.Series(0.0, index=s_series.index, dtype=float)
+    b_clean = pd.to_numeric(bench_series, errors="coerce").ffill().bfill()
+    bench_aligned = b_clean.reindex(s_series.index).ffill().bfill()
+    rs_ratio = s_clean / bench_aligned.replace(0.0, np.nan)
+    rs_ratio = rs_ratio.replace([np.inf, -np.inf], np.nan).ffill().bfill()
+    rs_ma = rs_ratio.rolling(window=252, min_periods=40).mean()
+    mrs = ((rs_ratio / rs_ma.replace(0.0, np.nan)) - 1.0) * 100.0
+    return (
+        mrs.replace([np.inf, -np.inf], np.nan)
+        .interpolate(method="linear", limit_direction="both")
+        .fillna(0.0)
+    )
+
+
+def _build_naver_style_4panel_chart(
+    result_df: pd.DataFrame,
+    ohlcv_df: pd.DataFrame,
+    bench_series: pd.Series,
+    bench_label: str,
+    keyword: str,
+    ticker: str,
+    end_date: datetime,
+) -> tuple[go.Figure, dict]:
+    price_start_dt = pd.Timestamp(end_date) - timedelta(days=365)
+    price_end_dt = pd.Timestamp(end_date)
+    all_dates_idx = pd.date_range(start=price_start_dt.normalize(), end=price_end_dt.normalize(), freq="D")
+    base_df = pd.DataFrame({"Date": all_dates_idx.strftime("%Y-%m-%d")})
+
+    if result_df is not None and not result_df.empty and "날짜" in result_df.columns:
+        blog_counts = result_df.groupby("날짜").size().reset_index(name="블로그건수").rename(columns={"날짜": "Date"})
+    else:
+        blog_counts = pd.DataFrame(columns=["Date", "블로그건수"])
+
+    blog_merged = pd.merge(base_df, blog_counts, on="Date", how="left")
+    blog_merged["블로그건수"] = blog_merged["블로그건수"].fillna(0).astype(int)
+    blog_merged["dt"] = pd.to_datetime(blog_merged["Date"])
+
+    brk_info = {
+        "has_recent_breakout": False,
+        "breakout_summary_text": "",
+        "curr_vol_ratio_4w": 0.0,
+        "curr_rs": 0.0,
+    }
+
+    fig = make_subplots(
+        rows=4,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.085,
+        row_heights=[0.42, 0.18, 0.18, 0.22],
+        subplot_titles=(
+            f"주가 차트 ({ticker} · 주가 / 이동평균선 / 주가 단계)",
+            "거래량 (최근 4주 평균 대비 배수)",
+            f"Mansfield RS (vs {bench_label}, %)",
+            "블로그 검색량",
+        ),
+    )
+
+    mrs_y_min, mrs_y_max = -15.0, 15.0
+
+    if ohlcv_df is not None and not ohlcv_df.empty and "Close" in ohlcv_df.columns:
+        df_s = ohlcv_df.copy()
+        df_s.index = pd.to_datetime(df_s.index)
+        df_s = df_s.sort_index()
+        close_full = pd.to_numeric(df_s["Close"], errors="coerce").dropna()
+        vol_full = pd.to_numeric(df_s.get("Volume", 0.0), errors="coerce").reindex(close_full.index).fillna(0.0)
+        ma50_full = close_full.rolling(window=50, min_periods=10).mean()
+        ma150_full = close_full.rolling(window=150, min_periods=30).mean()
+        ma200_full = close_full.rolling(window=200, min_periods=40).mean()
+        mrs_full = _nav_compute_mansfield_rs_daily(close_full, bench_series)
+
+        mask = (close_full.index >= price_start_dt) & (close_full.index <= price_end_dt)
+        s_close = close_full.loc[mask]
+        s_vol = vol_full.loc[mask]
+        s_ma50 = ma50_full.loc[mask]
+        s_ma150 = ma150_full.loc[mask]
+        s_ma200 = ma200_full.loc[mask]
+        s_mrs = mrs_full.loc[mask]
+
+        if not s_close.empty:
+            s_vol_ratio_4w = _nav_compute_vol_ratio_4w(s_vol)
+            stages = _classify_stage_sequence(s_close, s_ma150.combine_first(s_ma50), slope_lookback=20)
+            stage_series = pd.Series(stages, index=s_close.index, dtype=str)
+            stage_blocks = _build_stage_blocks(s_close.index, stages)
+
+            for blk in stage_blocks:
+                st_lbl = blk["stage"]
+                style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE["데이터 부족"])
+                fig.add_vrect(
+                    x0=blk["start_date"],
+                    x1=blk["end_date"],
+                    fillcolor=style["fill"],
+                    line_width=0,
+                    layer="below",
+                    row=1,
+                    col=1,
+                )
+                if (blk["end_idx"] - blk["start_idx"] + 1) >= 20:
+                    mid_dt = blk["start_date"] + (blk["end_date"] - blk["start_date"]) / 2
+                    fig.add_annotation(
+                        x=mid_dt,
+                        y=1.0,
+                        yref="y domain",
+                        text=style["short"],
+                        showarrow=False,
+                        yshift=5,
+                        font=dict(size=9, color=style["line"]),
+                    )
+
+            seen_stages: set[str] = set()
+            for blk in stage_blocks:
+                s_i = blk["start_idx"]
+                e_i = min(len(s_close) - 1, blk["end_idx"] + 1)
+                seg = s_close.iloc[s_i : e_i + 1]
+                if seg.empty:
+                    continue
+                st_lbl = blk["stage"]
+                style = STAGE_VISUAL_STYLE.get(st_lbl, STAGE_VISUAL_STYLE["데이터 부족"])
+                show_leg = st_lbl not in seen_stages
+                seen_stages.add(st_lbl)
+                fig.add_trace(
+                    go.Scatter(
+                        x=seg.index,
+                        y=seg.values,
+                        mode="lines",
+                        name=st_lbl,
+                        legendgroup=st_lbl,
+                        showlegend=show_leg,
+                        line=dict(color=style["line"], width=2.2),
+                        customdata=stage_series.iloc[s_i : e_i + 1].tolist(),
+                        hovertemplate="날짜: %{x|%Y-%m-%d}<br>주가: %{y:,.0f}원<br>단계: %{customdata}<extra></extra>",
+                    ),
+                    row=1,
+                    col=1,
+                )
+
+            for m_s, m_lbl, m_col, m_dash in [
+                (s_ma150, "150일선", "#f97316", "dash"),
+                (s_ma50, "50일선", "#38bdf8", "dot"),
+                (s_ma200, "200일선", "#a855f7", "dashdot"),
+            ]:
+                if m_s.notna().any():
+                    fig.add_trace(
+                        go.Scatter(
+                            x=m_s.index,
+                            y=m_s.values,
+                            mode="lines",
+                            name=m_lbl,
+                            line=dict(color=m_col, width=1.6, dash=m_dash),
+                            hovertemplate=f"날짜: %{{x|%Y-%m-%d}}<br>{m_lbl}: %{{y:,.0f}}원<extra></extra>",
+                        ),
+                        row=1,
+                        col=1,
+                    )
+
+            close_arr = s_close.to_numpy(dtype=float)
+            prev_arr = np.roll(close_arr, 1)
+            prev_arr[0] = close_arr[0]
+            vol_colors = ["#22c55e" if c >= p else "#ef4444" for c, p in zip(close_arr, prev_arr)]
+
+            fig.add_trace(
+                go.Bar(
+                    x=s_vol.index,
+                    y=s_vol.to_numpy(dtype=float),
+                    name="거래량 (4주평균비)",
+                    marker=dict(color=vol_colors, opacity=0.75),
+                    customdata=s_vol_ratio_4w.to_numpy(dtype=float),
+                    hovertemplate="날짜: %{x|%Y-%m-%d}<br>거래량: %{y:,.0f}주<br>최근 4주 평균 대비: %{customdata:.2f}배<extra></extra>",
+                ),
+                row=2,
+                col=1,
+            )
+
+            mrs_arr = s_mrs.to_numpy(dtype=float)
+            mrs_finite = mrs_arr[np.isfinite(mrs_arr)]
+            if mrs_finite.size > 0:
+                abs_b = max(abs(float(np.min(mrs_finite))), abs(float(np.max(mrs_finite))), 5.0)
+                mrs_y_min, mrs_y_max = -abs_b * 1.15, abs_b * 1.15
+                fig.add_hrect(y0=0.0, y1=mrs_y_max, fillcolor="rgba(16, 185, 129, 0.08)", line_width=0, row=3, col=1)
+                fig.add_hrect(y0=mrs_y_min, y1=0.0, fillcolor="rgba(239, 68, 68, 0.08)", line_width=0, row=3, col=1)
+                fig.add_hline(y=0.0, line=dict(color="#38bdf8", width=1.1, dash="solid"), row=3, col=1)
+
+            fig.add_trace(
+                go.Scatter(
+                    x=s_mrs.index,
+                    y=mrs_arr,
+                    mode="lines",
+                    name=f"Mansfield RS ({bench_label})",
+                    line=dict(color="#eab308", width=2.0),
+                    hovertemplate=f"날짜: %{{x|%Y-%m-%d}}<br>Mansfield RS ({bench_label}): %{{y:+.2f}}%<extra></extra>",
+                ),
+                row=3,
+                col=1,
+            )
+
+            brk_info["curr_vol_ratio_4w"] = float(s_vol_ratio_4w.iloc[-1]) if not s_vol_ratio_4w.empty else 0.0
+            brk_info["curr_rs"] = float(s_mrs.iloc[-1]) if not s_mrs.empty else 0.0
+
+    fig.add_trace(
+        go.Bar(
+            x=blog_merged["dt"],
+            y=blog_merged["블로그건수"],
+            name="블로그 검색량 (건)",
+            marker=dict(color="#22c55e"),
+            hovertemplate="날짜: %{x|%Y-%m-%d}<br>블로그 검색량: %{y}건<extra></extra>",
+        ),
+        row=4,
+        col=1,
+    )
+
+    fig.update_layout(
+        title=dict(
+            text=f"<b>📈 {keyword} — 주가 · 거래량(4주비) · Mansfield RS · 블로그 검색량</b>",
+            font=dict(size=14, color="#f8fafc"),
+            x=0.01,
+            y=0.988,
+        ),
+        template="plotly_dark",
+        paper_bgcolor="#0b1120",
+        plot_bgcolor="#0f172a",
+        height=860,
+        margin=dict(l=55, r=20, t=120, b=50),
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.05, xanchor="left", x=0.0, font=dict(size=9.5)),
+    )
+    for r_idx in (1, 2, 3, 4):
+        fig.update_xaxes(type="date", range=[price_start_dt, price_end_dt], showgrid=True, gridcolor="rgba(148, 163, 184, 0.12)", row=r_idx, col=1)
+    fig.update_yaxes(title_text="주가 (원)", tickformat=",", row=1, col=1)
+    fig.update_yaxes(title_text="거래량 (주)", tickformat=",", row=2, col=1)
+    fig.update_yaxes(title_text="RS (%)", ticksuffix="%", tickformat=".1f", autorange=False, range=[mrs_y_min, mrs_y_max], row=3, col=1)
+    max_cnt = max(int(blog_merged["블로그건수"].max()), 1)
+    fig.update_yaxes(title_text="검색량 (건)", range=[0, max_cnt * 1.25], dtick=max(1, max_cnt // 4), row=4, col=1)
+
+    return fig, brk_info
+
     # --------------------------------------------------------------------------
     # 우측: 선택된 기업의 13_RS.py 기반 주가 차트 & FnGuide 재무제표 링크
     # --------------------------------------------------------------------------
@@ -2502,14 +2904,72 @@ def render():
                     timeframe=chart_tf,
                 )
 
-            if chart_item is None:
-                st.warning(f"{sel_name}({sel_code})의 시세 데이터가 부족하여 차트를 그릴 수 없습니다.")
-                st.markdown(f"👉 [FnGuide 재무제표 바로가기 ↗]({_build_fnguide_url(sel_code)})")
-            else:
+            now_kst_chart = datetime.now(KST).replace(tzinfo=None)
+            bench_series_daily = (
+                kosdaq_daily if _is_kosdaq_market(sel_market) else kospi_daily
+            )
+            bench_lbl_daily = "KOSDAQ" if _is_kosdaq_market(sel_market) else "KOSPI"
+
+            c_b1, c_b2 = st.columns([1.4, 1.0])
+            with c_b1:
+                blog_months = st.selectbox(
+                    "블로그 수집 기간",
+                    options=[3, 6, 12],
+                    index=1,
+                    format_func=lambda m: f"최근 {m}개월",
+                    key=f"nav_blog_months_{sel_code}",
+                )
+            with c_b2:
+                blog_only_latest = st.checkbox(
+                    "블로그별 최신 1건",
+                    value=True,
+                    key=f"nav_blog_latest_{sel_code}",
+                )
+
+            blog_df = _nav_fetch_company_blogs(
+                query=sel_name,
+                months=blog_months,
+                max_fetch=300,
+                only_latest_per_blog=blog_only_latest,
+            )
+
+            if chart_item is not None:
                 _render_company_header(chart_item)
-                fig = _build_plotly_chart(chart_item)
-                st.plotly_chart(
-                    fig,
+
+            fig_4p, brk_4p = _build_naver_style_4panel_chart(
+                result_df=blog_df,
+                ohlcv_df=ohlcv_df,
+                bench_series=bench_series_daily,
+                bench_label=bench_lbl_daily,
+                keyword=sel_name,
+                ticker=sel_code,
+                end_date=now_kst_chart,
+            )
+            st.plotly_chart(
+                fig_4p,
+                use_container_width=True,
+                key=f"nav_4panel_chart_{sel_code}_{blog_months}_{blog_only_latest}",
+            )
+
+            st.markdown("---")
+            st.subheader(f"📋 블로그 검색 결과 (수집결과목록 · {len(blog_df)}건)")
+            client_id_chk, client_secret_chk = _nav_get_naver_credentials()
+            if not client_id_chk or not client_secret_chk:
+                st.info(
+                    "네이버 블로그 API 키(`NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`)가 설정되지 않아 "
+                    "수집결과목록이 비어 있습니다. Secrets 또는 환경변수에 키를 등록해 주세요."
+                )
+            elif blog_df.empty:
+                st.info(f"최근 {blog_months}개월 내 '{sel_name}' 제목 일치 블로그 검색 결과가 없습니다.")
+            else:
+                st.dataframe(
+                    blog_df,
                     use_container_width=True,
-                    key=f"nav_plotly_chart_{sel_code}_{chart_tf}",
+                    hide_index=True,
+                    height=360,
+                    column_config={
+                        "날짜": st.column_config.TextColumn("날짜", width="small"),
+                        "제목": st.column_config.TextColumn("제목", width="large"),
+                        "블로그링크": st.column_config.LinkColumn("블로그링크", display_text="링크 이동"),
+                    },
                 )
