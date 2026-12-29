@@ -22,32 +22,7 @@ HEADERS = {
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
-# 한국 대표 섹터/업종 ETF(KODEX / TIGER / RISE 등) - WI26 및 주요 업종 흐름 추적용
-# 네이버 금융 HTML 크롤링이 차단될 때에도 yfinance/네이버 fchart 월봉으로 안정적으로 수집
-SECTOR_ETF_UNIVERSE = [
-    {"섹터": "반도체", "코드": "091160", "ETF명": "KODEX 반도체"},
-    {"섹터": "2차전지", "코드": "305720", "ETF명": "KODEX 2차전지산업"},
-    {"섹터": "자동차", "코드": "091180", "ETF명": "KODEX 자동차"},
-    {"섹터": "화학", "코드": "117460", "ETF명": "KODEX 에너지화학"},
-    {"섹터": "철강소재", "코드": "117680", "ETF명": "KODEX 철강"},
-    {"섹터": "바이오/헬스케어", "코드": "244580", "ETF명": "KODEX 바이오"},
-    {"섹터": "은행", "코드": "091170", "ETF명": "KODEX 은행"},
-    {"섹터": "증권", "코드": "102970", "ETF명": "KODEX 증권"},
-    {"섹터": "보험", "코드": "140700", "ETF명": "KODEX 보험"},
-    {"섹터": "건설", "코드": "117700", "ETF명": "KODEX 건설"},
-    {"섹터": "조선", "코드": "329200", "ETF명": "TIGER Fn반도체 외 대체 -> TIGER 200중공업"},
-    {"섹터": "기계장비", "코드": "140710", "ETF명": "KODEX 기계장비"},
-    {"섹터": "운송/물류", "코드": "140720", "ETF명": "KODEX 운송"},
-    {"섹터": "미디어/엔터", "코드": "228800", "ETF명": "TIGER 미디어콘텐츠"},
-    {"섹터": "필수소비재", "코드": "227560", "ETF명": "TIGER 생활소비재"},
-    {"섹터": "IT가전/하드웨어", "코드": "139260", "ETF명": "TIGER 200 IT"},
-    {"섹터": "코스피200", "코드": "069500", "ETF명": "KODEX 200"},
-    {"섹터": "코스닥150", "코드": "229200", "ETF명": "KODEX 코스닥150"},
-    {"섹터": "방산/우주", "코드": "466920", "ETF명": "TIGER 우주방산"},
-    {"섹터": "전력기기/원전", "코드": "360750", "ETF명": "TIGER 미국S&P500 외 국내전력"},
-]
-
-# 실제 상장 ETF 코드 정제 (위 11번/20번은 아래 CLEAN_SECTOR_ETF_UNIVERSE 사용)
+# 한국 대표 섹터/업종 ETF 유니버스
 CLEAN_SECTOR_ETF_UNIVERSE = [
     {"섹터": "반도체", "코드": "091160", "ETF명": "KODEX 반도체"},
     {"섹터": "2차전지", "코드": "305720", "ETF명": "KODEX 2차전지산업"},
@@ -69,6 +44,145 @@ CLEAN_SECTOR_ETF_UNIVERSE = [
     {"섹터": "코스피200", "코드": "069500", "ETF명": "KODEX 200"},
     {"섹터": "코스닥150", "코드": "229200", "ETF명": "KODEX 코스닥150"},
 ]
+
+# 섹터별 대표 구성기업 (네이버 fchart 월봉 조회용)
+SECTOR_CONSTITUENTS: dict[str, list[tuple[str, str]]] = {
+    "반도체": [
+        ("005930", "삼성전자"),
+        ("000660", "SK하이닉스"),
+        ("042700", "한미반도체"),
+        ("403870", "HPSP"),
+        ("058470", "리노공업"),
+        ("005380_skip", "삼성전기") if False else ("009150", "삼성전기"),
+    ],
+    "2차전지": [
+        ("373220", "LG에너지솔루션"),
+        ("006400", "삼성SDI"),
+        ("086520", "에코프로"),
+        ("247540", "에코프로비엠"),
+        ("003670", "포스코퓨처엠"),
+        ("051910", "LG화학"),
+    ],
+    "자동차": [
+        ("005380", "현대차"),
+        ("000270", "기아"),
+        ("012330", "현대모비스"),
+        ("204320", "만도(HL만도)") if False else ("204320", "HL만도"),
+        ("011210", "현대위아"),
+    ],
+    "화학": [
+        ("051910", "LG화학"),
+        ("010950", "S-Oil"),
+        ("011170", "롯데케미칼"),
+        ("009830", "한화솔루션"),
+        ("078930", "GS"),
+    ],
+    "철강": [
+        ("005490", "POSCO홀딩스"),
+        ("004020", "현대제철"),
+        ("001230", "동국홀딩스"),
+        ("002240", "고려아연"),
+        ("010130", "고려아연우") if False else ("016380", "KG스틸"),
+    ],
+    "바이오/헬스케어": [
+        ("207940", "삼성바이오로직스"),
+        ("068270", "셀트리온"),
+        ("196170", "알테오젠"),
+        ("145020", "휴젤"),
+        ("326030", "SK바이오팜"),
+    ],
+    "은행": [
+        ("105560", "KB금융"),
+        ("055550", "신한지주"),
+        ("086790", "하나금융지주"),
+        ("316140", "우리금융지주"),
+        ("024110", "기업은행"),
+    ],
+    "증권": [
+        ("006800", "미래에셋증권"),
+        ("016360", "삼성증권"),
+        ("039490", "키움증권"),
+        ("071050", "한국금융지주"),
+        ("003450_skip", "현대증권") if False else ("005940", "NH투자증권"),
+    ],
+    "보험": [
+        ("032830", "삼성생명"),
+        ("000810", "삼성화재"),
+        ("005830", "DB손해보험"),
+        ("088350", "한화생명"),
+        ("001450", "현대해상"),
+    ],
+    "건설": [
+        ("000720", "현대건설"),
+        ("047040", "대우건설"),
+        ("028050", "삼성E&A"),
+        ("006360", "GS건설"),
+        ("034730_skip", "SK") if False else ("051600", "한전KPS") if False else ("012630", "HDC"),
+    ],
+    "조선/중공업": [
+        ("009540", "HD한국조선해양"),
+        ("329180", "HD현대중공업"),
+        ("042660", "한화오션"),
+        ("010140", "삼성중공업"),
+        ("000150", "두산"),
+    ],
+    "기계장비": [
+        ("348370", "엔켐") if False else ("034020", "두산에너빌리티"),
+        ("267260", "HD현대일렉트릭"),
+        ("298040", "효성중공업"),
+        ("006260", "LS"),
+        ("079550", "LIG넥스원"),
+    ],
+    "운송": [
+        ("003490", "대한항공"),
+        ("011200", "HMM"),
+        ("086280", "현대글로비스"),
+        ("028670", "팬오션"),
+        ("000120", "CJ대한통운"),
+    ],
+    "미디어/엔터": [
+        ("035900", "JYP Ent."),
+        ("041510", "에스엠"),
+        ("122870", "와이지엔터테인먼트"),
+        ("352820", "하이브"),
+        ("030000", "제일기획"),
+    ],
+    "필수소비재": [
+        ("097950", "CJ제일제당"),
+        ("051900", "LG생활건강"),
+        ("090430", "아모레퍼시픽"),
+        ("271560", "오리온"),
+        ("004370", "농심"),
+    ],
+    "IT/가전": [
+        ("005930", "삼성전자"),
+        ("066570", "LG전자"),
+        ("009150", "삼성전기"),
+        ("035420", "NAVER"),
+        ("035720", "카카오"),
+    ],
+    "방산/우주": [
+        ("012450", "한화에어로스페이스"),
+        ("047810", "한국항공우주"),
+        ("079550", "LIG넥스원"),
+        ("064350", "현대로템"),
+        ("272210", "한화시스템"),
+    ],
+    "코스피200": [
+        ("005930", "삼성전자"),
+        ("000660", "SK하이닉스"),
+        ("207940", "삼성바이오로직스"),
+        ("005380", "현대차"),
+        ("105560", "KB금융"),
+    ],
+    "코스닥150": [
+        ("196170", "알테오젠"),
+        ("247540", "에코프로비엠"),
+        ("086520", "에코프로"),
+        ("058470", "리노공업"),
+        ("403870", "HPSP"),
+    ],
+}
 
 
 def _fetch_fchart_monthly_closes(code: str, count: int = 30) -> dict[str, float]:
@@ -100,7 +214,7 @@ def _fetch_fchart_monthly_closes(code: str, count: int = 30) -> dict[str, float]
     return closes
 
 
-def _fetch_yfinance_monthly_closes(code: str, months_back: int = 12) -> dict[str, float]:
+def _fetch_yfinance_monthly_closes(code: str) -> dict[str, float]:
     try:
         import yfinance as yf
     except ImportError:
@@ -129,11 +243,11 @@ def _fetch_yfinance_monthly_closes(code: str, months_back: int = 12) -> dict[str
 
 
 @st.cache_data(ttl=3600 * 3, show_spinner=False)
-def fetch_sector_monthly_returns(code: str, months_back: int = 3) -> tuple[dict[str, float], str]:
+def fetch_monthly_returns_by_code(code: str, months_back: int = 3) -> tuple[dict[str, float], str]:
     closes = _fetch_fchart_monthly_closes(code, count=max(18, months_back + 8))
     source = "naver_fchart"
     if len(closes) < 2:
-        closes = _fetch_yfinance_monthly_closes(code, months_back=months_back)
+        closes = _fetch_yfinance_monthly_closes(code)
         source = "yfinance"
 
     if len(closes) < 2:
@@ -147,46 +261,6 @@ def fetch_sector_monthly_returns(code: str, months_back: int = 3) -> tuple[dict[
         if prev_px > 0:
             rets[cur_ym] = round((cur_px / prev_px - 1.0) * 100.0, 2)
     return rets, source
-
-
-def _parse_uploaded_returns(uploaded_file, months_back: int) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
-    name = uploaded_file.name.lower()
-    df = pd.read_csv(uploaded_file, dtype=str) if name.endswith(".csv") else pd.read_excel(uploaded_file, dtype=str)
-    if df is None or df.empty:
-        return pd.DataFrame(), pd.DataFrame(), []
-
-    cols = list(df.columns)
-    wi_col = next((c for c in cols if "WI26" in str(c).upper()), cols[4] if len(cols) > 4 else cols[0])
-    code_col = next((c for c in cols if "종목코드" in str(c) or "코드" in str(c)), cols[0])
-
-    month_map: dict[str, str] = {}
-    for c in cols:
-        m = re.search(r"(20\d{2})[-./]?(0[1-9]|1[0-2])", str(c))
-        if m:
-            month_map[f"{m.group(1)}-{m.group(2)}"] = c
-
-    if not month_map:
-        return pd.DataFrame(), pd.DataFrame(), []
-
-    target_yms = sorted(month_map.keys())[-months_back:]
-    rows = []
-    for _, r in df.iterrows():
-        sector = str(r.get(wi_col) or "").strip() or "미분류"
-        code = str(r.get(code_col) or "").strip()
-        for ym in target_yms:
-            raw_v = str(r.get(month_map[ym]) or "").replace("%", "").replace(",", "").strip()
-            try:
-                val = float(raw_v)
-            except ValueError:
-                continue
-            rows.append({"업종명": sector, "코드": code, "월": ym, "수익률(%)": val})
-
-    if not rows:
-        return pd.DataFrame(), pd.DataFrame(), []
-
-    df_long = pd.DataFrame(rows).groupby(["업종명", "월"], as_index=False)["수익률(%)"].mean()
-    df_wide = _build_wide_table(df_long, target_yms)
-    return df_wide, df_long, target_yms
 
 
 def _build_wide_table(df_long: pd.DataFrame, target_yms: list[str]) -> pd.DataFrame:
@@ -240,12 +314,88 @@ def build_monthly_top5_tables(df_long: pd.DataFrame, target_yms: list[str], top_
     return pd.DataFrame(pivot_rows), df_detail
 
 
-def to_excel_bytes(df_wide: pd.DataFrame, df_pivot: pd.DataFrame, df_detail: pd.DataFrame) -> io.BytesIO:
+def collect_sector_etf_returns(months_back: int = 3, max_workers: int = 8):
+    records: list[dict] = []
+    source_counts: dict[str, int] = {}
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(fetch_monthly_returns_by_code, item["코드"], months_back): item
+            for item in CLEAN_SECTOR_ETF_UNIVERSE
+        }
+        for fut in as_completed(futures):
+            item = futures[fut]
+            try:
+                rets, src = fut.result()
+                source_counts[src] = source_counts.get(src, 0) + 1
+                for ym, val in rets.items():
+                    records.append({"업종명": item["섹터"], "월": ym, "수익률(%)": val})
+            except Exception:
+                continue
+
+    if not records:
+        return pd.DataFrame(), pd.DataFrame(), [], source_counts
+
+    df_all_long = pd.DataFrame(records)
+    avail_yms = sorted(df_all_long["월"].unique().tolist())
+    target_yms = avail_yms[-months_back:] if len(avail_yms) >= months_back else avail_yms
+    df_long = df_all_long[df_all_long["월"].isin(target_yms)].copy()
+    df_wide = _build_wide_table(df_long, target_yms)
+    return df_wide, df_long, target_yms, source_counts
+
+
+@st.cache_data(ttl=3600 * 3, show_spinner=False)
+def collect_sector_constituent_returns(sector_name: str, target_yms: tuple[str, ...]) -> pd.DataFrame:
+    items = SECTOR_CONSTITUENTS.get(sector_name, [])
+    if not items:
+        return pd.DataFrame()
+
+    months_back = len(target_yms) if target_yms else 3
+    rows = []
+
+    def _job(code: str, name: str):
+        rets, src = fetch_monthly_returns_by_code(code, months_back=months_back)
+        rec = {"종목코드": code, "종목명": name, "출처": src}
+        vals = []
+        for ym in target_yms:
+            v = rets.get(ym, np.nan)
+            rec[ym] = v
+            if pd.notna(v):
+                vals.append(float(v))
+        rec["기간평균(%)"] = round(sum(vals) / len(vals), 2) if vals else np.nan
+        if vals:
+            acc = 1.0
+            for v in vals:
+                acc *= (1.0 + v / 100.0)
+            rec["기간누적(%)"] = round((acc - 1.0) * 100.0, 2)
+        else:
+            rec["기간누적(%)"] = np.nan
+        return rec
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(_job, code, name) for code, name in items]
+        for f in as_completed(futs):
+            try:
+                rows.append(f.result())
+            except Exception:
+                continue
+
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    cols = ["종목코드", "종목명"] + list(target_yms) + ["기간평균(%)", "기간누적(%)", "출처"]
+    cols = [c for c in cols if c in df.columns]
+    return df[cols].sort_values(by="기간평균(%)", ascending=False).reset_index(drop=True)
+
+
+def to_excel_bytes(df_wide: pd.DataFrame, df_pivot: pd.DataFrame, df_detail: pd.DataFrame, df_const: pd.DataFrame | None = None) -> io.BytesIO:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_pivot.to_excel(writer, index=False, sheet_name="월별_TOP5_요약")
         df_detail.to_excel(writer, index=False, sheet_name="월별_TOP5_상세")
-        df_wide.to_excel(writer, index=False, sheet_name="전체업종_월별수익률")
+        df_wide.to_excel(writer, index=False, sheet_name="전체섹터_월별수익률")
+        if df_const is not None and not df_const.empty:
+            df_const.to_excel(writer, index=False, sheet_name="선택섹터_구성기업")
         from openpyxl.styles import Alignment, Font, PatternFill
 
         fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
@@ -261,50 +411,18 @@ def to_excel_bytes(df_wide: pd.DataFrame, df_pivot: pd.DataFrame, df_detail: pd.
     return output
 
 
-def collect_sector_etf_returns(months_back: int = 3, max_workers: int = 8) -> tuple[pd.DataFrame, pd.DataFrame, list[str], dict[str, int]]:
-    records: list[dict] = []
-    source_counts: dict[str, int] = {}
-
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {
-            executor.submit(fetch_sector_monthly_returns, item["코드"], months_back): item
-            for item in CLEAN_SECTOR_ETF_UNIVERSE
-        }
-        for fut in as_completed(futures):
-            item = futures[fut]
-            try:
-                rets, src = fut.result()
-                source_counts[src] = source_counts.get(src, 0) + 1
-                for ym, val in rets.items():
-                    records.append(
-                        {
-                            "업종명": item["섹터"],
-                            "ETF명": item["ETF명"],
-                            "코드": item["코드"],
-                            "월": ym,
-                            "수익률(%)": val,
-                        }
-                    )
-            except Exception:
-                continue
-
-    if not records:
-        return pd.DataFrame(), pd.DataFrame(), [], source_counts
-
-    df_all_long = pd.DataFrame(records)
-    avail_yms = sorted(df_all_long["월"].unique().tolist())
-    target_yms = avail_yms[-months_back:] if len(avail_yms) >= months_back else avail_yms
-    df_long = df_all_long[df_all_long["월"].isin(target_yms)][["업종명", "월", "수익률(%)"]].copy()
-    df_wide = _build_wide_table(df_long, target_yms)
-    return df_wide, df_long, target_yms, source_counts
+def _extract_sector_from_cell(cell_val: str) -> str:
+    if not cell_val or cell_val == "-":
+        return ""
+    m = re.match(r"^(.+?)\s*\([+-]?\d+(?:\.\d+)?%\)$", str(cell_val).strip())
+    return m.group(1).strip() if m else str(cell_val).strip()
 
 
 def render():
     st.title(f"📊 {MENU_NAME}")
     st.caption(
-        "네이버 금융 HTML 업종 목록이 차단/변형되는 환경에서도 안정적으로 동작하도록 "
-        "**대표 섹터 ETF 월봉(네이버 fchart → yfinance 폴백)** 기반으로 전체 월별 수익률 및 TOP 5를 산출합니다. "
-        "(월별 수익률 열이 포함된 엑셀 업로드도 지원)"
+        "대표 섹터 ETF 월봉 기반 **월별 TOP 5 요약표**와 **전체 섹터 월별 수익률 변화표**를 제공합니다. "
+        "TOP 5 요약표의 섹터를 클릭(또는 선택)하면 해당 섹터 대표 기업들의 월별 수익률을 바로 확인할 수 있습니다."
     )
 
     c1, c2, c3 = st.columns([1.4, 1.2, 1.4])
@@ -317,62 +435,99 @@ def render():
         st.write("")
         run_btn = st.button("🔄 섹터 월별 수익률 조회", type="primary", use_container_width=True)
 
-    uploaded = st.file_uploader(
-        "선택사항: 월별 수익률 열(예: 2026-10, 2026-11, 2026-12)이 포함된 WI26 엑셀/CSV 업로드",
-        type=["xlsx", "xls", "csv"],
-        key="sector_returns_optional_upload",
-    )
-
-    if uploaded is not None:
-        df_wide, df_long, target_yms = _parse_uploaded_returns(uploaded, int(months_back))
-        mode_label = f"업로드 엑셀 ({uploaded.name})"
+    sig = f"etf_{months_back}"
+    if run_btn or st.session_state.get("sector_etf_sig") != sig:
+        with st.spinner("대표 섹터 ETF 월별 수익률을 조회 중입니다..."):
+            df_wide, df_long, target_yms, src_counts = collect_sector_etf_returns(months_back=int(months_back))
+            st.session_state["sector_etf_wide"] = df_wide
+            st.session_state["sector_etf_long"] = df_long
+            st.session_state["sector_etf_yms"] = target_yms
+            st.session_state["sector_etf_src"] = src_counts
+            st.session_state["sector_etf_sig"] = sig
     else:
-        sig = f"etf_{months_back}"
-        if run_btn or st.session_state.get("sector_etf_sig") != sig:
-            with st.spinner("대표 섹터 ETF 월별 수익률을 조회 중입니다..."):
-                df_wide, df_long, target_yms, src_counts = collect_sector_etf_returns(months_back=int(months_back))
-                st.session_state["sector_etf_wide"] = df_wide
-                st.session_state["sector_etf_long"] = df_long
-                st.session_state["sector_etf_yms"] = target_yms
-                st.session_state["sector_etf_src"] = src_counts
-                st.session_state["sector_etf_sig"] = sig
-        else:
-            df_wide = st.session_state.get("sector_etf_wide", pd.DataFrame())
-            df_long = st.session_state.get("sector_etf_long", pd.DataFrame())
-            target_yms = st.session_state.get("sector_etf_yms", [])
-            src_counts = st.session_state.get("sector_etf_src", {})
-        mode_label = f"대표 섹터 ETF ({src_counts})"
+        df_wide = st.session_state.get("sector_etf_wide", pd.DataFrame())
+        df_long = st.session_state.get("sector_etf_long", pd.DataFrame())
+        target_yms = st.session_state.get("sector_etf_yms", [])
+        src_counts = st.session_state.get("sector_etf_src", {})
 
     if df_wide.empty or df_long.empty:
-        st.error("월별 수익률 데이터를 불러오지 못했습니다. 네트워크 상태를 확인하거나 월별 수익률 열이 포함된 엑셀을 업로드해 주세요.")
-        if st.button("캐시 초기화 후 재시도"):
-            st.cache_data.clear()
-            st.session_state.pop("sector_etf_sig", None)
-            st.rerun()
+        st.error("월별 수익률 데이터를 불러오지 못했습니다.")
         return
 
     df_pivot, df_detail = build_monthly_top5_tables(df_long, target_yms, top_n=int(top_n))
+
+    st.subheader(f"🏆 월별 수익률 TOP {int(top_n)} 섹터 요약표 (셀/행 클릭 시 구성기업 수익률 표시)")
+    selected_sector = st.session_state.get("selected_top5_sector", "")
+
+    # Streamlit 1.35+ on_select 지원 여부 체크 후 셀 클릭 연동
+    event = None
+    try:
+        event = st.dataframe(
+            df_pivot,
+            use_container_width=True,
+            on_select="rerun",
+            selection_mode="single-cell",
+            key="top5_summary_table",
+        )
+    except TypeError:
+        st.dataframe(df_pivot, use_container_width=True)
+
+    if event is not None and hasattr(event, "selection"):
+        cells = getattr(event.selection, "cells", None) or []
+        if cells:
+            cell = cells[0]
+            r_idx = cell.get("row")
+            c_name = cell.get("column")
+            if r_idx is not None and c_name in df_pivot.columns and c_name != "순위":
+                clicked_sector = _extract_sector_from_cell(df_pivot.iloc[r_idx][c_name])
+                if clicked_sector:
+                    selected_sector = clicked_sector
+                    st.session_state["selected_top5_sector"] = selected_sector
+
+    # 클릭 미지원 환경 또는 빠른 전환용 보조 선택기
+    top5_candidates = list(dict.fromkeys(df_detail["업종명"].tolist()))
+    if not selected_sector and top5_candidates:
+        selected_sector = top5_candidates[0]
+
+    pick_col, info_col = st.columns([1.4, 2.6])
+    with pick_col:
+        default_idx = top5_candidates.index(selected_sector) if selected_sector in top5_candidates else 0
+        chosen_sector = st.selectbox(
+            "선택된 섹터 (표 셀 클릭 시 자동 연동)",
+            options=top5_candidates if top5_candidates else list(SECTOR_CONSTITUENTS.keys()),
+            index=default_idx,
+            key="top5_sector_selector",
+        )
+        selected_sector = chosen_sector
+        st.session_state["selected_top5_sector"] = selected_sector
+
+    df_const = pd.DataFrame()
+    if selected_sector:
+        with info_col:
+            st.markdown(f"### 🏢 `{selected_sector}` 섹터 주요 기업 월별 수익률")
+        with st.spinner(f"{selected_sector} 섹터 기업들의 월별 수익률을 조회 중입니다..."):
+            df_const = collect_sector_constituent_returns(selected_sector, tuple(target_yms))
+        if not df_const.empty:
+            st.dataframe(df_const, use_container_width=True)
+        else:
+            st.info("해당 섹터의 구성기업 수익률 데이터가 없습니다.")
+
     today_str = datetime.now(KST).strftime("%Y%m%d")
     out_filename = f"섹터_월별수익률_전체및TOP{int(top_n)}_{today_str}.xlsx"
-
-    st.caption(f"• 데이터 소스: `{mode_label}` | 섹터 수: {len(df_wide):,}개 | 분석 월: {', '.join(target_yms)}")
     st.download_button(
         label=f"📥 엑셀 다운로드 ({out_filename})",
-        data=to_excel_bytes(df_wide, df_pivot, df_detail),
+        data=to_excel_bytes(df_wide, df_pivot, df_detail, df_const=df_const),
         file_name=out_filename,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
-
-    st.subheader(f"🏆 월별 수익률 TOP {int(top_n)} 섹터 요약표")
-    st.dataframe(df_pivot, use_container_width=True)
 
     st.subheader("📈 전체 섹터 월별 수익률 변화표")
     kw = st.text_input("섹터명 검색", placeholder="예: 반도체, 화학, 은행, 2차전지")
     view_wide = df_wide.copy()
     if kw.strip():
         view_wide = view_wide[view_wide["업종명"].str.contains(kw.strip(), case=False, na=False)]
-    st.dataframe(view_wide, use_container_width=True, height=560)
+    st.dataframe(view_wide, use_container_width=True, height=520)
 
     top_sectors = df_wide.head(min(8, len(df_wide)))["업종명"].tolist()
     chart_df = df_long[df_long["업종명"].isin(top_sectors)].pivot_table(
@@ -380,10 +535,10 @@ def render():
     )
     if not chart_df.empty:
         st.subheader("📊 기간 평균 상위 섹터 월별 수익률 추이")
-        st.line_chart(chart_df, height=340)
+        st.line_chart(chart_df, height=320)
 
     with st.expander(f"📋 월별 TOP {int(top_n)} 상세 내역 보기"):
-        st.dataframe(df_detail, use_container_width=True, height=340)
+        st.dataframe(df_detail, use_container_width=True, height=320)
 
 
 if __name__ == "__main__":
