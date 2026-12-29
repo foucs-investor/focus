@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import io
 import re
+import urllib.parse
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -498,6 +499,20 @@ def _fnguide_url(code: str) -> str:
     return f"https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={clean_code}"
 
 
+def _google_news_search_url(query: str, period: str = "w") -> str:
+    clean_query = re.sub(r"\s+", " ", str(query or "").strip())
+    if not clean_query:
+        return ""
+    params = {
+        "q": clean_query,
+        "newwindow": "1",
+        "tbm": "nws",
+        "source": "lnt",
+        "tbs": f"qdr:{period}",
+    }
+    return f"https://www.google.com/search?{urllib.parse.urlencode(params)}"
+
+
 def _source_url(source_key: str, code: str = "") -> str:
     if source_key == "naver_fchart":
         return (
@@ -710,10 +725,17 @@ def render():
                 for _, r in df_const.iterrows()
                 if r.get("출처링크")
             )
+            news_md = " · ".join(
+                f"[{r['종목명']}]({_google_news_search_url(str(r['종목명']), period='w')})"
+                for _, r in df_const.iterrows()
+                if r.get("종목명")
+            )
             if tv_md:
                 st.caption(f"TradingView 차트: {tv_md}")
             if fg_md:
                 st.caption(f"FnGuide: {fg_md}")
+            if news_md:
+                st.caption(f"구글검색(최근 1주 뉴스): {news_md}")
             if src_md:
                 st.caption(f"출처 링크: {src_md}")
 
