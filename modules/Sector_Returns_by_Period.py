@@ -285,7 +285,57 @@ def _build_wide_table(df_long: pd.DataFrame, target_yms: list[str]) -> pd.DataFr
     return df_wide.sort_values(by="기간평균(%)", ascending=False).reset_index(drop=True)
 
 
-def build_monthly_top5_tables(df_long: pd.DataFrame, target_yms: list[str], top_n: int = 5) -> tuple[pd.DataFrame, pd.DataFrame]:
+def _fetch_fchart_index_monthly_closes(symbol: str, count: int = 30) -> dict[str, float]:
+    url = (
+        f"https://fchart.stock.naver.com/sise.nhn"
+        f"?symbol={symbol}&timeframe=month&count={count}&requestType=0"
+    )
+    closes: dict[str, float] = {}
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=10)
+        if r.status_code != 200 or "<item data=" not in r.text:
+            return {}
+        for item in re.findall(r'<item data="([^"]+)"', r.text):
+            parts = item.split("|")
+            if len(parts) < 5:
+                continue
+            ymd = re.sub(r"[^0-9]", "", parts[0].strip())
+            if len(ymd) < 6:
+                continue
+            ym = f"{ymd[:4]}-{ymd[4:6]}"
+            try:
+                px = float(parts[4].replace(",", "").strip())
+                if px > 0:
+                    closes[ym] = px
+            except ValueError:
+                continue
+    except Exception:
+        return {}
+    return closes
+
+
+@st.cache_data(ttl=3600 * 3, show_spinner=False)
+def fetch_index_monthly_returns(symbol: str, months_back: int = 6) -> dict[str, float]:
+    closes = _fetch_fchart_index_monthly_closes(symbol, count=max(18, months_back + 8))
+    if len(closes) < 2:
+        return {}
+    ordered_yms = sorted(closes.keys())
+    rets: dict[str, float] = {}
+    for i in range(1, len(ordered_yms)):
+        prev_ym, cur_ym = ordered_yms[i - 1], ordered_yms[i]
+        prev_px, cur_px = closes[prev_ym], closes[cur_ym]
+        if prev_px > 0:
+            rets[cur_ym] = round((cur_px / prev_px - 1.0) * 100.0, 2)
+    return rets
+
+
+def build_monthly_top5_tables(
+    df_long: pd.DataFrame,
+    target_yms: list[str],
+    top_n: int = 5,
+    kospi_rets: dict[str, float] | None = None,
+    kosdaq_rets: dict[str, float] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     detail_rows = []
     for ym in target_yms:
         sub = df_long[df_long["월"] == ym].sort_values(by="수익률(%)", ascending=False).head(top_n).reset_index(drop=True)
@@ -300,7 +350,21 @@ def build_monthly_top5_tables(df_long: pd.DataFrame, target_yms: list[str], top_
             )
     df_detail = pd.DataFrame(detail_rows)
 
+    kospi_rets = kospi_rets or {}
+    kosdaq_rets = kosdaq_rets or {}
+
     pivot_rows = []
+
+    kospi_row = {"순위": "코스피"}
+    kosdaq_row = {"순위": "코스닥"}
+    for ym in target_yms:
+        k_val = kospi_rets.get(ym)
+        q_val = kosdaq_rets.get(ym)
+        kospi_row[ym] = f"{k_val:+.2f}%" if k_val is not None and pd.notna(k_val) else "-"
+        kosdaq_row[ym] = f"{q_val:+.2f}%" if q_val is not None and pd.notna(q_val) else "-"
+    pivot_rows.append(kospi_row)
+    pivot_rows.append(kosdaq_row)
+
     for rank in range(1, top_n + 1):
         rec = {"순위": f"{rank}위"}
         for ym in target_yms:
@@ -446,6 +510,9 @@ def _source_url(source_key: str, code: str = "") -> str:
 def _extract_sector_from_cell(cell_val: str) -> str:
     if not cell_val or cell_val == "-":
         return ""
+    s = str(cell_val).strip()
+    if re.match(r"^[+-]?\d+(?:\.\d+)?%$", s):
+        return ""
     m = re.match(r"^(.+?)\s*\([+-]?\d+(?:\.\d+)?%\)$", str(cell_val).strip())
     return m.group(1).strip() if m else str(cell_val).strip()
 
@@ -486,7 +553,19 @@ def render():
         st.error("월별 수익률 데이터를 불러오지 못했습니다.")
         return
 
-    df_pivot, df_detail = build_monthly_top5_tables(df_long, target_yms, top_n=int(top_n))
+    kospi_rets = fetch_index_monthly_returns("KPI200" if False else "KOSPI", months_back=int(months_back))
+    if not kospi_rets:
+        kospi_rets = fetch_index_monthly_returns("KPI", months_back=int(months_back))
+    kosdaq_rets = fetch_index_monthly_returns("KOSDAQ", months_back=int(months_back))
+    if not kosdaq_rets:
+        kosdaq_rets = fetch_index_monthly_returns("KQ11", months_back=int(months_back))
+    df_pivot, df_detail = build_monthly_top5_tables(
+        df_long,
+        target_yms,
+        top_n=int(top_n),
+        kospi_rets=kospi_rets,
+        kosdaq_rets=kosdaq_rets,
+    )
 
     st.subheader(f"🏆 월별 수익률 TOP {int(top_n)} 섹터 요약표 (셀/행 클릭 시 구성기업 수익률 표시)")
     top5_candidates = list(dict.fromkeys(df_detail["업종명"].tolist()))
