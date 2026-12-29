@@ -2,7 +2,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import io
 import re
-import time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -12,7 +11,6 @@ import streamlit as st
 MENU_NAME = "전종목 WICS"
 KST = ZoneInfo("Asia/Seoul")
 
-# WICS 대분류(섹터) 10개 코드
 WICS_SECTORS = {
     "G10": "에너지",
     "G15": "소재",
@@ -44,6 +42,14 @@ def _normalize_code(val) -> str:
     return s.zfill(6) if s else ""
 
 
+def _clean_cat_name(val: str) -> str:
+    txt = re.sub(r"\s+", " ", str(val or "")).strip()
+    txt = re.sub(r"^WICS\s*", "", txt, flags=re.IGNORECASE).strip()
+    if txt in ("", "-", "N/A", "None", "null", "미확인"):
+        return ""
+    return txt
+
+
 def _normalize_market(raw_val: str) -> str:
     v = str(raw_val or "").strip().upper()
     if v in ("1", "KOSPI", "유가증권", "코스피", "STK") or "KOSPI" in v or "유가" in v or "코스피" in v:
@@ -60,7 +66,7 @@ def _get_latest_business_date(dt: datetime | None = None) -> str:
     return cur.strftime("%Y%m%d")
 
 
-def _wiseindex_get_json(url: str) -> dict | list | None:
+def _wiseindex_get_json(url: str):
     try:
         resp = requests.get(url, headers=HEADERS, timeout=15)
         if resp.status_code != 200:
@@ -68,33 +74,6 @@ def _wiseindex_get_json(url: str) -> dict | list | None:
         return resp.json()
     except Exception:
         return None
-
-
-@st.cache_data(ttl=3600 * 6, show_spinner=False)
-def _fetch_wiseindex_index_meta(date_str: str) -> dict[str, dict]:
-    """
-    WiseIndex GetIndexList API에서 WICS 지수 코드(IDX_CD)와 명칭(IDX_NM_KOR/SEC_NM_KOR) 메타를 수집합니다.
-    """
-    meta: dict[str, dict] = {}
-    url = f"https://www.wiseindex.com/Index/GetIndexList?dt={date_str}&sec_cd=ALL"
-    data = _wiseindex_get_json(url)
-    if not isinstance(data, dict):
-        return meta
-
-    rows = data.get("list") or data.get("idxList") or []
-    if not isinstance(rows, list):
-        return meta
-
-    for r in rows:
-        if not isinstance(r, dict):
-            continue
-        idx_cd = str(r.get("IDX_CD") or r.get("SEC_CD") or "").strip()
-        if not idx_cd:
-            continue
-        name = str(r.get("IDX_NM_KOR") or r.get("SEC_NM_KOR") or r.get("IDX_NM") or "").strip()
-        sec_cd = str(r.get("SEC_CD") or idx_cd[:3]).strip()
-        meta[idx_cd] = {"name": name, "sec_cd": sec_cd}
-    return meta
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
@@ -123,58 +102,12 @@ def _resolve_wiseindex_date(base_date_str: str) -> str:
     return ""
 
 
-def _extract_categories_from_item(it: dict, sec_cd: str, sec_fallback: str, idx_meta: dict[str, dict]) -> tuple[str, str, str]:
-    """
-    WiseIndex GetIndexComponets 응답 항목에서 (대분류, 중분류, 소분류)를 추출합니다.
-    응답 필드가 환경/시점별로 다를 수 있어 다중 키 및 지수 메타 매핑을 지원합니다.
-    """
-    large_cat = str(
-        it.get("SEC_NM_KOR")
-        or it.get("SEC_NM")
-        or sec_fallback
-        or ""
-    ).strip().replace("WICS ", "")
-
-    mid_cat = str(
-        it.get("MID_NM_KOR")
-        or it.get("IDX_GRP_NM")
-        or it.get("SUB_SEC_NM_KOR")
-        or ""
-    ).strip()
-
-    small_cat = str(
-        it.get("IND_NM_KOR")
-        or it.get("WICS_NM_KOR")
-        or it.get("IDX_NM_KOR")
-        or ""
-    ).strip()
-
-    # IDX_CD가 포함된 경우 메타 테이블에서 중/소분류 보완
-    idx_cd = str(it.get("IDX_CD") or "").strip()
-    if idx_cd and idx_cd in idx_meta:
-        meta_name = idx_meta[idx_cd]["name"].replace("WICS ", "").strip()
-        if len(idx_cd) == 4 and not mid_cat:
-            mid_cat = meta_name
-        elif len(idx_cd) >= 6 and not small_cat:
-            small_cat = meta_name
-
-    # 중분류/소분류가 비어 있으면 대분류와 동일하게 두지 않고 '미확인'으로 구분
-    if small_cat == large_cat and not mid_cat:
-        small_cat = ""
-
-    return large_cat or "미확인", mid_cat or "미확인", small_cat or (mid_cat if mid_cat else "미확인")
-
-
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
 def fetch_wiseindex_all_map(base_date_str: str) -> tuple[dict[str, dict], str]:
-    """
-    WiseIndex API만으로 전종목 WICS 매핑 딕셔너리({종목코드: {...}})를 생성합니다.
-    """
     used_date = _resolve_wiseindex_date(base_date_str)
     if not used_date:
         return {}, f"{base_date_str} 이전 7영업일 이내 WiseIndex 응답 없음"
 
-    idx_meta = _fetch_wiseindex_index_meta(used_date)
     mapping: dict[str, dict] = {}
 
     def _load_sector(item: tuple[str, str]):
@@ -191,7 +124,16 @@ def fetch_wiseindex_all_map(base_date_str: str) -> tuple[dict[str, dict], str]:
                     continue
                 name = str(it.get("CMP_KOR") or it.get("CMP_NM") or "").strip()
                 mkt = _normalize_market(it.get("MKT_NM") or it.get("MKT_TYP") or it.get("MKT_GB") or "")
-                large_cat, mid_cat, small_cat = _extract_categories_from_item(it, sec_cd, sec_name, idx_meta)
+
+                large_cat = _clean_cat_name(it.get("SEC_NM_KOR") or it.get("SEC_NM") or sec_name)
+                # WiseIndex GetIndexComponets는 중/소분류 전용 필드가 없을 수 있으므로
+                # 대분류와 동일한 문자열이 들어오면 빈 값으로 처리
+                mid_cat = _clean_cat_name(it.get("MID_NM_KOR") or it.get("IDX_GRP_NM") or "")
+                small_cat = _clean_cat_name(it.get("IND_NM_KOR") or it.get("WICS_NM_KOR") or "")
+                if mid_cat == large_cat:
+                    mid_cat = ""
+                if small_cat in (large_cat, mid_cat):
+                    small_cat = ""
 
                 if code not in mapping:
                     mapping[code] = {
@@ -201,25 +143,19 @@ def fetch_wiseindex_all_map(base_date_str: str) -> tuple[dict[str, dict], str]:
                         "중분류": mid_cat,
                         "소분류": small_cat,
                     }
-                else:
-                    cur = mapping[code]
-                    if cur["시장구분"] == "기타" and mkt != "기타":
-                        cur["시장구분"] = mkt
-                    if cur["중분류"] == "미확인" and mid_cat != "미확인":
-                        cur["중분류"] = mid_cat
-                    if cur["소분류"] == "미확인" and small_cat != "미확인":
-                        cur["소분류"] = small_cat
 
     return mapping, used_date
 
 
-def _read_uploaded_base_excel(uploaded_file) -> pd.DataFrame:
+def _read_table_file(uploaded_file) -> pd.DataFrame:
     name = uploaded_file.name.lower()
     if name.endswith(".csv"):
-        df = pd.read_csv(uploaded_file, dtype=str)
-    else:
-        df = pd.read_excel(uploaded_file, dtype=str)
+        return pd.read_csv(uploaded_file, dtype=str)
+    return pd.read_excel(uploaded_file, dtype=str)
 
+
+def _read_uploaded_base_excel(uploaded_file) -> pd.DataFrame:
+    df = _read_table_file(uploaded_file)
     if df is None or df.empty:
         return pd.DataFrame()
 
@@ -238,54 +174,76 @@ def _read_uploaded_base_excel(uploaded_file) -> pd.DataFrame:
     for ec in [c for c in cols if c not in {code_col, name_col, mkt_col, sector_col}]:
         out[ec] = df[ec].fillna("").astype(str).str.strip()
 
-    out = out[out["종목코드"] != ""].drop_duplicates(subset=["종목코드"], keep="first").reset_index(drop=True)
-    return out
+    return out[out["종목코드"] != ""].drop_duplicates(subset=["종목코드"], keep="first").reset_index(drop=True)
 
 
-def merge_with_wiseindex(df_base: pd.DataFrame, wise_map: dict[str, dict]) -> pd.DataFrame:
-    large_list, mid_list, small_list, mkt_list, name_list = [], [], [], [], []
+def _read_master_map(uploaded_file) -> dict[str, dict]:
+    df = _read_table_file(uploaded_file)
+    if df is None or df.empty:
+        return {}
+    cols = list(df.columns)
+    code_col = next((c for c in cols if "종목코드" in str(c) or "코드" in str(c)), cols[0])
+    l_col = next((c for c in cols if "대분류" in str(c)), None)
+    m_col = next((c for c in cols if "중분류" in str(c)), None)
+    s_col = next((c for c in cols if "소분류" in str(c)), None)
+
+    res: dict[str, dict] = {}
+    for _, row in df.iterrows():
+        code = _normalize_code(row[code_col])
+        if not code:
+            continue
+        res[code] = {
+            "대분류": _clean_cat_name(row[l_col]) if l_col else "",
+            "중분류": _clean_cat_name(row[m_col]) if m_col else "",
+            "소분류": _clean_cat_name(row[s_col]) if s_col else "",
+        }
+    return res
+
+
+def merge_wics_data(
+    df_base: pd.DataFrame,
+    wise_map: dict[str, dict],
+    master_map: dict[str, dict],
+    prefer_raw_sector: bool,
+    blank_as_unconfirmed: bool,
+) -> pd.DataFrame:
+    rows = []
+    unconfirmed_label = "미확인" if blank_as_unconfirmed else ""
 
     for _, row in df_base.iterrows():
         code = row["종목코드"]
-        info = wise_map.get(code, {})
+        w = wise_map.get(code, {})
+        m = master_map.get(code, {})
 
-        base_name = str(row.get("종목명", "")).strip()
-        final_name = base_name or str(info.get("종목명", "")).strip()
-
+        name = str(row.get("종목명", "")).strip() or str(w.get("종목명", "")).strip()
         base_mkt = _normalize_market(row.get("시장구분", ""))
-        wise_mkt = _normalize_market(info.get("시장구분", ""))
-        final_mkt = base_mkt if base_mkt not in ("", "기타") else (wise_mkt or "기타")
+        wise_mkt = _normalize_market(w.get("시장구분", ""))
+        mkt = base_mkt if base_mkt not in ("", "기타") else (wise_mkt or "기타")
 
-        wise_large = str(info.get("대분류", "")).strip()
-        fallback_sector = str(row.get("원본_섹터", "")).strip()
-        final_large = wise_large if wise_large and wise_large != "미확인" else (fallback_sector or "미확인")
+        raw_sec = _clean_cat_name(row.get("원본_섹터", ""))
+        wise_large = _clean_cat_name(w.get("대분류", ""))
 
-        final_mid = str(info.get("중분류", "")).strip() or "미확인"
-        final_small = str(info.get("소분류", "")).strip() or "미확인"
+        if prefer_raw_sector and raw_sec:
+            large_cat = raw_sec
+        else:
+            large_cat = _clean_cat_name(m.get("대분류")) or wise_large or raw_sec
 
-        name_list.append(final_name)
-        mkt_list.append(final_mkt)
-        large_list.append(final_large)
-        mid_list.append(final_mid)
-        small_list.append(final_small)
+        mid_cat = _clean_cat_name(m.get("중분류")) or _clean_cat_name(w.get("중분류"))
+        small_cat = _clean_cat_name(m.get("소분류")) or _clean_cat_name(w.get("소분류"))
 
-    out = pd.DataFrame(
-        {
-            "종목코드": df_base["종목코드"],
-            "종목명": name_list,
-            "시장구분": mkt_list,
-            "대분류": large_list,
-            "중분류": mid_list,
-            "소분류": small_list,
-        }
-    )
+        rows.append(
+            {
+                "종목코드": code,
+                "종목명": name,
+                "시장구분": mkt,
+                "대분류": large_cat or unconfirmed_label,
+                "중분류": mid_cat or unconfirmed_label,
+                "소분류": small_cat or unconfirmed_label,
+                "원본_섹터": row.get("원본_섹터", ""),
+            }
+        )
 
-    if "원본_섹터" in df_base.columns:
-        out["원본_섹터"] = df_base["원본_섹터"]
-    for col in df_base.columns:
-        if col not in {"종목코드", "종목명", "시장구분", "원본_섹터"} and col not in out.columns:
-            out[col] = df_base[col]
-    return out
+    return pd.DataFrame(rows)
 
 
 def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "전종목_WICS") -> io.BytesIO:
@@ -293,7 +251,6 @@ def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "전종목_WICS") -> io.B
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name=sheet_name)
         ws = writer.sheets[sheet_name]
-
         from openpyxl.styles import Alignment, Font, PatternFill
 
         header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
@@ -313,7 +270,6 @@ def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "전종목_WICS") -> io.B
 
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
-
     output.seek(0)
     return output
 
@@ -321,9 +277,8 @@ def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "전종목_WICS") -> io.B
 def render():
     st.title(f"🏷️ {MENU_NAME}")
     st.caption(
-        "**WiseIndex API**(`GetIndexList`, `GetIndexComponets`)만으로 전종목 WICS 분류를 조회해 "
-        "업로드한 기본 엑셀의 **3열(C열) 이후에 대분류 · 중분류 · 소분류**를 반영하고 "
-        "`전종목_WICS_오늘날짜.xlsx`로 다운로드합니다."
+        "WiseIndex API(`GetIndexComponets`)로 전종목 섹터 매핑을 수행하고, "
+        "선택적으로 **WICS 마스터 파일(대·중·소분류)**을 병합해 `전종목_WICS_오늘날짜.xlsx`로 내려받습니다."
     )
 
     now_kst = datetime.now(KST).replace(tzinfo=None)
@@ -332,48 +287,54 @@ def render():
 
     c1, c2 = st.columns([2, 1])
     with c1:
-        base_date = st.date_input("WiseIndex 기준일", value=default_date, max_value=now_kst.date(), key="wise_dt")
+        base_date = st.date_input("WiseIndex 기준일", value=default_date, max_value=now_kst.date(), key="wise_dt_v2")
     with c2:
         st.write("")
         st.write("")
         refresh_btn = st.button("🔄 WiseIndex API 동기화", use_container_width=True)
 
-    uploaded = st.file_uploader(
-        "기본 전종목 엑셀/CSV 업로드 (A: 종목코드, B: 종목명, C: 시장구분, D: 섹터)",
-        type=["xlsx", "xls", "csv"],
-        key="wise_upload_file",
-    )
+    u1, u2 = st.columns(2)
+    with u1:
+        uploaded = st.file_uploader("기본 전종목 엑셀/CSV 업로드", type=["xlsx", "xls", "csv"], key="wise_base_v2")
+    with u2:
+        master_file = st.file_uploader(
+            "선택: WICS 중·소분류 마스터 파일 (종목코드, 대분류, 중분류, 소분류)",
+            type=["xlsx", "xls", "csv"],
+            key="wise_master_v2",
+        )
+
+    o1, o2 = st.columns(2)
+    with o1:
+        prefer_raw_sector = st.checkbox("대분류에 업로드 원본 섹터(D열) 우선 사용", value=False)
+    with o2:
+        blank_as_unconfirmed = st.checkbox("미수집 항목을 '미확인'으로 표시(해제 시 빈칸)", value=False)
 
     base_date_str = base_date.strftime("%Y%m%d")
-    if refresh_btn or "wise_map_cache" not in st.session_state or st.session_state.get("wise_map_dt") != base_date_str:
-        with st.spinner("WiseIndex API에서 WICS 전종목 데이터를 조회 중입니다..."):
+    if refresh_btn or "wise_map_v2" not in st.session_state or st.session_state.get("wise_dt_cache_v2") != base_date_str:
+        with st.spinner("WiseIndex API 조회 중..."):
             wise_map, used_info = fetch_wiseindex_all_map(base_date_str)
-            st.session_state["wise_map_cache"] = wise_map
-            st.session_state["wise_map_dt"] = base_date_str
-            st.session_state["wise_used_info"] = used_info
+            st.session_state["wise_map_v2"] = wise_map
+            st.session_state["wise_dt_cache_v2"] = base_date_str
+            st.session_state["wise_used_v2"] = used_info
     else:
-        wise_map = st.session_state.get("wise_map_cache", {})
-        used_info = st.session_state.get("wise_used_info", "")
+        wise_map = st.session_state.get("wise_map_v2", {})
+        used_info = st.session_state.get("wise_used_v2", "")
 
     st.caption(f"• WiseIndex 기준일: {used_info} | 매핑 종목 수: {len(wise_map):,}개")
 
     if uploaded is None:
-        st.info("기본 전종목 엑셀(.xlsx) 또는 CSV 파일을 업로드하면 WiseIndex API 기준으로 대·중·소분류를 매핑합니다.")
+        st.info("기본 전종목 엑셀/CSV를 업로드해 주세요.")
         return
 
     df_base = _read_uploaded_base_excel(uploaded)
     if df_base.empty:
-        st.error("업로드한 파일에서 종목 데이터를 읽지 못했습니다.")
+        st.error("업로드 파일에서 종목 데이터를 읽지 못했습니다.")
         return
 
-    df_result = merge_with_wiseindex(df_base, wise_map)
+    master_map = _read_master_map(master_file) if master_file is not None else {}
+    df_result = merge_wics_data(df_base, wise_map, master_map, prefer_raw_sector, blank_as_unconfirmed)
+
     excel_filename = f"전종목_WICS_{today_str}.xlsx"
-
-    m1, m2, m3 = st.columns(3)
-    m1.metric("전체 종목수", f"{len(df_result):,}개")
-    m2.metric("WiseIndex 매칭", f"{df_result['종목코드'].isin(wise_map.keys()).sum():,}개")
-    m3.metric("중분류 확정", f"{(df_result['중분류'] != '미확인').sum():,}개")
-
     st.download_button(
         label=f"📥 엑셀 다운로드 ({excel_filename})",
         data=to_excel_bytes(df_result),
@@ -381,7 +342,6 @@ def render():
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
-
     st.dataframe(df_result, use_container_width=True, height=560)
 
 
