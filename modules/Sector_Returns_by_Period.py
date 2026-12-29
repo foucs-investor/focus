@@ -568,11 +568,26 @@ def render():
     )
 
     st.subheader(f"🏆 월별 수익률 TOP {int(top_n)} 섹터 요약표 (셀/행 클릭 시 구성기업 수익률 표시)")
-    top5_candidates = list(dict.fromkeys(df_detail["업종명"].tolist()))
-    all_sector_options = top5_candidates if top5_candidates else list(SECTOR_CONSTITUENTS.keys())
+    top_candidates = list(dict.fromkeys(df_detail["업종명"].tolist()))
+    fallback_sectors = [s["섹터"] for s in CLEAN_SECTOR_ETF_UNIVERSE]
+    pool_sectors = top_candidates + [s for s in fallback_sectors if s not in top_candidates]
 
-    if "selected_top5_sector" not in st.session_state or st.session_state["selected_top5_sector"] not in all_sector_options:
-        st.session_state["selected_top5_sector"] = all_sector_options[0] if all_sector_options else ""
+    pick_col, info_col = st.columns([1.4, 2.6])
+    with pick_col:
+        selector_count = int(
+            st.number_input(
+                "선택 섹터 표시 개수",
+                min_value=1,
+                max_value=max(1, len(pool_sectors)),
+                value=5,
+                step=1,
+                key="top5_selector_count",
+            )
+        )
+        all_sector_options = pool_sectors[:selector_count] if pool_sectors else list(SECTOR_CONSTITUENTS.keys())
+
+        if "selected_top5_sector" not in st.session_state or st.session_state["selected_top5_sector"] not in all_sector_options:
+            st.session_state["selected_top5_sector"] = all_sector_options[0] if all_sector_options else ""
 
     # Streamlit 1.35+ on_select 지원 여부 체크 후 셀/행 클릭 연동
     event = None
@@ -626,12 +641,16 @@ def render():
                             break
 
     # 셀 클릭이 감지되면 selectbox의 session_state 키를 직접 갱신해 양방향 동기화
-    if clicked_sector and clicked_sector in all_sector_options:
+    if clicked_sector and clicked_sector in pool_sectors:
+        if clicked_sector not in all_sector_options:
+            cur_cnt = int(st.session_state.get("top5_selector_count", 5))
+            idx = pool_sectors.index(clicked_sector) + 1
+            if idx > cur_cnt:
+                st.session_state["top5_selector_count"] = min(max(1, len(pool_sectors)), idx)
+                all_sector_options = pool_sectors[: int(st.session_state["top5_selector_count"])]
         st.session_state["selected_top5_sector"] = clicked_sector
         st.session_state["top5_sector_selector"] = clicked_sector
 
-    pick_col, info_col = st.columns([1.4, 2.6])
-    with pick_col:
         current_val = st.session_state.get("selected_top5_sector", all_sector_options[0] if all_sector_options else "")
         if "top5_sector_selector" not in st.session_state or st.session_state["top5_sector_selector"] not in all_sector_options:
             st.session_state["top5_sector_selector"] = current_val
