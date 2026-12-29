@@ -1,8 +1,7 @@
-from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 import io
 import re
-import time
 from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
@@ -13,205 +12,170 @@ import streamlit as st
 MENU_NAME = "전종목 WICS"
 KST = ZoneInfo("Asia/Seoul")
 
-WICS_SECTORS = {
-    "G10": "에너지",
-    "G15": "소재",
-    "G20": "산업재",
-    "G25": "경기관련소비재",
-    "G30": "필수소비재",
-    "G35": "건강관리",
-    "G40": "금융",
-    "G45": "IT",
-    "G50": "커뮤니케이션서비스",
-    "G55": "유틸리티",
-}
-
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Referer": "https://www.wiseindex.com/Index/GetIndexComponets",
+    "Referer": "https://comp.fnguide.com/",
 }
 
 
-@st.cache_data(ttl=3600 * 12, show_spinner=False)
-def _fetch_krx_market_map() -> dict[str, str]:
-    market_map: dict[str, str] = {}
-    url = "https://kind.krx.co.kr/corpgeneral/corpList.do?method=download&searchType=13"
-    try:
-        resp = requests.get(url, headers={"User-Agent": HEADERS["User-Agent"]}, timeout=15)
-        if resp.status_code == 200:
-            tables = pd.read_html(io.BytesIO(resp.content), header=0)
-            if tables:
-                df = tables[0]
-                code_col = next((c for c in df.columns if "종목코드" in str(c)), None)
-                mkt_col = next((c for c in df.columns if "시장구분" in str(c)), None)
-                if code_col and mkt_col:
-                    for _, row in df.iterrows():
-                        code = str(row[code_col]).strip().zfill(6)
-                        mkt_raw = str(row[mkt_col]).strip()
-                        if "유가" in mkt_raw or "코스피" in mkt_raw or "KOSPI" in mkt_raw.upper():
-                            market_map[code] = "KOSPI"
-                        elif "코스닥" in mkt_raw or "KOSDAQ" in mkt_raw.upper():
-                            market_map[code] = "KOSDAQ"
-                        elif "코넥스" in mkt_raw:
-                            market_map[code] = "KONEX"
-    except Exception:
-        pass
-    return market_map
+def _normalize_code(val) -> str:
+    s = str(val or "").strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    s = re.sub(r"[^0-9A-Za-z]", "", s)
+    return s.zfill(6) if s else ""
 
 
-def _normalize_market(raw_val: str, code: str, market_map: dict[str, str]) -> str:
-    if code in market_map:
-        return market_map[code]
-    v = str(raw_val or "").strip().upper()
-    if v in ("1", "KOSPI", "유가증권", "코스피", "STK") or "KOSPI" in v or "유가" in v:
-        return "KOSPI"
-    if v in ("2", "KOSDAQ", "코스닥", "KSQ") or "KOSDAQ" in v or "코스닥" in v:
-        return "KOSDAQ"
-    return "기타"
+def _parse_wics_parts(raw_text: str) -> tuple[str, str, str]:
+    txt = re.sub(r"\s+", " ", str(raw_text or "")).strip()
+    if not txt:
+        return "", "", ""
+    txt = re.sub(r"^WICS\s*[:：]?\s*", "", txt, flags=re.IGNORECASE)
+    parts = [p.strip() for p in re.split(r">|/|·|\|", txt) if p.strip()]
+    if not parts:
+        return "", "", ""
+    large_cat = parts[0]
+    mid_cat = parts[1] if len(parts) >= 2 else ""
+    small_cat = parts[2] if len(parts) >= 3 else mid_cat
+    return large_cat, mid_cat, small_cat
 
 
-def _get_latest_business_date(dt: datetime | None = None) -> str:
-    cur = dt or datetime.now(KST).replace(tzinfo=None)
-    while cur.weekday() >= 5:
-        cur -= timedelta(days=1)
-    return cur.strftime("%Y%m%d")
-
-
-def _fetch_wiseindex_components(sec_cd: str, date_str: str) -> list[dict]:
-    url = f"https://www.wiseindex.com/Index/GetIndexComponets?ceil_yn=0&dt={date_str}&sec_cd={sec_cd}"
-    resp = requests.get(url, headers=HEADERS, timeout=15)
-    if resp.status_code != 200:
-        return []
-    data = resp.json()
-    if isinstance(data, dict):
-        items = data.get("list") or []
-        if isinstance(items, list):
-            return items
-    return []
-
-
-def _fetch_fnguide_wics_detail(code: str) -> tuple[str, str, str, str]:
+@st.cache_data(ttl=3600 * 24, show_spinner=False)
+def _fetch_fnguide_wics(code: str) -> tuple[str, str, str, str]:
+    """
+    FnGuide 스냅샷 페이지에서 종목별 WICS (대분류, 중분류, 소분류) 및 시장구분 보완값을 조회합니다.
+    """
+    if not code:
+        return "", "", "", ""
     url = (
         f"https://comp.fnguide.com/SVO2/ASP/SVD_Main.asp"
         f"?pGB=1&gicode=A{code}&cID=&MenuYn=Y&ReportGB=&NewMenuID=101&stkGb=701"
     )
     try:
-        resp = requests.get(url, headers={"User-Agent": HEADERS["User-Agent"]}, timeout=10)
+        resp = requests.get(url, headers=HEADERS, timeout=10)
         if resp.status_code != 200:
             return "", "", "", ""
         soup = BeautifulSoup(resp.text, "html.parser")
 
+        # 1) 시장구분 추출 (상단 영역)
         mkt = ""
-        st_text = soup.get_text(" ", strip=True)
-        if "코스피" in st_text[:1500] or "유가증권" in st_text[:1500]:
+        header_txt = soup.get_text(" ", strip=True)[:2000]
+        if "코스피" in header_txt or "유가증권" in header_txt:
             mkt = "KOSPI"
-        elif "코스닥" in st_text[:1500]:
+        elif "코스닥" in header_txt:
             mkt = "KOSDAQ"
 
-        wics_text = ""
-        for el in soup.find_all(["span", "div", "p", "th", "td"]):
+        # 2) WICS 분류 탐색
+        candidates: list[str] = []
+        for el in soup.find_all(["span", "div", "p", "th", "td", "li"]):
             txt = el.get_text(" ", strip=True)
-            if "WICS" in txt and (">" in txt or "/" in txt):
-                m = re.search(r"WICS[^:：]*[:：]\s*([가-힣A-Za-z0-9·\s>&/,-]+)", txt)
+            if "WICS" in txt and len(txt) < 160:
+                m = re.search(r"WICS[^:：]*[:：]\s*([^\n]+)", txt)
                 if m:
-                    wics_text = m.group(1).strip()
-                    break
-            if txt.startswith("WICS") and len(txt) < 80:
+                    candidates.append(m.group(1).strip())
+                elif ">" in txt or "/" in txt:
+                    candidates.append(txt)
                 nxt = el.find_next_sibling()
                 if nxt:
-                    wics_text = nxt.get_text(" ", strip=True)
-                    break
+                    ntxt = nxt.get_text(" ", strip=True)
+                    if ntxt and len(ntxt) < 120:
+                        candidates.append(ntxt)
 
-        if not wics_text:
-            return "", "", "", mkt
+        for cand in candidates:
+            large_cat, mid_cat, small_cat = _parse_wics_parts(cand)
+            if large_cat or mid_cat:
+                return large_cat, mid_cat, small_cat, mkt
 
-        parts = [p.strip() for p in re.split(r">|/|·", wics_text) if p.strip()]
-        if parts and parts[0].upper() == "WICS":
-            parts = parts[1:]
-
-        large_cat = parts[0] if len(parts) >= 1 else ""
-        mid_cat = parts[1] if len(parts) >= 2 else ""
-        small_cat = parts[2] if len(parts) >= 3 else mid_cat
-        return large_cat, mid_cat, small_cat, mkt
+        return "", "", "", mkt
     except Exception:
         return "", "", "", ""
 
 
-@st.cache_data(ttl=3600 * 6, show_spinner=False)
-def fetch_all_wics_dataframe(
-    base_date_str: str,
-    enrich_fnguide: bool = True,
-    max_workers: int = 8,
-) -> tuple[pd.DataFrame, str]:
-    target_dt = datetime.strptime(base_date_str, "%Y%m%d")
-    used_date_str = base_date_str
-    market_map = _fetch_krx_market_map()
-    base_rows: dict[str, dict] = {}
-
-    for offset in range(0, 8):
-        try_dt = target_dt - timedelta(days=offset)
-        if try_dt.weekday() >= 5:
-            continue
-        try_str = try_dt.strftime("%Y%m%d")
-        if _fetch_wiseindex_components("G45", try_str):
-            used_date_str = try_str
-            break
+def _read_uploaded_base_excel(uploaded_file) -> pd.DataFrame:
+    name = uploaded_file.name.lower()
+    if name.endswith(".csv"):
+        df = pd.read_csv(uploaded_file, dtype=str)
     else:
-        return pd.DataFrame(), f"{base_date_str} 이전 7영업일 이내 WICS 응답 데이터가 없습니다."
+        df = pd.read_excel(uploaded_file, dtype=str)
 
-    for sec_cd, sec_fallback_name in WICS_SECTORS.items():
-        try:
-            items = _fetch_wiseindex_components(sec_cd, used_date_str)
-            for it in items:
-                code = str(it.get("CMP_CD") or "").strip().zfill(6)
-                name = str(it.get("CMP_KOR") or "").strip()
-                if not code or not name or code in base_rows:
-                    continue
+    if df is None or df.empty:
+        return pd.DataFrame()
 
-                mkt_raw = str(it.get("MKT_NM") or it.get("MKT_TYP") or "").strip()
-                mkt = _normalize_market(mkt_raw, code, market_map)
-                large_cat = str(it.get("SEC_NM_KOR") or sec_fallback_name).strip().replace("WICS ", "")
+    # 기본 엑셀 구조(A: 종목코드, B: 종목명, C: 시장구분, D: 섹터 등) 표준화
+    cols = list(df.columns)
+    code_col = next((c for c in cols if "종목코드" in str(c) or "코드" in str(c)), cols[0])
+    name_col = next((c for c in cols if "종목명" in str(c) or "기업명" in str(c)), cols[1] if len(cols) > 1 else cols[0])
+    mkt_col = next((c for c in cols if "시장구분" in str(c) or "시장" in str(c)), cols[2] if len(cols) > 2 else None)
+    sector_col = next((c for c in cols if "섹터" in str(c) or "업종" in str(c)), cols[3] if len(cols) > 3 else None)
 
-                base_rows[code] = {
-                    "종목코드": code,
-                    "종목명": name,
-                    "시장구분": mkt,
-                    "대분류": large_cat,
-                    "중분류": "",
-                    "소분류": "",
-                }
-            time.sleep(0.1)
-        except Exception:
-            continue
+    out = pd.DataFrame()
+    out["종목코드"] = df[code_col].apply(_normalize_code)
+    out["종목명"] = df[name_col].fillna("").astype(str).str.strip()
+    out["시장구분"] = df[mkt_col].fillna("").astype(str).str.strip() if mkt_col else ""
+    out["원본_섹터"] = df[sector_col].fillna("").astype(str).str.strip() if sector_col else ""
 
-    if not base_rows:
-        return pd.DataFrame(), f"기준일 {used_date_str} WICS 종목 수집 결과가 비어 있습니다."
+    # 원본의 추가 컬럼이 있다면 보존
+    extra_cols = [c for c in cols if c not in {code_col, name_col, mkt_col, sector_col}]
+    for ec in extra_cols:
+        out[ec] = df[ec].fillna("").astype(str).str.strip()
 
-    if enrich_fnguide:
-        codes = list(base_rows.keys())
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(_fetch_fnguide_wics_detail, c): c for c in codes}
-            for fut in as_completed(futures):
-                c = futures[fut]
-                large_cat, mid_cat, small_cat, mkt = fut.result()
-                if large_cat:
-                    base_rows[c]["대분류"] = large_cat
-                if mid_cat:
-                    base_rows[c]["중분류"] = mid_cat
-                if small_cat:
-                    base_rows[c]["소분류"] = small_cat
-                if mkt and base_rows[c]["시장구분"] == "기타":
-                    base_rows[c]["시장구분"] = mkt
+    out = out[out["종목코드"] != ""].drop_duplicates(subset=["종목코드"], keep="first").reset_index(drop=True)
+    return out
 
-    df = pd.DataFrame(list(base_rows.values()))
-    df["중분류"] = df["중분류"].replace("", "미확인")
-    df["소분류"] = df["소분류"].replace("", "미확인")
-    df = df.sort_values(by=["시장구분", "대분류", "중분류", "종목코드"]).reset_index(drop=True)
-    return df, used_date_str
+
+def enrich_uploaded_wics(df_base: pd.DataFrame, max_workers: int = 8) -> pd.DataFrame:
+    codes = df_base["종목코드"].tolist()
+    results: dict[str, tuple[str, str, str, str]] = {}
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(_fetch_fnguide_wics, c): c for c in codes}
+        for fut in as_completed(futures):
+            c = futures[fut]
+            results[c] = fut.result()
+
+    large_list, mid_list, small_list, mkt_list = [], [], [], []
+    for _, row in df_base.iterrows():
+        c = row["종목코드"]
+        large_cat, mid_cat, small_cat, fnguide_mkt = results.get(c, ("", "", "", ""))
+
+        # 대분류: FnGuide 우선, 없으면 업로드 파일의 섹터(D열)
+        final_large = large_cat or row.get("원본_섹터", "") or "미확인"
+        final_mid = mid_cat or "미확인"
+        final_small = small_cat or (mid_cat if mid_cat else "미확인")
+
+        # 시장구분: 업로드 C열 우선, 비어있을 때만 FnGuide 보완
+        raw_mkt = str(row.get("시장구분", "")).strip()
+        if not raw_mkt:
+            raw_mkt = fnguide_mkt or "기타"
+
+        large_list.append(final_large)
+        mid_list.append(final_mid)
+        small_list.append(final_small)
+        mkt_list.append(raw_mkt)
+
+    out = pd.DataFrame(
+        {
+            "종목코드": df_base["종목코드"],
+            "종목명": df_base["종목명"],
+            "시장구분": mkt_list,
+            "대분류": large_list,
+            "중분류": mid_list,
+            "소분류": small_list,
+        }
+    )
+
+    # 원본에 있던 추가 컬럼(예: 섹터 등)은 7열 이후에 참고용으로 유지
+    if "원본_섹터" in df_base.columns:
+        out["원본_섹터"] = df_base["원본_섹터"]
+    for col in df_base.columns:
+        if col not in {"종목코드", "종목명", "시장구분", "원본_섹터"} and col not in out.columns:
+            out[col] = df_base[col]
+
+    return out
 
 
 def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "전종목_WICS") -> io.BytesIO:
@@ -229,8 +193,14 @@ def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "전종목_WICS") -> io.B
             cell.font = header_font
             cell.alignment = Alignment(horizontal="center", vertical="center")
 
-        for col_letter, width in {"A": 12, "B": 26, "C": 12, "D": 18, "E": 22, "F": 24}.items():
-            ws.column_dimensions[col_letter].width = width
+        widths = {"A": 12, "B": 28, "C": 12, "D": 18, "E": 24, "F": 26, "G": 16}
+        for col_idx in range(1, ws.max_column + 1):
+            col_letter = ws.cell(row=1, column=col_idx).column_letter
+            ws.column_dimensions[col_letter].width = widths.get(col_letter, 18)
+
+        # 종목코드 텍스트 서식 유지(선행 0 보존)
+        for r in range(2, ws.max_row + 1):
+            ws.cell(row=r, column=1).number_format = "@"
 
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
@@ -242,82 +212,63 @@ def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "전종목_WICS") -> io.B
 def render():
     st.title(f"🏷️ {MENU_NAME}")
     st.caption(
-        "KRX 시장구분 + WiseIndex 전종목 목록 + FnGuide 종목별 WICS(대분류·중분류·소분류)를 병합해 "
-        "**종목코드 · 종목명 · 시장구분 · 대분류 · 중분류 · 소분류**로 제공합니다."
+        "업로드한 기본 전종목 엑셀(A: 종목코드, B: 종목명, C: 시장구분, D: 섹터)을 기준으로 "
+        "**3열(C열)부터 대분류 · 중분류 · 소분류**를 채워 `전종목_WICS_오늘날짜.xlsx`로 다운로드합니다."
     )
 
-    now_kst = datetime.now(KST).replace(tzinfo=None)
-    today_str = now_kst.strftime("%Y%m%d")
-    default_date = datetime.strptime(_get_latest_business_date(now_kst), "%Y%m%d").date()
+    uploaded = st.file_uploader(
+        "기본 전종목 엑셀/CSV 업로드 (A: 종목코드, B: 종목명, C: 시장구분, D: 섹터)",
+        type=["xlsx", "xls", "csv"],
+        key="wics_base_uploader",
+    )
 
-    with st.expander("⚙️ 수집 기준일 및 옵션", expanded=True):
-        c1, c2, c3 = st.columns([1.6, 1.4, 1.0])
-        with c1:
-            base_date = st.date_input("기준일", value=default_date, max_value=now_kst.date())
-        with c2:
-            enrich_fnguide = st.checkbox("FnGuide 중·소분류 상세 보완(권장)", value=True)
-        with c3:
-            st.write("")
-            st.write("")
-            fetch_btn = st.button("🔄 WICS 전종목 수집 실행", type="primary", use_container_width=True)
+    c1, c2 = st.columns([2, 1])
+    with c1:
+        workers = st.slider("동시 조회 스레드 수 (속도/안정성)", min_value=2, max_value=16, value=8, step=2)
+    with c2:
+        st.write("")
+        run_btn = st.button("🚀 WICS 분류 매핑 실행", type="primary", use_container_width=True, disabled=uploaded is None)
 
-    base_date_str = base_date.strftime("%Y%m%d")
-    sig = f"{base_date_str}_{enrich_fnguide}"
-
-    if fetch_btn or st.session_state.get("wics_sig") != sig:
-        with st.spinner("WICS 전종목 및 중·소분류 데이터를 수집 중입니다..."):
-            df_wics, used_info = fetch_all_wics_dataframe(base_date_str, enrich_fnguide=enrich_fnguide)
-            st.session_state["wics_all_df"] = df_wics
-            st.session_state["wics_used_info"] = used_info
-            st.session_state["wics_sig"] = sig
-    else:
-        df_wics = st.session_state.get("wics_all_df", pd.DataFrame())
-        used_info = st.session_state.get("wics_used_info", "")
-
-    if df_wics is None or df_wics.empty:
-        st.error(f"데이터 수집에 실패했습니다. ({used_info})")
+    if uploaded is None:
+        st.info("기본 전종목 엑셀(.xlsx) 또는 CSV 파일을 먼저 업로드해 주세요.")
         return
 
-    f1, f2, f3 = st.columns(3)
-    with f1:
-        sel_market = st.selectbox("시장구분", ["전체"] + sorted(df_wics["시장구분"].dropna().unique().tolist()))
-    with f2:
-        sel_large = st.selectbox("대분류", ["전체"] + sorted(df_wics["대분류"].dropna().unique().tolist()))
-    with f3:
-        keyword = st.text_input("종목코드 / 종목명 / 분류 검색", placeholder="예: 동화약품, 제약")
+    df_base = _read_uploaded_base_excel(uploaded)
+    if df_base.empty:
+        st.error("업로드한 파일에서 종목 데이터를 읽지 못했습니다. A열(종목코드), B열(종목명)을 확인해 주세요.")
+        return
 
-    filtered = df_wics.copy()
-    if sel_market != "전체":
-        filtered = filtered[filtered["시장구분"] == sel_market]
-    if sel_large != "전체":
-        filtered = filtered[filtered["대분류"] == sel_large]
-    if keyword.strip():
-        kw = keyword.strip()
-        mask = (
-            filtered["종목코드"].str.contains(kw, case=False, na=False)
-            | filtered["종목명"].str.contains(kw, case=False, na=False)
-            | filtered["대분류"].str.contains(kw, case=False, na=False)
-            | filtered["중분류"].str.contains(kw, case=False, na=False)
-            | filtered["소분류"].str.contains(kw, case=False, na=False)
-        )
-        filtered = filtered[mask]
+    st.caption(f"• 업로드 종목 수: {len(df_base):,}개 (컬럼: {', '.join(df_base.columns[:6])})")
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("적용 기준일", used_info)
-    m2.metric("전체 수집 종목수", f"{len(df_wics):,}개")
-    m3.metric("필터 결과 종목수", f"{len(filtered):,}개")
-    m4.metric("중·소분류 확정 비율", f"{(filtered['중분류'] != '미확인').mean() * 100:.1f}%")
+    if run_btn:
+        progress = st.progress(0, text="FnGuide WICS 분류 조회 중...")
+        df_result = enrich_uploaded_wics(df_base, max_workers=workers)
+        progress.progress(100, text="완료")
+        st.session_state["wics_uploaded_result"] = df_result
+    else:
+        df_result = st.session_state.get("wics_uploaded_result")
 
+    if df_result is None or df_result.empty:
+        st.warning("상단의 **🚀 WICS 분류 매핑 실행** 버튼을 눌러 결과를 생성하세요.")
+        return
+
+    today_str = datetime.now(KST).strftime("%Y%m%d")
     excel_filename = f"전종목_WICS_{today_str}.xlsx"
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("전체 종목수", f"{len(df_result):,}개")
+    m2.metric("중분류 확정", f"{(df_result['중분류'] != '미확인').sum():,}개")
+    m3.metric("소분류 확정", f"{(df_result['소분류'] != '미확인').sum():,}개")
+
     st.download_button(
         label=f"📥 엑셀 다운로드 ({excel_filename})",
-        data=to_excel_bytes(filtered),
+        data=to_excel_bytes(df_result),
         file_name=excel_filename,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
 
-    st.dataframe(filtered, use_container_width=True, height=560)
+    st.dataframe(df_result, use_container_width=True, height=560)
 
 
 if __name__ == "__main__":
