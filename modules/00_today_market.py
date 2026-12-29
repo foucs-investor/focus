@@ -173,7 +173,7 @@ def group_theme_category(ticker: str, full_name: str, theme_name: str) -> str:
     # 10. AIDC
     elif any(
         keyword in lower_name or keyword in lower_theme
-        for keyword in ["건설", "설비", "원자력"]
+        for keyword in ["건설", "설비", "원자력", "기계"]
     ):
         return "AIDC"
 
