@@ -58,6 +58,7 @@ etf_tickers = {
     "091180.KS": "KODEX 자동차",
     "139230.KS": "TIGER 200 중공업",
     "454320.KS": "HANARO CAPEX설비투자iSelect",
+    "102960.KS": "KODEX 기계장비",
     "117700.KS": "KODEX 건설",
     "117680.KS": "KODEX 철강",
     "117460.KS": "KODEX 에너지화학",
