@@ -473,16 +473,34 @@ def render():
         st.dataframe(df_pivot, use_container_width=True)
 
     if event is not None and hasattr(event, "selection"):
-        cells = getattr(event.selection, "cells", None) or []
+        sel = event.selection
+        cells = sel.get("cells", []) if isinstance(sel, dict) else (getattr(sel, "cells", None) or [])
         if cells:
             cell = cells[0]
-            r_idx = cell.get("row")
-            c_name = cell.get("column")
+            if isinstance(cell, dict):
+                r_idx = cell.get("row")
+                c_name = cell.get("column")
+            else:
+                r_idx = getattr(cell, "row", None)
+                c_name = getattr(cell, "column", None)
+            if isinstance(c_name, int) and 0 <= c_name < len(df_pivot.columns):
+                c_name = df_pivot.columns[c_name]
             if r_idx is not None and c_name in df_pivot.columns and c_name != "순위":
-                clicked_sector = _extract_sector_from_cell(df_pivot.iloc[r_idx][c_name])
+                clicked_sector = _extract_sector_from_cell(df_pivot.iloc[int(r_idx)][c_name])
                 if clicked_sector:
                     selected_sector = clicked_sector
                     st.session_state["selected_top5_sector"] = selected_sector
+        else:
+            rows = sel.get("rows", []) if isinstance(sel, dict) else (getattr(sel, "rows", None) or [])
+            if rows:
+                r_idx = int(rows[0])
+                for col in df_pivot.columns:
+                    if col != "순위":
+                        clicked_sector = _extract_sector_from_cell(df_pivot.iloc[r_idx][col])
+                        if clicked_sector:
+                            selected_sector = clicked_sector
+                            st.session_state["selected_top5_sector"] = selected_sector
+                            break
 
     # 클릭 미지원 환경 또는 빠른 전환용 보조 선택기
     top5_candidates = list(dict.fromkeys(df_detail["업종명"].tolist()))
