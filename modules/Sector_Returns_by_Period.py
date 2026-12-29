@@ -243,7 +243,7 @@ def _fetch_yfinance_monthly_closes(code: str) -> dict[str, float]:
 
 
 @st.cache_data(ttl=3600 * 3, show_spinner=False)
-def fetch_monthly_returns_by_code(code: str, months_back: int = 3) -> tuple[dict[str, float], str]:
+def fetch_monthly_returns_by_code(code: str, months_back: int = 6) -> tuple[dict[str, float], str]:
     closes = _fetch_fchart_monthly_closes(code, count=max(18, months_back + 8))
     source = "naver_fchart"
     if len(closes) < 2:
@@ -314,7 +314,7 @@ def build_monthly_top5_tables(df_long: pd.DataFrame, target_yms: list[str], top_
     return pd.DataFrame(pivot_rows), df_detail
 
 
-def collect_sector_etf_returns(months_back: int = 3, max_workers: int = 8):
+def collect_sector_etf_returns(months_back: int = 6, max_workers: int = 8):
     records: list[dict] = []
     source_counts: dict[str, int] = {}
 
@@ -459,7 +459,7 @@ def render():
 
     c1, c2, c3 = st.columns([1.4, 1.2, 1.4])
     with c1:
-        months_back = st.selectbox("분석 기간(개월)", options=[3, 6, 12], index=0, format_func=lambda x: f"최근 {x}개월")
+        months_back = st.selectbox("분석 기간(개월)", options=[3, 6, 12], index=1, format_func=lambda x: f"최근 {x}개월")
     with c2:
         top_n = st.number_input("월별 상위 업종 수", min_value=1, max_value=15, value=5, step=1)
     with c3:
