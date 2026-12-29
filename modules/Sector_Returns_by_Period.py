@@ -355,7 +355,7 @@ def collect_sector_constituent_returns(sector_name: str, target_yms: tuple[str, 
 
     def _job(code: str, name: str):
         rets, src = fetch_monthly_returns_by_code(code, months_back=months_back)
-        rec = {"종목코드": code, "종목명": name, "출처": src}
+        rec = {"종목코드": code, "종목명": name, "출처": src, "출처링크": _source_url(src, code)}
         vals = []
         for ym in target_yms:
             v = rets.get(ym, np.nan)
@@ -383,7 +383,7 @@ def collect_sector_constituent_returns(sector_name: str, target_yms: tuple[str, 
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(rows)
-    cols = ["종목코드", "종목명"] + list(target_yms) + ["기간평균(%)", "기간누적(%)", "출처"]
+    cols = ["종목코드", "종목명"] + list(target_yms) + ["기간평균(%)", "기간누적(%)", "출처", "출처링크"]
     cols = [c for c in cols if c in df.columns]
     return df[cols].sort_values(by="기간평균(%)", ascending=False).reset_index(drop=True)
 
@@ -409,6 +409,19 @@ def to_excel_bytes(df_wide: pd.DataFrame, df_pivot: pd.DataFrame, df_detail: pd.
             ws.auto_filter.ref = ws.dimensions
     output.seek(0)
     return output
+
+
+def _source_url(source_key: str, code: str = "") -> str:
+    if source_key == "naver_fchart":
+        return (
+            f"https://fchart.stock.naver.com/sise.nhn"
+            f"?symbol={code}&timeframe=month&count=24&requestType=0"
+            if code
+            else "https://fchart.stock.naver.com/sise.nhn"
+        )
+    if source_key == "yfinance":
+        return f"https://finance.yahoo.com/quote/{code}.KS" if code else "https://finance.yahoo.com/"
+    return ""
 
 
 def _extract_sector_from_cell(cell_val: str) -> str:
@@ -539,9 +552,20 @@ def render():
         with st.spinner(f"{selected_sector} 섹터 기업들의 월별 수익률을 조회 중입니다..."):
             df_const = collect_sector_constituent_returns(selected_sector, tuple(target_yms))
         if not df_const.empty:
-            st.dataframe(df_const, use_container_width=True)
+            col_cfg = {}
+            if "출처링크" in df_const.columns and hasattr(st, "column_config"):
+                col_cfg["출처링크"] = st.column_config.LinkColumn("출처 링크", display_text="원본 보기")
+            st.dataframe(df_const, use_container_width=True, column_config=col_cfg)
         else:
             st.info("해당 섹터의 구성기업 수익률 데이터가 없습니다.")
+        if not df_const.empty and "종목코드" in df_const.columns:
+            links_md = " · ".join(
+                f"[{r['종목명']}({r['출처']})]({r['출처링크']})"
+                for _, r in df_const.iterrows()
+                if r.get("출처링크")
+            )
+            if links_md:
+                st.caption(f"데이터 출처 바로가기: {links_md}")
 
     today_str = datetime.now(KST).strftime("%Y%m%d")
     out_filename = f"섹터_월별수익률_전체및TOP{int(top_n)}_{today_str}.xlsx"
