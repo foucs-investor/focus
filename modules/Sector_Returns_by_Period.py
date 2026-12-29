@@ -572,6 +572,14 @@ def render():
     fallback_sectors = [s["섹터"] for s in CLEAN_SECTOR_ETF_UNIVERSE]
     pool_sectors = top_candidates + [s for s in fallback_sectors if s not in top_candidates]
 
+    if "top5_pending_selector_count" in st.session_state:
+        st.session_state["top5_selector_count"] = int(st.session_state.pop("top5_pending_selector_count"))
+    if "top5_pending_sector" in st.session_state:
+        pending_sec = st.session_state.pop("top5_pending_sector")
+        if pending_sec in pool_sectors:
+            st.session_state["selected_top5_sector"] = pending_sec
+            st.session_state["top5_sector_selector"] = pending_sec
+
     pick_col, info_col = st.columns([1.4, 2.6])
     with pick_col:
         selector_count = int(
@@ -640,15 +648,15 @@ def render():
                             clicked_sector = cand
                             break
 
-    # 셀 클릭이 감지되면 selectbox의 session_state 키를 직접 갱신해 양방향 동기화
+    # 셀 클릭이 감지되면 표시 개수/selectbox를 안전하게 동기화 (이미 렌더링된 위젯 key 직접 수정 금지)
     if clicked_sector and clicked_sector in pool_sectors:
-        if clicked_sector not in all_sector_options:
-            cur_cnt = int(st.session_state.get("top5_selector_count", 5))
-            idx = pool_sectors.index(clicked_sector) + 1
-            if idx > cur_cnt:
-                st.session_state["top5_selector_count"] = min(max(1, len(pool_sectors)), idx)
-                all_sector_options = pool_sectors[: int(st.session_state["top5_selector_count"])]
         st.session_state["selected_top5_sector"] = clicked_sector
+        cur_cnt = int(st.session_state.get("top5_selector_count", 5))
+        idx = pool_sectors.index(clicked_sector) + 1
+        if idx > cur_cnt:
+            st.session_state["top5_pending_selector_count"] = min(max(1, len(pool_sectors)), idx)
+            st.session_state["top5_pending_sector"] = clicked_sector
+            st.rerun()
         st.session_state["top5_sector_selector"] = clicked_sector
 
     with pick_col:
