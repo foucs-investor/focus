@@ -125,7 +125,7 @@ def group_theme_category(ticker: str, full_name: str, theme_name: str) -> str:
     # 3. 반도체 그룹
     elif any(
         keyword in lower_name or keyword in lower_theme
-        for keyword in ["반도체", "소부장", "후공정", "장비", "메모리"]
+        for keyword in ["반도체", "소부장", "후공정", "메모리"]
     ):
         return "반도체"
 
@@ -173,7 +173,7 @@ def group_theme_category(ticker: str, full_name: str, theme_name: str) -> str:
     # 10. AIDC
     elif any(
         keyword in lower_name or keyword in lower_theme
-        for keyword in ["건설", "설비", "원자력", "기계"]
+        for keyword in ["건설", "설비", "원자력", "기계장비"]
     ):
         return "AIDC"
 
