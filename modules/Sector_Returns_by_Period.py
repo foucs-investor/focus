@@ -651,6 +651,7 @@ def render():
         st.session_state["selected_top5_sector"] = clicked_sector
         st.session_state["top5_sector_selector"] = clicked_sector
 
+    with pick_col:
         current_val = st.session_state.get("selected_top5_sector", all_sector_options[0] if all_sector_options else "")
         if "top5_sector_selector" not in st.session_state or st.session_state["top5_sector_selector"] not in all_sector_options:
             st.session_state["top5_sector_selector"] = current_val
