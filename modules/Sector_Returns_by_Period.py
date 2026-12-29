@@ -523,8 +523,10 @@ def _extract_sector_from_cell(cell_val: str) -> str:
 
 def render():
     st.title(f"📊 {MENU_NAME}")
+    unique_codes = len({x["코드"] for x in CLEAN_SECTOR_ETF_UNIVERSE})
     st.caption(
-        "대표 섹터 ETF 월봉 기반 **월별 TOP 5 요약표**와 **전체 섹터 월별 수익률 변화표**를 제공합니다. "
+        f"WI26 기준 **총 {len(CLEAN_SECTOR_ETF_UNIVERSE)}개 섹터** (매핑 ETF 코드 {unique_codes}종) 월봉 기반 "
+        "**월별 TOP 5 요약표**와 **전체 섹터 월별 수익률 변화표**를 제공합니다. "
         "TOP 5 요약표의 섹터를 클릭(또는 선택)하면 해당 섹터 대표 기업들의 월별 수익률을 바로 확인할 수 있습니다."
     )
 
@@ -536,9 +538,19 @@ def render():
     with c3:
         st.write("")
         st.write("")
-        run_btn = st.button("🔄 섹터 월별 수익률 조회", type="primary", use_container_width=True)
+        b_col1, b_col2 = st.columns([2, 1])
+        with b_col1:
+            run_btn = st.button("🔄 섹터 월별 수익률 조회", type="primary", use_container_width=True)
+        with b_col2:
+            if st.button("🧹 캐시초기화", use_container_width=True):
+                st.cache_data.clear()
+                for k in list(st.session_state.keys()):
+                    if k.startswith("sector_etf_"):
+                        del st.session_state[k]
+                st.rerun()
 
-    sig = f"etf_{months_back}"
+    universe_sig = f"{len(CLEAN_SECTOR_ETF_UNIVERSE)}_{'_'.join(x['섹터'] for x in CLEAN_SECTOR_ETF_UNIVERSE)}"
+    sig = f"etf_{months_back}_{hash(universe_sig)}"
     if run_btn or st.session_state.get("sector_etf_sig") != sig:
         with st.spinner("대표 섹터 ETF 월별 수익률을 조회 중입니다..."):
             df_wide, df_long, target_yms, src_counts = collect_sector_etf_returns(months_back=int(months_back))
