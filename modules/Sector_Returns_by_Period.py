@@ -457,9 +457,13 @@ def render():
     df_pivot, df_detail = build_monthly_top5_tables(df_long, target_yms, top_n=int(top_n))
 
     st.subheader(f"🏆 월별 수익률 TOP {int(top_n)} 섹터 요약표 (셀/행 클릭 시 구성기업 수익률 표시)")
-    selected_sector = st.session_state.get("selected_top5_sector", "")
+    top5_candidates = list(dict.fromkeys(df_detail["업종명"].tolist()))
+    all_sector_options = top5_candidates if top5_candidates else list(SECTOR_CONSTITUENTS.keys())
 
-    # Streamlit 1.35+ on_select 지원 여부 체크 후 셀 클릭 연동
+    if "selected_top5_sector" not in st.session_state or st.session_state["selected_top5_sector"] not in all_sector_options:
+        st.session_state["selected_top5_sector"] = all_sector_options[0] if all_sector_options else ""
+
+    # Streamlit 1.35+ on_select 지원 여부 체크 후 셀/행 클릭 연동
     event = None
     try:
         event = st.dataframe(
@@ -470,8 +474,18 @@ def render():
             key="top5_summary_table",
         )
     except TypeError:
-        st.dataframe(df_pivot, use_container_width=True)
+        try:
+            event = st.dataframe(
+                df_pivot,
+                use_container_width=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="top5_summary_table_row",
+            )
+        except TypeError:
+            st.dataframe(df_pivot, use_container_width=True)
 
+    clicked_sector = ""
     if event is not None and hasattr(event, "selection"):
         sel = event.selection
         cells = sel.get("cells", []) if isinstance(sel, dict) else (getattr(sel, "cells", None) or [])
@@ -480,6 +494,8 @@ def render():
             if isinstance(cell, dict):
                 r_idx = cell.get("row")
                 c_name = cell.get("column")
+            elif isinstance(cell, (list, tuple)) and len(cell) >= 2:
+                r_idx, c_name = cell[0], cell[1]
             else:
                 r_idx = getattr(cell, "row", None)
                 c_name = getattr(cell, "column", None)
@@ -487,33 +503,30 @@ def render():
                 c_name = df_pivot.columns[c_name]
             if r_idx is not None and c_name in df_pivot.columns and c_name != "순위":
                 clicked_sector = _extract_sector_from_cell(df_pivot.iloc[int(r_idx)][c_name])
-                if clicked_sector:
-                    selected_sector = clicked_sector
-                    st.session_state["selected_top5_sector"] = selected_sector
         else:
             rows = sel.get("rows", []) if isinstance(sel, dict) else (getattr(sel, "rows", None) or [])
             if rows:
                 r_idx = int(rows[0])
                 for col in df_pivot.columns:
                     if col != "순위":
-                        clicked_sector = _extract_sector_from_cell(df_pivot.iloc[r_idx][col])
-                        if clicked_sector:
-                            selected_sector = clicked_sector
-                            st.session_state["selected_top5_sector"] = selected_sector
+                        cand = _extract_sector_from_cell(df_pivot.iloc[r_idx][col])
+                        if cand:
+                            clicked_sector = cand
                             break
 
-    # 클릭 미지원 환경 또는 빠른 전환용 보조 선택기
-    top5_candidates = list(dict.fromkeys(df_detail["업종명"].tolist()))
-    if not selected_sector and top5_candidates:
-        selected_sector = top5_candidates[0]
+    # 셀 클릭이 감지되면 selectbox의 session_state 키를 직접 갱신해 양방향 동기화
+    if clicked_sector and clicked_sector in all_sector_options:
+        st.session_state["selected_top5_sector"] = clicked_sector
+        st.session_state["top5_sector_selector"] = clicked_sector
 
     pick_col, info_col = st.columns([1.4, 2.6])
     with pick_col:
-        default_idx = top5_candidates.index(selected_sector) if selected_sector in top5_candidates else 0
+        current_val = st.session_state.get("selected_top5_sector", all_sector_options[0] if all_sector_options else "")
+        if "top5_sector_selector" not in st.session_state or st.session_state["top5_sector_selector"] not in all_sector_options:
+            st.session_state["top5_sector_selector"] = current_val
         chosen_sector = st.selectbox(
             "선택된 섹터 (표 셀 클릭 시 자동 연동)",
-            options=top5_candidates if top5_candidates else list(SECTOR_CONSTITUENTS.keys()),
-            index=default_idx,
+            options=all_sector_options,
             key="top5_sector_selector",
         )
         selected_sector = chosen_sector
