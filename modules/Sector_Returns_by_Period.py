@@ -23,86 +23,167 @@ HEADERS = {
 }
 
 
+def _create_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update(HEADERS)
+    return s
+
+
 # ==============================================================================
-# 1. 네이버증권 업종 목록 (약 79개) 크롤링
+# 1. 네이버증권 업종 목록 (약 79개) 크롤링 (다중 선택자 + 폴백)
 # ==============================================================================
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
-def fetch_naver_upjong_list() -> list[dict]:
-    """
-    네이버증권 업종별 시세 페이지에서 전체 업종명과 업종번호(no)를 수집합니다.
-    """
-    url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
-    resp = requests.get(url, headers=HEADERS, timeout=15)
-    resp.raise_for_status()
-    resp.encoding = resp.apparent_encoding or "euc-kr"
+def fetch_naver_upjong_list() -> tuple[list[dict], str]:
+    urls = [
+        "https://finance.naver.com/sise/sise_group.naver?type=upjong",
+        "https://finance.naver.com/sise/sise_group.naver",
+    ]
+    last_err = ""
+    session = _create_session()
 
-    soup = BeautifulSoup(resp.text, "html.parser")
-    seen: set[str] = set()
-    upjong_list: list[dict] = []
-
-    for a in soup.select("table.type_1 a[href*='type=upjong']"):
-        href = a.get("href", "")
-        name = a.get_text(" ", strip=True)
-        if not name or "no=" not in href:
-            continue
-        parsed = urlparse(href)
-        qs = parse_qs(parsed.query)
-        no_list = qs.get("no", [])
-        if not no_list:
-            continue
-        upjong_no = no_list[0].strip()
-        if upjong_no in seen:
-            continue
-        seen.add(upjong_no)
-        upjong_list.append({"업종번호": upjong_no, "업종명": name})
-
-    return upjong_list
-
-
-# ==============================================================================
-# 2. 네이버증권 업종별 일별 시세 -> 월별 수익률 계산
-# ==============================================================================
-@st.cache_data(ttl=3600 * 3, show_spinner=False)
-def fetch_upjong_monthly_returns(upjong_no: str, upjong_name: str, months_back: int = 3) -> dict[str, float]:
-    """
-    특정 업종의 네이버증권 일별 지수 시세(sise_group_detail.naver?type=upjong&no=...)를 조회하거나
-    차트 API를 통해 월말 종가 기준 전월 대비 수익률(%)을 계산합니다.
-    """
-    # 1순위: 네이버증권 차트 API (월봉 직접 조회 시도)
-    url_chart = (
-        f"https://fchart.stock.naver.com/sise.nhn"
-        f"?symbol=UPJONG_{upjong_no}&timeframe=month&count={max(12, months_back + 4)}&requestType=0"
-    )
-    closes_by_ym: dict[str, float] = {}
-    try:
-        r = requests.get(url_chart, headers=HEADERS, timeout=10)
-        if r.status_code == 200 and "<item data=" in r.text:
-            for item in re.findall(r'<item data="([^"]+)"', r.text):
-                parts = item.split("|")
-                if len(parts) < 5:
+    for url in urls:
+        try:
+            resp = session.get(url, timeout=15)
+            resp.raise_for_status()
+            raw = resp.content
+            html = ""
+            for enc in ("euc-kr", "cp949", "utf-8"):
+                try:
+                    html = raw.decode(enc)
+                    break
+                except UnicodeDecodeError:
                     continue
-                ymd = parts[0].strip()
+            if not html:
+                html = raw.decode("utf-8", errors="replace")
+
+            soup = BeautifulSoup(html, "html.parser")
+            seen: set[str] = set()
+            upjong_list: list[dict] = []
+
+            selectors = [
+                "table.type_1 a[href*='type=upjong']",
+                "table a[href*='sise_group_detail.naver']",
+                "a[href*='type=upjong']",
+            ]
+            for sel in selectors:
+                for a in soup.select(sel):
+                    href = a.get("href", "")
+                    name = a.get_text(" ", strip=True)
+                    if not name or "no=" not in href:
+                        continue
+                    qs = parse_qs(urlparse(href).query)
+                    no_list = qs.get("no", [])
+                    if not no_list:
+                        continue
+                    upjong_no = no_list[0].strip()
+                    if not upjong_no.isdigit() or upjong_no in seen:
+                        continue
+                    seen.add(upjong_no)
+                    upjong_list.append({"업종번호": upjong_no, "업종명": name})
+                if upjong_list:
+                    return upjong_list, ""
+            last_err = f"업종 링크 0건 ({url})"
+        except Exception as e:
+            last_err = f"{url} -> {e}"
+
+    return [], last_err
+
+
+# ==============================================================================
+# 2. 네이버증권 업종별 월별 수익률 조회 (다중 소스 + 일봉 리샘플 폴백)
+# ==============================================================================
+def _parse_fchart_closes(html_text: str) -> dict[str, float]:
+    closes: dict[str, float] = {}
+    for item in re.findall(r'<item data="([^"]+)"', html_text or ""):
+        parts = item.split("|")
+        if len(parts) < 5:
+            continue
+        ymd = re.sub(r"[^0-9]", "", parts[0].strip())
+        if len(ymd) < 6:
+            continue
+        ym = f"{ymd[:4]}-{ymd[4:6]}"
+        try:
+            px = float(parts[4].replace(",", "").strip())
+            if px > 0:
+                closes[ym] = px
+        except ValueError:
+            continue
+    return closes
+
+
+def _fetch_naver_mobile_upjong_closes(session: requests.Session, upjong_no: str, months_back: int) -> dict[str, float]:
+    """
+    네이버 모바일 증권 API에서 업종 일별/월별 시세를 조회합니다.
+    """
+    endpoints = [
+        f"https://m.stock.naver.com/api/domestic/upjong/{upjong_no}/price?page=1&pageSize=120",
+        f"https://api.stock.naver.com/chart/domestic/upjong/{upjong_no}?periodType=month&range={max(12, months_back + 4)}M",
+    ]
+    closes: dict[str, float] = {}
+    for url in endpoints:
+        try:
+            r = session.get(url, timeout=10)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            rows = data if isinstance(data, list) else (data.get("priceInfos") or data.get("list") or [])
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                dt_raw = str(row.get("localTradedAt") or row.get("dt") or row.get("date") or "")
+                ymd = re.sub(r"[^0-9]", "", dt_raw)
                 if len(ymd) < 6:
                     continue
                 ym = f"{ymd[:4]}-{ymd[4:6]}"
+                px_raw = row.get("closePrice") or row.get("close") or row.get("nv")
                 try:
-                    px = float(parts[4])
+                    px = float(str(px_raw).replace(",", "").strip())
                     if px > 0:
-                        closes_by_ym[ym] = px
-                except ValueError:
+                        closes[ym] = px
+                except (ValueError, TypeError):
                     continue
-    except Exception:
-        pass
+            if len(closes) >= 2:
+                return closes
+        except Exception:
+            continue
+    return closes
 
-    # 2순위: 네이버 업종 상세 시세 페이지에서 현재 등락률 및 종목 평균 폴백
+
+@st.cache_data(ttl=3600 * 3, show_spinner=False)
+def fetch_upjong_monthly_returns(upjong_no: str, upjong_name: str, months_back: int = 3) -> dict[str, float]:
+    session = _create_session()
+    closes_by_ym: dict[str, float] = {}
+
+    # 1순위: fchart 월봉 -> 안 되면 일봉으로 월말 종가 추출
+    for timeframe, cnt in (("month", max(12, months_back + 4)), ("day", 420)):
+        url = (
+            f"https://fchart.stock.naver.com/sise.nhn"
+            f"?symbol=UPJONG_{upjong_no}&timeframe={timeframe}&count={cnt}&requestType=0"
+        )
+        try:
+            r = session.get(url, timeout=10)
+            if r.status_code == 200 and "<item data=" in r.text:
+                parsed = _parse_fchart_closes(r.text)
+                if len(parsed) >= 2:
+                    closes_by_ym = parsed
+                    break
+        except Exception:
+            continue
+
+    # 2순위: 모바일/차트 JSON API
+    if len(closes_by_ym) < 2:
+        closes_by_ym = _fetch_naver_mobile_upjong_closes(session, upjong_no, months_back)
+
+    # 3순위: 상세 페이지 구성종목 등락률 평균 폴백
     if len(closes_by_ym) < 2:
         detail_url = f"https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no={upjong_no}"
         try:
-            r2 = requests.get(detail_url, headers=HEADERS, timeout=10)
+            r2 = session.get(detail_url, timeout=10)
             if r2.status_code == 200:
-                r2.encoding = r2.apparent_encoding or "euc-kr"
-                soup = BeautifulSoup(r2.text, "html.parser")
-                # 상세 테이블의 현재 전일대비 등락률 수집 (당월/최근 스냅샷 폴백)
+                html = r2.content.decode("euc-kr", errors="replace")
+                soup = BeautifulSoup(html, "html.parser")
                 pct_vals = []
                 for tr in soup.select("table.type_5 tr"):
                     tds = tr.find_all("td")
@@ -122,27 +203,17 @@ def fetch_upjong_monthly_returns(upjong_no: str, upjong_name: str, months_back: 
     ordered_yms = sorted(closes_by_ym.keys())
     returns: dict[str, float] = {}
     for i in range(1, len(ordered_yms)):
-        prev_ym = ordered_yms[i - 1]
-        cur_ym = ordered_yms[i]
-        prev_px = closes_by_ym[prev_ym]
-        cur_px = closes_by_ym[cur_ym]
+        prev_ym, cur_ym = ordered_yms[i - 1], ordered_yms[i]
+        prev_px, cur_px = closes_by_ym[prev_ym], closes_by_ym[cur_ym]
         if prev_px > 0:
             returns[cur_ym] = round((cur_px / prev_px - 1.0) * 100.0, 2)
-
     return returns
 
 
-def collect_all_upjong_returns(months_back: int = 3, max_workers: int = 10) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
-    """
-    전체 업종(약 79개)의 월별 수익률을 병렬 수집하여
-    1) df_all_wide: 행=업종명, 열=월(YYYY-MM) + 기간누적(%) + 기간평균(%)
-    2) df_all_long: 월, 업종명, 수익률(%)
-    3) target_yms: 분석 대상 월 리스트
-    를 반환합니다.
-    """
-    upjong_list = fetch_naver_upjong_list()
+def collect_all_upjong_returns(months_back: int = 3, max_workers: int = 8) -> tuple[pd.DataFrame, pd.DataFrame, list[str], str]:
+    upjong_list, list_err = fetch_naver_upjong_list()
     if not upjong_list:
-        return pd.DataFrame(), pd.DataFrame(), []
+        return pd.DataFrame(), pd.DataFrame(), [], f"업종 목록 수집 실패: {list_err}"
 
     all_records: list[dict] = []
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -167,14 +238,18 @@ def collect_all_upjong_returns(months_back: int = 3, max_workers: int = 10) -> t
                 continue
 
     if not all_records:
-        return pd.DataFrame(), pd.DataFrame(), []
+        return (
+            pd.DataFrame(),
+            pd.DataFrame(),
+            [],
+            f"업종 목록 {len(upjong_list)}개는 확인되었으나 월별 시세 응답이 비어 있습니다.",
+        )
 
     df_long = pd.DataFrame(all_records)
     available_yms = sorted(df_long["월"].unique().tolist())
     target_yms = available_yms[-months_back:] if len(available_yms) >= months_back else available_yms
     df_long = df_long[df_long["월"].isin(target_yms)].copy()
 
-    # 전체 업종 Wide 테이블 (행: 업종명, 열: 월별 수익률)
     df_wide = df_long.pivot_table(index="업종명", columns="월", values="수익률(%)", aggfunc="mean").reset_index()
     for ym in target_yms:
         if ym not in df_wide.columns:
@@ -182,7 +257,6 @@ def collect_all_upjong_returns(months_back: int = 3, max_workers: int = 10) -> t
 
     df_wide["기간평균(%)"] = df_wide[target_yms].mean(axis=1).round(2)
 
-    # 누적수익률 = prod(1 + r/100) - 1
     def _cum_ret(row):
         vals = [row[ym] for ym in target_yms if pd.notna(row[ym])]
         if not vals:
@@ -196,13 +270,10 @@ def collect_all_upjong_returns(months_back: int = 3, max_workers: int = 10) -> t
     df_wide = df_wide[["업종명"] + target_yms + ["기간평균(%)", "기간누적(%)"]]
     df_wide = df_wide.sort_values(by="기간평균(%)", ascending=False).reset_index(drop=True)
 
-    return df_wide, df_long, target_yms
+    return df_wide, df_long, target_yms, ""
 
 
 def build_monthly_top5_tables(df_long: pd.DataFrame, target_yms: list[str], top_n: int = 5) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    월별 수익률 상위 N개 요약표(Pivot)와 상세표(Long)를 생성합니다.
-    """
     detail_rows = []
     for ym in target_yms:
         sub = df_long[df_long["월"] == ym].sort_values(by="수익률(%)", ascending=False).head(top_n).reset_index(drop=True)
@@ -229,7 +300,6 @@ def build_monthly_top5_tables(df_long: pd.DataFrame, target_yms: list[str], top_
                 rec[ym] = "-"
         pivot_rows.append(rec)
     df_top5_pivot = pd.DataFrame(pivot_rows)
-
     return df_top5_pivot, df_top5_detail
 
 
@@ -272,12 +342,7 @@ def render():
 
     c1, c2, c3 = st.columns([1.4, 1.4, 1.2])
     with c1:
-        months_back = st.selectbox(
-            "분석 기간(개월)",
-            options=[3, 6, 12],
-            index=0,
-            format_func=lambda x: f"최근 {x}개월",
-        )
+        months_back = st.selectbox("분석 기간(개월)", options=[3, 6, 12], index=0, format_func=lambda x: f"최근 {x}개월")
     with c2:
         top_n = st.number_input("월별 상위 업종 수", min_value=1, max_value=20, value=5, step=1)
     with c3:
@@ -288,18 +353,24 @@ def render():
     sig = f"{months_back}"
     if run_btn or st.session_state.get("naver_upjong_sig") != sig:
         with st.spinner("네이버증권 전체 업종(약 79개) 월별 수익률을 수집 중입니다..."):
-            df_wide, df_long, target_yms = collect_all_upjong_returns(months_back=int(months_back))
+            df_wide, df_long, target_yms, err_msg = collect_all_upjong_returns(months_back=int(months_back))
             st.session_state["naver_upjong_wide"] = df_wide
             st.session_state["naver_upjong_long"] = df_long
             st.session_state["naver_upjong_yms"] = target_yms
+            st.session_state["naver_upjong_err"] = err_msg
             st.session_state["naver_upjong_sig"] = sig
     else:
         df_wide = st.session_state.get("naver_upjong_wide", pd.DataFrame())
         df_long = st.session_state.get("naver_upjong_long", pd.DataFrame())
         target_yms = st.session_state.get("naver_upjong_yms", [])
+        err_msg = st.session_state.get("naver_upjong_err", "")
 
     if df_wide.empty or df_long.empty:
-        st.error("네이버증권 업종 시세 데이터를 수집하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        st.error(f"네이버증권 업종 시세 데이터를 수집하지 못했습니다. {err_msg}".strip())
+        if st.button("캐시 초기화 후 재시도"):
+            st.cache_data.clear()
+            st.session_state.pop("naver_upjong_sig", None)
+            st.rerun()
         return
 
     df_top5_pivot, df_top5_detail = build_monthly_top5_tables(df_long, target_yms, top_n=int(top_n))
@@ -319,11 +390,9 @@ def render():
     m2.metric("분석 월 수", f"{len(target_yms):,}개월")
     m3.metric("기간 평균 1위 업종", f"{df_wide.iloc[0]['업종명']} ({df_wide.iloc[0]['기간평균(%)']:+.2f}%)")
 
-    # 1) 월별 TOP 5 요약표
     st.subheader(f"🏆 월별 수익률 TOP {int(top_n)} 업종 요약표")
     st.dataframe(df_top5_pivot, use_container_width=True)
 
-    # 2) 전체 업종 월별 수익률 변화표 (전체 보기)
     st.subheader("📈 전체 업종 월별 수익률 변화표 (전체 약 79개)")
     kw = st.text_input("업종명 검색", placeholder="예: 반도체, 화학, 조선, 은행")
     view_wide = df_wide.copy()
@@ -331,7 +400,6 @@ def render():
         view_wide = view_wide[view_wide["업종명"].str.contains(kw.strip(), case=False, na=False)]
     st.dataframe(view_wide, use_container_width=True, height=580)
 
-    # 3) 월별 TOP 5 상세표
     with st.expander(f"📋 월별 TOP {int(top_n)} 상세 내역 보기"):
         st.dataframe(df_top5_detail, use_container_width=True, height=360)
 
