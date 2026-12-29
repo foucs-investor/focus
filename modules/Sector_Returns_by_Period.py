@@ -409,7 +409,7 @@ def collect_sector_etf_returns(months_back: int = 6, max_workers: int = 8):
 
 
 def _fetch_naver_sector_constituents(sector_name: str, limit: int = 20) -> list[tuple[str, str]]:
-    """네이버 금융 업종/테마 페이지에서 섹터 대표 구성종목 (코드, 종목명)을 동적으로 수집합니다."""
+    """네이버 금융 업종/테마 페이지 및 ETF 구성종목(WIS/네이버)에서 섹터 구성종목 (코드, 종목명)을 수집합니다."""
     sector_to_no = {
         "반도체": "266",
         "2차전지": "335",
@@ -429,29 +429,65 @@ def _fetch_naver_sector_constituents(sector_name: str, limit: int = 20) -> list[
         "IT/가전": "263",
         "방산/우주": "325",
     }
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+
     no = sector_to_no.get(sector_name)
-    if not no:
-        return []
-    url = f"https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no={no}"
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=10)
-        if r.status_code != 200:
-            return []
-        html = r.text
-        matches = re.findall(r'href="/item/main\.naver\?code=(\d{6})"[^>]*>([^<]+)</a>', html)
-        seen = set()
-        out: list[tuple[str, str]] = []
-        for code, name in matches:
-            clean_name = re.sub(r"\s+", " ", name).strip()
-            if code in seen or not clean_name:
+    if no:
+        url = f"https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no={no}"
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=10)
+            r.encoding = r.apparent_encoding or "euc-kr"
+            if r.status_code == 200:
+                html = r.text
+                matches = re.findall(r'href="/item/main\.naver\?code=(\d{6})"[^>]*>([^<]+)</a>', html)
+                for code, name in matches:
+                    clean_name = re.sub(r"\s+", " ", name).strip()
+                    if code in seen or not clean_name:
+                        continue
+                    seen.add(code)
+                    out.append((code, clean_name))
+                    if len(out) >= limit:
+                        return out
+        except Exception:
+            pass
+
+    # 업종 페이지가 비어 있거나 종목 수가 부족할 때 대표 섹터 ETF의 구성종목 API/페이지로 보완
+    etf_item = next((x for x in CLEAN_SECTOR_ETF_UNIVERSE if x["섹터"] == sector_name), None)
+    etf_code = etf_item["코드"] if etf_item else ""
+    if etf_code:
+        for api_url in (
+            f"https://m.stock.naver.com/api/stock/{etf_code}/integration",
+            f"https://finance.naver.com/item/main.naver?code={etf_code}",
+        ):
+            try:
+                r = requests.get(api_url, headers=HEADERS, timeout=10)
+                if r.status_code != 200:
+                    continue
+                if "integration" in api_url:
+                    data = r.json()
+                    cu_list = data.get("etfCuItems") or data.get("cuItems") or []
+                    for row in cu_list:
+                        code = re.sub(r"[^0-9]", "", str(row.get("itemCode") or row.get("code") or ""))
+                        name = str(row.get("itemName") or row.get("name") or "").strip()
+                        if len(code) == 6 and code not in seen and name:
+                            seen.add(code)
+                            out.append((code, name))
+                            if len(out) >= limit:
+                                return out
+                else:
+                    matches = re.findall(r'href="/item/main\.naver\?code=(\d{6})"[^>]*>([^<]+)</a>', r.text)
+                    for code, name in matches:
+                        clean_name = re.sub(r"\s+", " ", name).strip()
+                        if code == etf_code or code in seen or not clean_name:
+                            continue
+                        seen.add(code)
+                        out.append((code, clean_name))
+                        if len(out) >= limit:
+                            return out
+            except Exception:
                 continue
-            seen.add(code)
-            out.append((code, clean_name))
-            if len(out) >= limit:
-                break
-        return out
-    except Exception:
-        return []
+    return out
 
 
 def get_sector_constituents(sector_name: str, limit: int = 5) -> list[tuple[str, str]]:
@@ -470,7 +506,8 @@ def get_sector_constituents(sector_name: str, limit: int = 5) -> list[tuple[str,
 
 @st.cache_data(ttl=3600 * 3, show_spinner=False)
 def collect_sector_constituent_returns(sector_name: str, target_yms: tuple[str, ...], limit: int = 5) -> pd.DataFrame:
-    items = get_sector_constituents(sector_name, limit=max(limit, 5))
+    req_limit = max(int(limit), 1)
+    items = get_sector_constituents(sector_name, limit=req_limit)
     if not items:
         return pd.DataFrame()
 
