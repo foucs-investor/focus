@@ -408,9 +408,69 @@ def collect_sector_etf_returns(months_back: int = 6, max_workers: int = 8):
     return df_wide, df_long, target_yms, source_counts
 
 
+def _fetch_naver_sector_constituents(sector_name: str, limit: int = 20) -> list[tuple[str, str]]:
+    """네이버 금융 업종/테마 페이지에서 섹터 대표 구성종목 (코드, 종목명)을 동적으로 수집합니다."""
+    sector_to_no = {
+        "반도체": "266",
+        "2차전지": "335",
+        "자동차": "264",
+        "화학": "275",
+        "철강": "274",
+        "바이오/헬스케어": "260",
+        "은행": "271",
+        "증권": "272",
+        "보험": "273",
+        "건설": "262",
+        "조선/중공업": "265",
+        "기계장비": "267",
+        "운송": "268",
+        "미디어/엔터": "282",
+        "필수소비재": "278",
+        "IT/가전": "263",
+        "방산/우주": "325",
+    }
+    no = sector_to_no.get(sector_name)
+    if not no:
+        return []
+    url = f"https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no={no}"
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=10)
+        if r.status_code != 200:
+            return []
+        html = r.text
+        matches = re.findall(r'href="/item/main\.naver\?code=(\d{6})"[^>]*>([^<]+)</a>', html)
+        seen = set()
+        out: list[tuple[str, str]] = []
+        for code, name in matches:
+            clean_name = re.sub(r"\s+", " ", name).strip()
+            if code in seen or not clean_name:
+                continue
+            seen.add(code)
+            out.append((code, clean_name))
+            if len(out) >= limit:
+                break
+        return out
+    except Exception:
+        return []
+
+
+def get_sector_constituents(sector_name: str, limit: int = 5) -> list[tuple[str, str]]:
+    base = list(SECTOR_CONSTITUENTS.get(sector_name, []))
+    if len(base) < limit:
+        dyn = _fetch_naver_sector_constituents(sector_name, limit=max(limit + 10, 25))
+        seen = {c for c, _ in base}
+        for c, n in dyn:
+            if c not in seen:
+                base.append((c, n))
+                seen.add(c)
+            if len(base) >= limit:
+                break
+    return base[:limit]
+
+
 @st.cache_data(ttl=3600 * 3, show_spinner=False)
-def collect_sector_constituent_returns(sector_name: str, target_yms: tuple[str, ...]) -> pd.DataFrame:
-    items = SECTOR_CONSTITUENTS.get(sector_name, [])
+def collect_sector_constituent_returns(sector_name: str, target_yms: tuple[str, ...], limit: int = 5) -> pd.DataFrame:
+    items = get_sector_constituents(sector_name, limit=max(limit, 5))
     if not items:
         return pd.DataFrame()
 
@@ -568,34 +628,11 @@ def render():
     )
 
     st.subheader(f"🏆 월별 수익률 TOP {int(top_n)} 섹터 요약표 (셀/행 클릭 시 구성기업 수익률 표시)")
-    top_candidates = list(dict.fromkeys(df_detail["업종명"].tolist()))
-    fallback_sectors = [s["섹터"] for s in CLEAN_SECTOR_ETF_UNIVERSE]
-    pool_sectors = top_candidates + [s for s in fallback_sectors if s not in top_candidates]
+    top5_candidates = list(dict.fromkeys(df_detail["업종명"].tolist()))
+    all_sector_options = top5_candidates if top5_candidates else list(SECTOR_CONSTITUENTS.keys())
 
-    if "top5_pending_selector_count" in st.session_state:
-        st.session_state["top5_selector_count"] = int(st.session_state.pop("top5_pending_selector_count"))
-    if "top5_pending_sector" in st.session_state:
-        pending_sec = st.session_state.pop("top5_pending_sector")
-        if pending_sec in pool_sectors:
-            st.session_state["selected_top5_sector"] = pending_sec
-            st.session_state["top5_sector_selector"] = pending_sec
-
-    pick_col, info_col = st.columns([1.4, 2.6])
-    with pick_col:
-        selector_count = int(
-            st.number_input(
-                "선택 섹터 표시 개수",
-                min_value=1,
-                max_value=max(1, len(pool_sectors)),
-                value=5,
-                step=1,
-                key="top5_selector_count",
-            )
-        )
-        all_sector_options = pool_sectors[:selector_count] if pool_sectors else list(SECTOR_CONSTITUENTS.keys())
-
-        if "selected_top5_sector" not in st.session_state or st.session_state["selected_top5_sector"] not in all_sector_options:
-            st.session_state["selected_top5_sector"] = all_sector_options[0] if all_sector_options else ""
+    if "selected_top5_sector" not in st.session_state or st.session_state["selected_top5_sector"] not in all_sector_options:
+        st.session_state["selected_top5_sector"] = all_sector_options[0] if all_sector_options else ""
 
     # Streamlit 1.35+ on_select 지원 여부 체크 후 셀/행 클릭 연동
     event = None
@@ -648,17 +685,12 @@ def render():
                             clicked_sector = cand
                             break
 
-    # 셀 클릭이 감지되면 표시 개수/selectbox를 안전하게 동기화 (이미 렌더링된 위젯 key 직접 수정 금지)
-    if clicked_sector and clicked_sector in pool_sectors:
+    # 셀 클릭이 감지되면 selectbox의 session_state 키를 직접 갱신해 양방향 동기화
+    if clicked_sector and clicked_sector in all_sector_options:
         st.session_state["selected_top5_sector"] = clicked_sector
-        cur_cnt = int(st.session_state.get("top5_selector_count", 5))
-        idx = pool_sectors.index(clicked_sector) + 1
-        if idx > cur_cnt:
-            st.session_state["top5_pending_selector_count"] = min(max(1, len(pool_sectors)), idx)
-            st.session_state["top5_pending_sector"] = clicked_sector
-            st.rerun()
         st.session_state["top5_sector_selector"] = clicked_sector
 
+    pick_col, cnt_col, info_col = st.columns([1.6, 0.8, 2.2])
     with pick_col:
         current_val = st.session_state.get("selected_top5_sector", all_sector_options[0] if all_sector_options else "")
         if "top5_sector_selector" not in st.session_state or st.session_state["top5_sector_selector"] not in all_sector_options:
@@ -670,13 +702,26 @@ def render():
         )
         selected_sector = chosen_sector
         st.session_state["selected_top5_sector"] = selected_sector
+    with cnt_col:
+        constituent_count = int(
+            st.number_input(
+                "섹터 기업 수",
+                min_value=1,
+                max_value=20,
+                value=5,
+                step=1,
+                key="sector_constituent_count",
+            )
+        )
 
     df_const = pd.DataFrame()
     if selected_sector:
         with info_col:
-            st.markdown(f"### 🏢 `{selected_sector}` 섹터 주요 기업 월별 수익률")
+            st.markdown(f"### 🏢 `{selected_sector}` 섹터 주요 기업 월별 수익률 (상위 {constituent_count}개)")
         with st.spinner(f"{selected_sector} 섹터 기업들의 월별 수익률을 조회 중입니다..."):
-            df_const = collect_sector_constituent_returns(selected_sector, tuple(target_yms))
+            df_const = collect_sector_constituent_returns(selected_sector, tuple(target_yms), limit=constituent_count)
+            if not df_const.empty:
+                df_const = df_const.head(constituent_count).reset_index(drop=True)
         if not df_const.empty:
             col_cfg = {}
             view_const = df_const.drop(columns=["출처", "티커링크"], errors="ignore")
