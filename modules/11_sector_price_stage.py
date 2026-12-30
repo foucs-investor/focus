@@ -1135,59 +1135,23 @@ def _render_company_header(item: dict) -> None:
     if item.get("is_breakout"):
         brk_d_str = str(item.get("latest_breakout_date_str") or "").strip()
         brk_txt = f"최근돌파: {brk_d_str}" if brk_d_str else "돌파"
-        breakout_badge = f"""
-        <span style="
-          background-color: #f59e0b;
-          color: #0f172a;
-          padding: 2px 8px;
-          border-radius: 10px;
-          font-size: 11px;
-          font-weight: 800;
-          flex-shrink: 0;
-          margin-left: 8px;
-        ">{brk_txt}</span>
-        """
+        breakout_badge = (
+            '<span style="background-color:#f59e0b;color:#0f172a;padding:2px 8px;'
+            f'border-radius:10px;font-size:11px;font-weight:800;flex-shrink:0;margin-left:8px;">{brk_txt}</span>'
+        )
 
-    html = f"""
-    <div style="
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      background-color: #1e293b;
-      border-left: 5px solid {stage_color};
-      padding: 9px 14px;
-      border-radius: 8px;
-      margin-bottom: 6px;
-    ">
-      <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
-        <span style="color: #f8fafc; font-weight: 700; font-size: 14px;">
-          [{safe_mkt} · vs {safe_bench}] {safe_name} ({safe_code})
-        </span>
-        <a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" style="
-          color: #38bdf8;
-          background-color: rgba(56, 189, 248, 0.14);
-          border: 1px solid rgba(56, 189, 248, 0.45);
-          padding: 1px 7px;
-          border-radius: 6px;
-          font-size: 11px;
-          font-weight: 700;
-          text-decoration: none;
-          line-height: 1.4;
-        ">FnGuide ↗</a>
-        {breakout_badge}
-      </div>
-      <span style="
-        background-color: {stage_color};
-        color: #ffffff;
-        padding: 2px 10px;
-        border-radius: 12px;
-        font-size: 12px;
-        font-weight: 700;
-        flex-shrink: 0;
-        margin-left: 8px;
-      ">{safe_stage}</span>
-    </div>
-    """
+    html = (
+        f'<div style="display:flex;justify-content:space-between;align-items:center;background-color:#1e293b;'
+        f'border-left:5px solid {stage_color};padding:9px 14px;border-radius:8px;margin-bottom:6px;">'
+        f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;">'
+        f'<span style="color:#f8fafc;font-weight:700;font-size:14px;">[{safe_mkt} · vs {safe_bench}] {safe_name} ({safe_code})</span>'
+        f'<a href="{fnguide_url}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;'
+        f'background-color:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);padding:1px 7px;'
+        f'border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;line-height:1.4;">FnGuide ↗</a>'
+        f'{breakout_badge}</div>'
+        f'<span style="background-color:{stage_color};color:#ffffff;padding:2px 10px;border-radius:12px;'
+        f'font-size:12px;font-weight:700;flex-shrink:0;margin-left:8px;">{safe_stage}</span></div>'
+    )
     st.markdown(html, unsafe_allow_html=True)
 
 
@@ -1554,98 +1518,39 @@ def _render_etf_title_with_bubble(item: dict) -> None:
     if item.get("is_breakout"):
         brk_d_str = str(item.get("latest_breakout_date_str") or "").strip()
         brk_txt = f"최근돌파: {brk_d_str}" if brk_d_str else "돌파"
-        breakout_badge = f"""
-        <span style="
-          background-color: #f59e0b;
-          color: #0f172a;
-          padding: 2px 8px;
-          border-radius: 10px;
-          font-size: 11px;
-          font-weight: 800;
-          flex-shrink: 0;
-          margin-left: 8px;
-        ">{brk_txt}</span>
-        """
+        breakout_badge = (
+            '<span style="background-color:#f59e0b;color:#0f172a;padding:2px 8px;'
+            f'border-radius:10px;font-size:11px;font-weight:800;flex-shrink:0;margin-left:8px;">{brk_txt}</span>'
+        )
 
-    html = f"""
-    <style>
-      .etf-stage-header-wrap {{
-        position: relative;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        background-color: #1e293b;
-        border-left: 5px solid {stage_color};
-        padding: 9px 14px;
-        border-radius: 8px;
-        margin-bottom: 6px;
-        cursor: help;
-      }}
-      .etf-stage-title-text {{
-        color: #f8fafc;
-        font-weight: 700;
-        font-size: 14px;
-        border-bottom: 1px dotted #94a3b8;
-        padding-bottom: 1px;
-      }}
-      .etf-stage-header-wrap:hover .etf-stage-title-text {{
-        color: #fbbf24;
-        border-bottom-color: #fbbf24;
-      }}
-      .etf-stage-popup-card {{
-        display: none;
-        position: absolute;
-        top: 108%;
-        left: 12px;
-        background-color: #020617;
-        color: #f8fafc;
-        border: 1px solid #38bdf8;
-        border-radius: 10px;
-        padding: 10px 14px;
-        font-size: 12.5px;
-        line-height: 1.5;
-        width: max-content;
-        max-width: 360px;
-        white-space: normal;
-        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.75);
-        z-index: 9999;
-        pointer-events: none;
-      }}
-      .etf-stage-popup-card::before {{
-        content: "";
-        position: absolute;
-        bottom: 100%;
-        left: 24px;
-        border-width: 6px;
-        border-style: solid;
-        border-color: transparent transparent #38bdf8 transparent;
-      }}
-      .etf-stage-header-wrap:hover .etf-stage-popup-card {{
-        display: block;
-      }}
-      .etf-stage-badge {{
-        background-color: {stage_color};
-        color: #ffffff;
-        padding: 2px 10px;
-        border-radius: 12px;
-        font-size: 12px;
-        font-weight: 700;
-        flex-shrink: 0;
-        margin-left: 8px;
-      }}
-    </style>
-    <div class="etf-stage-header-wrap">
-      <div style="display: flex; align-items: center; flex-wrap: wrap;">
-        <span class="etf-stage-title-text">[{safe_sector}] {safe_name}</span>
-        {breakout_badge}
-      </div>
-      <span class="etf-stage-badge">{safe_stage}</span>
-      <div class="etf-stage-popup-card">
-        <div style="font-weight:700; color:#38bdf8; margin-bottom:4px;">{safe_name} 주요 구성 기업</div>
-        <div style="color:#f8fafc;">{safe_holdings}</div>
-      </div>
-    </div>
-    """
+    style_html = (
+        "<style>"
+        ".etf-stage-header-wrap{position:relative;display:flex;justify-content:space-between;align-items:center;"
+        f"background-color:#1e293b;border-left:5px solid {stage_color};padding:9px 14px;border-radius:8px;margin-bottom:6px;cursor:help;}}"
+        ".etf-stage-title-text{color:#f8fafc;font-weight:700;font-size:14px;border-bottom:1px dotted #94a3b8;padding-bottom:1px;}"
+        ".etf-stage-header-wrap:hover .etf-stage-title-text{color:#fbbf24;border-bottom-color:#fbbf24;}"
+        ".etf-stage-popup-card{display:none;position:absolute;top:108%;left:12px;background-color:#020617;color:#f8fafc;"
+        "border:1px solid #38bdf8;border-radius:10px;padding:10px 14px;font-size:12.5px;line-height:1.5;"
+        "width:max-content;max-width:360px;white-space:normal;box-shadow:0 12px 28px rgba(0,0,0,0.75);z-index:9999;pointer-events:none;}"
+        ".etf-stage-popup-card::before{content:'';position:absolute;bottom:100%;left:24px;border-width:6px;border-style:solid;"
+        "border-color:transparent transparent #38bdf8 transparent;}"
+        ".etf-stage-header-wrap:hover .etf-stage-popup-card{display:block;}"
+        f".etf-stage-badge{{background-color:{stage_color};color:#ffffff;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:700;flex-shrink:0;margin-left:8px;}}"
+        "</style>"
+    )
+    html = (
+        f"{style_html}"
+        f'<div class="etf-stage-header-wrap">'
+        f'<div style="display:flex;align-items:center;flex-wrap:wrap;">'
+        f'<span class="etf-stage-title-text">[{safe_sector}] {safe_name}</span>{breakout_badge}'
+        f'</div>'
+        f'<span class="etf-stage-badge">{safe_stage}</span>'
+        f'<div class="etf-stage-popup-card">'
+        f'<div style="font-weight:700;color:#38bdf8;margin-bottom:4px;">{safe_name} 주요 구성 기업</div>'
+        f'<div style="color:#f8fafc;">{safe_holdings}</div>'
+        f'</div>'
+        f'</div>'
+    )
     st.markdown(html, unsafe_allow_html=True)
 
 
