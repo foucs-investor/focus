@@ -782,14 +782,28 @@ def render():
         etf_code = etf_meta["코드"] if etf_meta else ""
         etf_label = f"{selected_sector} ({etf_meta['ETF명']})" if etf_meta else selected_sector
 
-        st.markdown(f"#### 📉 `{selected_sector}` 주가차트 & 맨스필드 RS (최근 {int(months_back)}개월)")
+        chart_hdr_cols = st.columns([3.0, 1.4, 1.6])
+        with chart_hdr_cols[1]:
+            chart_months = int(
+                st.number_input(
+                    "차트/RS 기간(개월)",
+                    min_value=2,
+                    max_value=60,
+                    value=int(months_back),
+                    step=1,
+                    key="chart_rs_months",
+                )
+            )
+        with chart_hdr_cols[0]:
+            st.markdown(f"#### 📉 `{selected_sector}` 주가차트 & 맨스필드 RS (최근 {chart_months}개월)")
+
         toggle_cols = st.columns([1.2, 1.2, 3.6])
         with toggle_cols[0]:
             show_kospi = st.checkbox("보조축: 코스피", value=True, key="chart_show_kospi")
         with toggle_cols[1]:
             show_kosdaq = st.checkbox("보조축: 코스닥", value=False, key="chart_show_kosdaq")
 
-        series_count = max(int(months_back) + 16, 36)
+        series_count = max(chart_months + 16, 36)
         sector_closes = fetch_monthly_closes_by_code(etf_code, count=series_count) if etf_code else {}
         kospi_closes = fetch_index_monthly_closes("KOSPI", count=series_count)
         if not kospi_closes:
@@ -798,7 +812,8 @@ def render():
         if not kosdaq_closes:
             kosdaq_closes = fetch_index_monthly_closes("KQ11", count=series_count)
 
-        period_yms = list(target_yms) if target_yms else sorted(sector_closes.keys())[-int(months_back):]
+        all_chart_yms = sorted(sector_closes.keys())
+        period_yms = all_chart_yms[-chart_months:] if all_chart_yms else list(target_yms)
         sec_vals = [sector_closes.get(ym, np.nan) for ym in period_yms]
         kospi_vals = [kospi_closes.get(ym, np.nan) for ym in period_yms]
         kosdaq_vals = [kosdaq_closes.get(ym, np.nan) for ym in period_yms]
@@ -849,24 +864,28 @@ def render():
             )
             st.plotly_chart(fig_price, use_container_width=True)
 
-            # 맨스필드 RS (코스피 기준 기본, 코스닥 선택 시 함께 표시)
-            rs_kospi = _compute_mansfield_rs(sector_closes, kospi_closes, period_yms, lookback=min(int(months_back), 6))
+            # 맨스필드 RS (선 그래프: 코스피 기준 기본, 코스닥 선택 시 함께 표시)
+            rs_lookback = min(max(chart_months, 2), 12)
+            rs_kospi = _compute_mansfield_rs(sector_closes, kospi_closes, period_yms, lookback=rs_lookback)
             fig_rs = go.Figure()
             if show_kospi or not show_kosdaq:
                 fig_rs.add_trace(
-                    go.Bar(
+                    go.Scatter(
                         x=period_yms,
                         y=rs_kospi.values,
                         name="Mansfield RS vs 코스피 (%)",
+                        mode="lines+markers",
                     )
                 )
             if show_kosdaq:
-                rs_kosdaq = _compute_mansfield_rs(sector_closes, kosdaq_closes, period_yms, lookback=min(int(months_back), 6))
+                rs_kosdaq = _compute_mansfield_rs(sector_closes, kosdaq_closes, period_yms, lookback=rs_lookback)
                 fig_rs.add_trace(
-                    go.Bar(
+                    go.Scatter(
                         x=period_yms,
                         y=rs_kosdaq.values,
                         name="Mansfield RS vs 코스닥 (%)",
+                        mode="lines+markers",
+                        line=dict(dash="dot"),
                     )
                 )
             fig_rs.add_hline(y=0, line_width=1, line_dash="dash", line_color="gray")
@@ -874,7 +893,6 @@ def render():
                 height=260,
                 margin=dict(l=20, r=20, t=25, b=20),
                 hovermode="x unified",
-                barmode="group",
                 xaxis=dict(title="월"),
                 yaxis=dict(title="Mansfield RS (%)"),
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
@@ -888,12 +906,13 @@ def render():
                 price_df["코스닥"] = kosdaq_vals
             st.line_chart(price_df, height=320)
 
-            rs_kospi = _compute_mansfield_rs(sector_closes, kospi_closes, period_yms, lookback=min(int(months_back), 6))
+            rs_lookback = min(max(chart_months, 2), 12)
+            rs_kospi = _compute_mansfield_rs(sector_closes, kospi_closes, period_yms, lookback=rs_lookback)
             rs_df = pd.DataFrame({"월": period_yms, "Mansfield RS vs 코스피": rs_kospi.values}).set_index("월")
             if show_kosdaq:
-                rs_kosdaq = _compute_mansfield_rs(sector_closes, kosdaq_closes, period_yms, lookback=min(int(months_back), 6))
+                rs_kosdaq = _compute_mansfield_rs(sector_closes, kosdaq_closes, period_yms, lookback=rs_lookback)
                 rs_df["Mansfield RS vs 코스닥"] = rs_kosdaq.values
-            st.bar_chart(rs_df, height=240)
+            st.line_chart(rs_df, height=240)
 
     today_str = datetime.now(KST).strftime("%Y%m%d")
     out_filename = f"섹터_월별수익률_전체및TOP{int(top_n)}_{today_str}.xlsx"
