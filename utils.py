@@ -130,6 +130,7 @@ def clean_theme_name(full_name):
         "코리아밸류업": "밸류업",
         "글로벌AI사이버보안": "보안",
         "원자력테마딥서치": "원자력",
+        "코리아휴머노이드로봇산업": "로봇",
     }
     clean_n = theme_alias.get(name, name)
     return clean_n if len(clean_n) > 0 else full_name
