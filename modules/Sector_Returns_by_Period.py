@@ -74,7 +74,7 @@ SECTOR_CONSTITUENTS: dict[str, list[tuple[str, str]]] = {
     "은행": [('105560', 'KB금융'), ('055550', '신한지주'), ('086790', '하나금융지주'), ('316140', '우리금융지주'), ('024110', '기업은행'), ('323410', '카카오뱅크'), ('138930', 'BNK금융지주'), ('175330', 'JB금융지주'), ('139130', 'DGB금융지주'), ('029780', '삼성카드')],
     "증권": [('008560', '메리츠금융지주'), ('006800', '미래에셋증권'), ('071050', '한국금융지주'), ('005940', 'NH투자증권'), ('016360', '삼성증권'), ('039490', '키움증권'), ('003540', '대신증권'), ('003470', '유안타증권'), ('001530', '한화투자증권'), ('030610', '교보증권')],
     "보험": [('000810', '삼성화재'), ('032830', '삼성생명'), ('005830', 'DB손해보험'), ('001450', '현대해상'), ('088350', '한화생명'), ('003690', '코리안리'), ('082640', '미래에셋생명'), ('082800', '동양생명'), ('000540', '한화손해보험'), ('000500', '흥국화재')],
-    "소프트웨어": [('035420', 'NAVER'), ('035720', '카카오'), ('259960', '크래프톤'), ('018260', '삼성에스디에스'), ('036570', '엔씨소프트'), ('263750', '넷마블'), ('064400', 'LG씨엔에스'), ('036530', '카카오페이'), ('308100', '현대오토에버')],
+    "소프트웨어": [('035420', 'NAVER'), ('035720', '카카오'), ('259960', '크래프톤'), ('018260', '삼성에스디에스'), ('036570', '엔씨소프트'), ('263750', '넷마블'), ('012510', '더존비즈온'), ('036530', '카카오페이'), ('308100', '현대오토에버')],
     "IT하드웨어": [('009150', '삼성전기'), ('011070', 'LG이노텍'), ('036670', '심텍'), ('353200', '대덕전자'), ('049070', '비에이치'), ('137400', '파크시스템스'), ('067310', '고영'), ('336570', '인텔리안테크'), ('065450', 'RFHIC')],
     "반도체": [('005930', '삼성전자'), ('000660', 'SK하이닉스'), ('042700', '한미반도체'), ('058470', '리노공업'), ('403870', 'HPSP'), ('082920', '이오테크닉스'), ('033690', '주성엔지니어링'), ('313680', '솔브레인'), ('005290', '동진쎄미켐'), ('099340', '원익IPS')],
     "IT가전": [('373220', 'LG에너지솔루션'), ('006400', '삼성SDI'), ('066570', 'LG전자'), ('086520', '에코프로'), ('247540', '엘앤에프'), ('348370', '엔켐'), ('036930', '피엔티'), ('365330', '더블유씨피'), ('136480', '두산퓨얼셀'), ('009150', '삼화콘덴서')],
@@ -182,6 +182,44 @@ def _build_wide_table(df_long: pd.DataFrame, target_yms: list[str]) -> pd.DataFr
     df_wide["기간누적(%)"] = df_wide.apply(_cum_ret, axis=1)
     df_wide = df_wide[["업종명"] + target_yms + ["기간평균(%)", "기간누적(%)"]]
     return df_wide.sort_values(by="기간평균(%)", ascending=False).reset_index(drop=True)
+
+
+@st.cache_data(ttl=3600 * 3, show_spinner=False)
+def fetch_monthly_closes_by_code(code: str, count: int = 48) -> dict[str, float]:
+    closes = _fetch_fchart_monthly_closes(code, count=count)
+    if len(closes) < 2:
+        closes = _fetch_yfinance_monthly_closes(code)
+    return closes
+
+
+@st.cache_data(ttl=3600 * 3, show_spinner=False)
+def fetch_index_monthly_closes(symbol: str, count: int = 48) -> dict[str, float]:
+    return _fetch_fchart_index_monthly_closes(symbol, count=count)
+
+
+def _compute_mansfield_rs(
+    target_closes: dict[str, float],
+    bench_closes: dict[str, float],
+    target_yms: list[str],
+    lookback: int = 12,
+) -> pd.Series:
+    common_yms = sorted(set(target_closes.keys()) & set(bench_closes.keys()))
+    if not common_yms:
+        return pd.Series(dtype=float)
+
+    ratio = pd.Series(
+        {ym: target_closes[ym] / bench_closes[ym] for ym in common_yms if bench_closes[ym] > 0},
+        dtype=float,
+    )
+    if ratio.empty:
+        return pd.Series(dtype=float)
+
+    win = min(max(int(lookback), 2), len(ratio))
+    rs_ma = ratio.rolling(window=win, min_periods=2).mean()
+    mansfield_rs = ((ratio / rs_ma) - 1.0) * 100.0
+    if target_yms:
+        mansfield_rs = mansfield_rs.reindex(target_yms)
+    return mansfield_rs
 
 
 def _fetch_fchart_index_monthly_closes(symbol: str, count: int = 30) -> dict[str, float]:
@@ -739,6 +777,124 @@ def render():
             if src_md:
                 st.caption(f"출처 링크: {src_md}")
 
+        # 선택된 섹터 주가차트(기본축: 섹터 ETF, 보조축: 코스피 기본 / 코스닥 선택 토글) + 맨스필드 RS
+        etf_meta = next((x for x in CLEAN_SECTOR_ETF_UNIVERSE if x["섹터"] == selected_sector), None)
+        etf_code = etf_meta["코드"] if etf_meta else ""
+        etf_label = f"{selected_sector} ({etf_meta['ETF명']})" if etf_meta else selected_sector
+
+        st.markdown(f"#### 📉 `{selected_sector}` 주가차트 & 맨스필드 RS (최근 {int(months_back)}개월)")
+        toggle_cols = st.columns([1.2, 1.2, 3.6])
+        with toggle_cols[0]:
+            show_kospi = st.checkbox("보조축: 코스피", value=True, key="chart_show_kospi")
+        with toggle_cols[1]:
+            show_kosdaq = st.checkbox("보조축: 코스닥", value=False, key="chart_show_kosdaq")
+
+        series_count = max(int(months_back) + 16, 36)
+        sector_closes = fetch_monthly_closes_by_code(etf_code, count=series_count) if etf_code else {}
+        kospi_closes = fetch_index_monthly_closes("KOSPI", count=series_count)
+        if not kospi_closes:
+            kospi_closes = fetch_index_monthly_closes("KPI", count=series_count)
+        kosdaq_closes = fetch_index_monthly_closes("KOSDAQ", count=series_count)
+        if not kosdaq_closes:
+            kosdaq_closes = fetch_index_monthly_closes("KQ11", count=series_count)
+
+        period_yms = list(target_yms) if target_yms else sorted(sector_closes.keys())[-int(months_back):]
+        sec_vals = [sector_closes.get(ym, np.nan) for ym in period_yms]
+        kospi_vals = [kospi_closes.get(ym, np.nan) for ym in period_yms]
+        kosdaq_vals = [kosdaq_closes.get(ym, np.nan) for ym in period_yms]
+
+        try:
+            import plotly.graph_objects as go
+
+            fig_price = go.Figure()
+            fig_price.add_trace(
+                go.Scatter(
+                    x=period_yms,
+                    y=sec_vals,
+                    name=etf_label,
+                    mode="lines+markers",
+                    yaxis="y",
+                )
+            )
+            if show_kospi:
+                fig_price.add_trace(
+                    go.Scatter(
+                        x=period_yms,
+                        y=kospi_vals,
+                        name="코스피 (보조축)",
+                        mode="lines+markers",
+                        yaxis="y2",
+                        line=dict(dash="dash"),
+                    )
+                )
+            if show_kosdaq:
+                fig_price.add_trace(
+                    go.Scatter(
+                        x=period_yms,
+                        y=kosdaq_vals,
+                        name="코스닥 (보조축)",
+                        mode="lines+markers",
+                        yaxis="y2",
+                        line=dict(dash="dot"),
+                    )
+                )
+            fig_price.update_layout(
+                height=340,
+                margin=dict(l=20, r=20, t=30, b=20),
+                hovermode="x unified",
+                xaxis=dict(title="월"),
+                yaxis=dict(title=f"{selected_sector} 주가(원)", side="left"),
+                yaxis2=dict(title="지수 (pt)", side="right", overlaying="y", showgrid=False),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+            )
+            st.plotly_chart(fig_price, use_container_width=True)
+
+            # 맨스필드 RS (코스피 기준 기본, 코스닥 선택 시 함께 표시)
+            rs_kospi = _compute_mansfield_rs(sector_closes, kospi_closes, period_yms, lookback=min(int(months_back), 6))
+            fig_rs = go.Figure()
+            if show_kospi or not show_kosdaq:
+                fig_rs.add_trace(
+                    go.Bar(
+                        x=period_yms,
+                        y=rs_kospi.values,
+                        name="Mansfield RS vs 코스피 (%)",
+                    )
+                )
+            if show_kosdaq:
+                rs_kosdaq = _compute_mansfield_rs(sector_closes, kosdaq_closes, period_yms, lookback=min(int(months_back), 6))
+                fig_rs.add_trace(
+                    go.Bar(
+                        x=period_yms,
+                        y=rs_kosdaq.values,
+                        name="Mansfield RS vs 코스닥 (%)",
+                    )
+                )
+            fig_rs.add_hline(y=0, line_width=1, line_dash="dash", line_color="gray")
+            fig_rs.update_layout(
+                height=260,
+                margin=dict(l=20, r=20, t=25, b=20),
+                hovermode="x unified",
+                barmode="group",
+                xaxis=dict(title="월"),
+                yaxis=dict(title="Mansfield RS (%)"),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+            )
+            st.plotly_chart(fig_rs, use_container_width=True)
+        except ImportError:
+            price_df = pd.DataFrame({"월": period_yms, etf_label: sec_vals}).set_index("월")
+            if show_kospi:
+                price_df["코스피"] = kospi_vals
+            if show_kosdaq:
+                price_df["코스닥"] = kosdaq_vals
+            st.line_chart(price_df, height=320)
+
+            rs_kospi = _compute_mansfield_rs(sector_closes, kospi_closes, period_yms, lookback=min(int(months_back), 6))
+            rs_df = pd.DataFrame({"월": period_yms, "Mansfield RS vs 코스피": rs_kospi.values}).set_index("월")
+            if show_kosdaq:
+                rs_kosdaq = _compute_mansfield_rs(sector_closes, kosdaq_closes, period_yms, lookback=min(int(months_back), 6))
+                rs_df["Mansfield RS vs 코스닥"] = rs_kosdaq.values
+            st.bar_chart(rs_df, height=240)
+
     today_str = datetime.now(KST).strftime("%Y%m%d")
     out_filename = f"섹터_월별수익률_전체및TOP{int(top_n)}_{today_str}.xlsx"
     st.download_button(
@@ -764,8 +920,6 @@ def render():
         st.subheader("📊 기간 평균 상위 섹터 월별 수익률 추이")
         st.line_chart(chart_df, height=320)
 
-    with st.expander(f"📋 월별 TOP {int(top_n)} 상세 내역 보기"):
-        st.dataframe(df_detail, use_container_width=True, height=320)
 
 
 if __name__ == "__main__":
