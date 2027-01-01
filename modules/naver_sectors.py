@@ -144,68 +144,15 @@ def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
 def _fetch_naver_official_sectors() -> dict[str, dict[str, Any]]:
     """
     네이버 증권 공식 업종별 당일 등락률 및 상승/보합/하락 종목수 조회.
-    모바일 API가 일부(약 20개)만 반환할 수 있으므로 PC 업종 전체 테이블(약 70~80개)을 우선/병합 수집.
+    - PC `sise_group.naver?type=upjong` 테이블의 컬럼 위치가 `pd.read_html`에서 어긋나거나
+      상승/보합/하락이 0으로 잡히는 문제를 방지하기 위해 BeautifulSoup `table.type_1` 기반
+      정확한 인덱스 파싱을 우선 적용합니다.
+    - 모바일 API(`m.stock.naver.com`)는 상승/보합/하락 카운트 및 최신 등락률 보완에 사용합니다.
     """
     merged: dict[str, dict[str, Any]] = {}
+    mobile_map: dict[str, dict[str, Any]] = {}
 
-    # 1) PC 네이버금융 업종 전체 테이블 (pd.read_html)
-    try:
-        url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
-        resp = requests.get(url, headers=HEADERS, timeout=8)
-        resp.raise_for_status()
-        resp.encoding = "euc-kr"
-        tables = pd.read_html(resp.text)
-        for t in tables:
-            if "업종명" not in t.columns:
-                continue
-            for _, r in t.dropna(subset=["업종명"]).iterrows():
-                name = str(r["업종명"]).strip()
-                rate = _to_float(r.get("전일대비"))
-                if name and name != "업종명" and rate is not None:
-                    up = int(_to_float(r.get("상승")) or 0)
-                    flat = int(_to_float(r.get("보합")) or 0)
-                    down = int(_to_float(r.get("하락")) or 0)
-                    merged[name] = {
-                        "no": "",
-                        "daily_ret": round(rate, 2),
-                        "up": up,
-                        "flat": flat,
-                        "down": down,
-                        "count": up + flat + down,
-                    }
-    except Exception:
-        pass
-
-    # 2) BeautifulSoup 보완 파싱
-    if len(merged) < 40:
-        try:
-            from bs4 import BeautifulSoup
-            url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
-            resp = requests.get(url, headers=HEADERS, timeout=8)
-            resp.raise_for_status()
-            resp.encoding = "euc-kr"
-            soup = BeautifulSoup(resp.text, "html.parser")
-            for tr in soup.select("table.type_1 tr"):
-                tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
-                if len(tds) >= 5:
-                    name = tds[0].strip()
-                    rate = _to_float(tds[1])
-                    if name and rate is not None:
-                        up = int(_to_float(tds[4]) or 0) if len(tds) > 4 else 0
-                        flat = int(_to_float(tds[5]) or 0) if len(tds) > 5 else 0
-                        down = int(_to_float(tds[6]) or 0) if len(tds) > 6 else 0
-                        merged.setdefault(name, {
-                            "no": "",
-                            "daily_ret": round(rate, 2),
-                            "up": up,
-                            "flat": flat,
-                            "down": down,
-                            "count": up + flat + down,
-                        })
-        except Exception:
-            pass
-
-    # 3) 모바일 API 병합 (누락 업종 보완 및 group no 확보)
+    # 1) 모바일 API 조회 (상승/보합/하락 카운트 및 최신 등락률 확보)
     for url in (
         "https://m.stock.naver.com/api/stocks/upjong/group",
         "https://m.stock.naver.com/api/stocks/industry",
@@ -228,17 +175,97 @@ def _fetch_naver_official_sectors() -> dict[str, dict[str, Any]]:
                     up = int(_to_float(it.get("risingCount") or it.get("upCount")) or 0)
                     flat = int(_to_float(it.get("steadyCount") or it.get("flatCount")) or 0)
                     down = int(_to_float(it.get("fallingCount") or it.get("downCount")) or 0)
-                    if name not in merged:
-                        merged[name] = {
-                            "no": str(it.get("no") or it.get("code") or "").strip(),
+                    mobile_map[name] = {
+                        "no": str(it.get("no") or it.get("code") or "").strip(),
+                        "daily_ret": round(rate, 2),
+                        "up": up,
+                        "flat": flat,
+                        "down": down,
+                        "count": up + flat + down,
+                    }
+        except Exception:
+            continue
+
+    # 2) PC 네이버금융 업종 전체 테이블 (BeautifulSoup로 컬럼 위치 고정 파싱)
+    # 네이버 sise_group.naver?type=upjong 컬럼:
+    # td[0]=업종명, td[1]=전일대비(%), td[2]=전체, td[3]=전일대비구분, td[4]=상승, td[5]=보합, td[6]=하락
+    try:
+        from bs4 import BeautifulSoup
+        url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
+        resp = requests.get(url, headers=HEADERS, timeout=8)
+        resp.raise_for_status()
+        resp.encoding = "euc-kr"
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for tr in soup.select("table.type_1 tr"):
+            tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+            if len(tds) < 7:
+                continue
+            name = tds[0].strip()
+            rate = _to_float(tds[1])
+            if not name or name == "업종명" or rate is None:
+                continue
+            up = int(_to_float(tds[4]) or 0)
+            flat = int(_to_float(tds[5]) or 0)
+            down = int(_to_float(tds[6]) or 0)
+            a_tag = tr.find("a")
+            no_val = ""
+            if a_tag and a_tag.get("href"):
+                m = re.search(r"no=(\d+)", a_tag["href"])
+                if m:
+                    no_val = m.group(1)
+            merged[name] = {
+                "no": no_val,
+                "daily_ret": round(rate, 2),
+                "up": up,
+                "flat": flat,
+                "down": down,
+                "count": up + flat + down,
+            }
+    except Exception:
+        pass
+
+    # 3) PC 파싱 실패 시 pd.read_html 폴백
+    if len(merged) < 40:
+        try:
+            url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
+            resp = requests.get(url, headers=HEADERS, timeout=8)
+            resp.raise_for_status()
+            resp.encoding = "euc-kr"
+            tables = pd.read_html(resp.text)
+            for t in tables:
+                if "업종명" not in t.columns:
+                    continue
+                for _, r in t.dropna(subset=["업종명"]).iterrows():
+                    name = str(r["업종명"]).strip()
+                    rate = _to_float(r.get("전일대비"))
+                    if name and name != "업종명" and rate is not None:
+                        up = int(_to_float(r.get("상승")) or 0)
+                        flat = int(_to_float(r.get("보합")) or 0)
+                        down = int(_to_float(r.get("하락")) or 0)
+                        merged.setdefault(name, {
+                            "no": "",
                             "daily_ret": round(rate, 2),
                             "up": up,
                             "flat": flat,
                             "down": down,
                             "count": up + flat + down,
-                        }
+                        })
         except Exception:
-            continue
+            pass
+
+    # 4) 모바일 API와 병합: PC에 없는 업종은 추가하고, PC의 상승/보합/하락이 모두 0인 경우 모바일 값으로 보완
+    for name, m_info in mobile_map.items():
+        if name not in merged:
+            merged[name] = m_info
+        else:
+            p_info = merged[name]
+            if not p_info.get("no") and m_info.get("no"):
+                p_info["no"] = m_info["no"]
+            if (p_info["up"] + p_info["flat"] + p_info["down"]) == 0 and (m_info["up"] + m_info["flat"] + m_info["down"]) > 0:
+                p_info["up"] = m_info["up"]
+                p_info["flat"] = m_info["flat"]
+                p_info["down"] = m_info["down"]
+                p_info["count"] = m_info["count"]
 
     return merged
 
