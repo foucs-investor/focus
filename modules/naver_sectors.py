@@ -418,10 +418,8 @@ def _build_synthetic_industry_etfs(
         else:
             color_zone = "보합"
 
-        if abs(ref_idx_daily_ret) > 1e-9:
-            rel_pct = ((daily_ret / ref_idx_daily_ret) - 1.0) * 100.0 if ref_idx_daily_ret > 0 else (1.0 - (daily_ret / ref_idx_daily_ret)) * 100.0
-        else:
-            rel_pct = daily_ret * 100.0 if daily_ret != 0 else 0.0
+        # 기준지수 대비 차이(%p): 업종 등락률 - 기준지수 등락률 (예: 6.08% - 2.27% = +3.81%p)
+        rel_pct = daily_ret - ref_idx_daily_ret
 
         period_diff = period_ret - idx_period_ret
 
@@ -632,12 +630,12 @@ def render() -> None:
 
     fig.update_traces(
         marker=dict(colors=tile_colors, line=dict(width=1.5, color="#0f172a")),
-        texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>기준대비 %{customdata[1]:+.2f}%",
+        texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>기준대비 %{customdata[1]:+.2f}%p",
         textfont=dict(size=14, color="#f8fafc", family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
         hovertemplate=(
             "<b>업종:</b> %{label} (%{customdata[3]})<br>"
             "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
-            "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%<br>"
+            "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%p<br>"
             "<b>종목현황:</b> %{customdata[4]}<br>"
             f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}%<br>"
             "<b>주요종목:</b> %{customdata[5]}<extra></extra>"
@@ -715,7 +713,7 @@ def render() -> None:
     with detail_col_b:
         grp_stocks = mapping_df[mapping_df["네이버증권_업종별"] == clicked_sector].copy()
         sec_meta = df_summary[df_summary["업종명(F열)"] == clicked_sector].iloc[0]
-        st.metric("당일 등락률", f"{sec_meta['당일등락률(%)']:+.2f}%", f"기준지수대비 {sec_meta['기준지수대비(%)']:+.2f}%")
+        st.metric("당일 등락률", f"{sec_meta['당일등락률(%)']:+.2f}%", f"기준지수대비 {sec_meta['기준지수대비(%)']:+.2f}%p")
         st.metric(f"{months}개월 누적수익률", f"{sec_meta['기간수익률(%)']:+.2f}%", f"지수대비 {sec_meta['기간_지수대비(%)']:+.2f}%p")
         st.metric("구성 종목 수", f"{int(sec_meta['구성종목수'])}개 (매칭 {int(sec_meta['시세매칭수'])}개)")
 
