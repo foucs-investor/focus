@@ -981,19 +981,173 @@ def render() -> None:
 
     cutoff_dt = pd.Timestamp(end_dt) - pd.DateOffset(months=int(months))
     detail_col_a, detail_col_b = st.columns([7, 3])
+    detail_export_df = pd.DataFrame()
     with detail_col_a:
         if not df_etf_cum.empty and clicked_sector in df_etf_cum.columns:
             sec_cum = df_etf_cum[clicked_sector].dropna()
             sec_cum = sec_cum[sec_cum.index >= cutoff_dt]
             if not sec_cum.empty:
                 sec_rebased = ((1.0 + sec_cum / 100.0) / (1.0 + float(sec_cum.iloc[0]) / 100.0) - 1.0) * 100.0
-                chart_df = pd.DataFrame({f"{clicked_sector} (가상 ETF)": sec_rebased})
+                sec_idx_lvl = (1.0 + sec_rebased / 100.0) * 100.0
+                chart_df = pd.DataFrame({
+                    "날짜": sec_cum.index,
+                    f"{clicked_sector} (기본축, %)": sec_rebased.values,
+                    f"{clicked_sector}_지수화": sec_idx_lvl.values,
+                })
+                idx_rebased = pd.Series(np.nan, index=sec_cum.index, dtype=float)
+                idx_lvl = pd.Series(np.nan, index=sec_cum.index, dtype=float)
                 if not idx_series.empty:
                     idx_sub = idx_series[idx_series.index >= sec_cum.index[0]].reindex(sec_cum.index).ffill()
                     if not idx_sub.empty and float(idx_sub.iloc[0]) > 0:
-                        chart_df[bench_label] = ((idx_sub / float(idx_sub.iloc[0])) - 1.0) * 100.0
-                        chart_df["상대강도(ETF-지수 %p)"] = chart_df[f"{clicked_sector} (가상 ETF)"] - chart_df[bench_label]
-                st.line_chart(chart_df, height=340)
+                        idx_rebased = ((idx_sub / float(idx_sub.iloc[0])) - 1.0) * 100.0
+                        idx_lvl = (idx_sub / float(idx_sub.iloc[0])) * 100.0
+                diff_pctp = sec_rebased - idx_rebased
+
+                # 맨스필드 RS (Mansfield Relative Strength): (RS / SMA_52w(RS) - 1) * 100 (데이터 길이 짧을 경우 가용 기간 이동평균 사용)
+                rs_ratio = (sec_idx_lvl / idx_lvl.replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
+                win_rs = min(252, max(10, len(rs_ratio) // 2)) if len(rs_ratio) >= 10 else max(1, len(rs_ratio))
+                rs_sma = rs_ratio.rolling(window=win_rs, min_periods=max(1, min(20, win_rs))).mean()
+                mansfield_rs = ((rs_ratio / rs_sma.replace(0, np.nan)) - 1.0) * 100.0
+
+                chart_df[f"{bench_label} (보조축, %)"] = idx_rebased.values
+                chart_df[f"{bench_label}_지수화"] = idx_lvl.values
+                chart_df["차이(업종-지수 %p)"] = diff_pctp.values
+                chart_df["맨스필드_RS"] = mansfield_rs.values
+                detail_export_df = chart_df.copy()
+
+                from plotly.subplots import make_subplots
+                import plotly.graph_objects as go
+
+                fig_detail = make_subplots(
+                    rows=2,
+                    cols=1,
+                    shared_xaxes=True,
+                    vertical_spacing=0.11,
+                    row_heights=[0.68, 0.32],
+                    specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
+                    subplot_titles=(
+                        f"{clicked_sector}(기본축) vs {bench_label}(보조축) & 차이 Range Area",
+                        "맨스필드 RS (Mansfield Relative Strength)",
+                    ),
+                )
+
+                # Range Area Chart: 업종과 지수 사이의 차이(상단/하단 포락선 채우기)
+                upper_env = np.maximum(sec_rebased.values, idx_rebased.values)
+                lower_env = np.minimum(sec_rebased.values, idx_rebased.values)
+                x_vals = sec_cum.index
+                fig_detail.add_trace(
+                    go.Scatter(
+                        x=x_vals,
+                        y=upper_env,
+                        mode="lines",
+                        line=dict(width=0),
+                        showlegend=False,
+                        hoverinfo="skip",
+                    ),
+                    row=1, col=1, secondary_y=False,
+                )
+                fig_detail.add_trace(
+                    go.Scatter(
+                        x=x_vals,
+                        y=lower_env,
+                        mode="lines",
+                        line=dict(width=0),
+                        fill="tonexty",
+                        fillcolor="rgba(56, 189, 248, 0.22)",
+                        name="차이 Range Area (업종-지수)",
+                        customdata=diff_pctp.values,
+                        hovertemplate="<b>차이(Range)</b>: %{customdata:+.2f}%p<extra></extra>",
+                    ),
+                    row=1, col=1, secondary_y=False,
+                )
+
+                # 기본축: 업종 누적수익률
+                fig_detail.add_trace(
+                    go.Scatter(
+                        x=x_vals,
+                        y=sec_rebased.values,
+                        mode="lines",
+                        name=f"{clicked_sector} (기본축)",
+                        line=dict(color="#38bdf8", width=2.4),
+                        hovertemplate="%{y:+.2f}%<extra></extra>",
+                    ),
+                    row=1, col=1, secondary_y=False,
+                )
+
+                # 보조축: 비교 지수 누적수익률
+                fig_detail.add_trace(
+                    go.Scatter(
+                        x=x_vals,
+                        y=idx_rebased.values,
+                        mode="lines",
+                        name=f"{bench_label} (보조축)",
+                        line=dict(color="#f87171", width=2.0, dash="dash"),
+                        hovertemplate="%{y:+.2f}%<extra></extra>",
+                    ),
+                    row=1, col=1, secondary_y=True,
+                )
+
+                # 하단 서브플롯: 맨스필드 RS
+                rs_pos = np.where(mansfield_rs.values >= 0, mansfield_rs.values, 0.0)
+                rs_neg = np.where(mansfield_rs.values < 0, mansfield_rs.values, 0.0)
+                fig_detail.add_trace(
+                    go.Bar(
+                        x=x_vals,
+                        y=rs_pos,
+                        name="맨스필드 RS (+)",
+                        marker_color="#ef4444",
+                        opacity=0.75,
+                    ),
+                    row=2, col=1,
+                )
+                fig_detail.add_trace(
+                    go.Bar(
+                        x=x_vals,
+                        y=rs_neg,
+                        name="맨스필드 RS (-)",
+                        marker_color="#10b981",
+                        opacity=0.75,
+                    ),
+                    row=2, col=1,
+                )
+                fig_detail.add_hline(y=0.0, line_width=1, line_dash="dot", line_color="#94a3b8", row=2, col=1)
+
+                fig_detail.update_layout(
+                    paper_bgcolor="#0f172a",
+                    plot_bgcolor="#0f172a",
+                    font=dict(color="#e2e8f0", size=12),
+                    height=520,
+                    margin=dict(l=12, r=12, t=42, b=12),
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+                    hovermode="x unified",
+                )
+                fig_detail.update_yaxes(title_text="업종 (%)", row=1, col=1, secondary_y=False, gridcolor="#1e293b")
+                fig_detail.update_yaxes(title_text="지수 (%)", row=1, col=1, secondary_y=True, showgrid=False)
+                fig_detail.update_yaxes(title_text="Mansfield RS", row=2, col=1, gridcolor="#1e293b")
+
+                st.plotly_chart(fig_detail, use_container_width=True, key=f"detail_range_rs_{clicked_sector}")
+
+                dl_d1, dl_d2 = st.columns(2)
+                with dl_d1:
+                    detail_csv = detail_export_df.to_csv(index=False).encode("utf-8-sig")
+                    st.download_button(
+                        label=f"📥 {clicked_sector}_상세_RS_차트.csv 다운로드",
+                        data=detail_csv,
+                        file_name=f"{clicked_sector}_상세_RS_{run_date_str.replace('-', '')}.csv",
+                        mime="text/csv",
+                        key=f"dl_detail_rs_csv_{clicked_sector}",
+                    )
+                with dl_d2:
+                    buf_d = BytesIO()
+                    with pd.ExcelWriter(buf_d, engine="openpyxl") as writer:
+                        detail_export_df.to_excel(writer, sheet_name="상세_RS_데이터", index=False)
+                    st.download_button(
+                        label=f"📊 {clicked_sector}_상세_RS_차트.xlsx 다운로드",
+                        data=buf_d.getvalue(),
+                        file_name=f"{clicked_sector}_상세_RS_{run_date_str.replace('-', '')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key=f"dl_detail_rs_xlsx_{clicked_sector}",
+                    )
             else:
                 st.info(f"`{clicked_sector}`의 {months}개월 시계열 데이터가 없습니다.")
         else:
