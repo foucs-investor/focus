@@ -43,6 +43,8 @@ DEFAULT_MAPPING_ROWS: list[dict[str, str]] = [
 ]
 
 
+OFFICIAL_76_SECTORS: list[str] = ['IT서비스', '가구', '가스유틸리티', '가정용기기와용품', '가정용품', '건강관리기술', '건강관리업체및서비스', '건강관리장비와용품', '건설', '건축자재', '건축제품', '게임엔터테인먼트', '광고', '교육서비스', '기계', '기타금융', '다각화된소비자서비스', '다각화된통신서비스', '담배', '도로와철도운송', '디스플레이장비및부품', '디스플레이패널', '레저용장비와제품', '무선통신서비스', '무역회사와판매업체', '문구류', '반도체와반도체장비', '방송과엔터테인먼트', '백화점과일반상점', '복합기업', '복합유틸리티', '부동산', '비철금속', '사무용전자제품', '상업서비스와공급품', '생명과학도구및서비스', '생명보험', '생물공학', '섬유,의류,신발,호화품', '소프트웨어', '손해보험', '식품', '식품과기본식료품소매', '양방향미디어와서비스', '에너지장비및서비스', '우주항공과국방', '운송인프라', '은행', '음료', '인터넷과카탈로그소매', '자동차', '자동차부품', '전기유틸리티', '전기장비', '전기제품', '전문소매', '전자장비와기기', '전자제품', '제약', '조선', '종이와목재', '증권', '창업투자', '철강', '출판', '컴퓨터와주변기기', '통신장비', '판매업체', '포장재', '항공사', '항공화물운송과물류', '해운사', '핸드셋', '호텔,레스토랑,레저', '화장품', '화학']
+
 def _normalize_code(raw: Any) -> str:
     s = re.sub(r"[^0-9A-Za-z]", "", str(raw or "")).upper()
     if len(s) == 6:
@@ -80,7 +82,7 @@ def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
             df = pd.read_excel(xls, sheet_name=xls.sheet_names[0], dtype=str)
         src_label = f"업로드 파일: {uploaded_file.name}"
     else:
-        for cand in ("네이버_업종별_소속종목_정리-v3.xlsx", "네이버_업종별_소속종목_정리.xlsx"):
+        for cand in ("전종목_네이버증권_업종별.xlsx", "네이버_업종별_소속종목_정리-v3.xlsx", "네이버_업종별_소속종목_정리.xlsx"):
             p = Path(cand)
             if p.exists():
                 try:
@@ -355,7 +357,11 @@ def _build_synthetic_industry_etfs(
     summary_rows: list[dict[str, Any]] = []
 
     mapped_groups = {k: v for k, v in mapping_df.groupby("네이버증권_업종별")}
-    all_sector_names = list(dict.fromkeys(list(mapped_groups.keys()) + list(official_sectors.keys())))
+    all_sector_names = list(dict.fromkeys(
+        list(OFFICIAL_76_SECTORS)
+        + list(mapped_groups.keys())
+        + list(official_sectors.keys())
+    ))
 
     for ind_name in all_sector_names:
         grp = mapped_groups.get(ind_name)
@@ -447,6 +453,13 @@ def _build_excel_bytes(df_mapping: pd.DataFrame, df_summary: pd.DataFrame, df_et
         df_mapping.to_excel(writer, sheet_name="원본_업종매핑", index=False)
         if not df_etf_cum.empty:
             df_etf_cum.to_excel(writer, sheet_name="업종별_누적수익률")
+        ws_chk = writer.book.create_sheet(title="76개_업종_체크")
+        present_set = set(df_summary["업종명(F열)"].tolist()) if not df_summary.empty else set()
+        chk_rows = [
+            {"순번": i + 1, "기준업종명": name, "표시여부": "포함" if name in present_set else "누락"}
+            for i, name in enumerate(OFFICIAL_76_SECTORS)
+        ]
+        pd.DataFrame(chk_rows).to_excel(writer, sheet_name="76개_업종_체크", index=False)
     buf.seek(0)
     return buf.getvalue()
 
@@ -504,7 +517,7 @@ def render() -> None:
     with c5:
         sector_scope = st.selectbox(
             "표시 업종 범위",
-            ["전업종(공식+매핑)", "매핑업종만"],
+            ["76개 기준업종 전체", "전업종(공식+매핑)", "매핑업종만"],
             index=0,
             key="industry_sector_scope",
         )
@@ -544,7 +557,7 @@ def render() -> None:
             bench_label = "코스피 (KOSPI)"
 
         close_df = _fetch_stock_closes(codes_markets, start_str, end_str)
-        eff_bitmap_mode = "가상 ETF 동일가중" if sector_scope == "매핑업종만" else "네이버 공식 업종 등락률(권장)"
+        eff_bitmap_mode = "가상 ETF 동일가중" if sector_scope == "매핑업종만" else bitmap_mode
         df_etf_cum, df_summary = _build_synthetic_industry_etfs(
             mapping_df,
             close_df,
