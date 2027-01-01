@@ -532,6 +532,161 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
     return fig
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_naver_news_headlines(query: str, target_date_str: str, limit: int = 5) -> list[dict[str, str]]:
+    """네이버 뉴스 검색 결과(제목, 출처, 날짜, 링크)를 파싱해 근거 자료로 활용"""
+    items: list[dict[str, str]] = []
+    try:
+        resp = requests.get(
+            "https://search.naver.com/search.naver",
+            params={"where": "news", "query": f"{query} {target_date_str}", "sort": "1"},
+            headers=HEADERS,
+            timeout=5,
+        )
+        resp.raise_for_status()
+        html = resp.text
+        # news_tit 링크 및 제목 추출
+        matches = re.findall(r'<a[^>]*class="[^"]*news_tit[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html, flags=re.S)
+        for href, raw_title in matches[:limit]:
+            title = re.sub(r"<[^>]+>", "", raw_title)
+            title = re.sub(r"\s+", " ", title).strip()
+            if title:
+                items.append({"title": title, "url": href})
+    except Exception:
+        pass
+    return items
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_naver_fundamentals_summary(code: str) -> dict[str, str]:
+    """네이버 금융 종목 메인에서 PER/PBR/추정PER/배당수익률 등 핵심 수치 요약"""
+    summary: dict[str, str] = {}
+    try:
+        url = f"https://finance.naver.com/item/main.naver?code={code}"
+        resp = requests.get(url, headers=HEADERS, timeout=5)
+        resp.encoding = "euc-kr"
+        tables = pd.read_html(resp.text)
+        for t in tables:
+            txt = " ".join(str(c) for c in t.columns)
+            if "PER" in txt or "PBR" in txt or "추정" in txt:
+                for _, r in t.iterrows():
+                    label = str(r.iloc[0]).strip()
+                    if any(k in label for k in ["PER", "PBR", "추정PER", "배당수익률", "동일업종 PER"]):
+                        val = " / ".join(str(x).strip() for x in r.iloc[1:] if pd.notna(x) and str(x).strip() != "nan")[:80]
+                        if val:
+                            summary[label] = val
+    except Exception:
+        pass
+    return summary
+
+
+def _build_stage_judgments(
+    code: str,
+    name: str,
+    market: str,
+    target_ts: pd.Timestamp,
+    row: pd.Series,
+    df: pd.DataFrame,
+    flow_df: pd.DataFrame,
+    df_total_val: pd.DataFrame,
+    idx_series: pd.Series,
+    news_items: list[dict[str, str]],
+    fund_summary: dict[str, str],
+) -> list[dict[str, str]]:
+    """5단계 각각에 대해 수집된 데이터/뉴스 근거를 바탕으로 현재 판단을 정리"""
+    target_date_str = target_ts.strftime("%Y-%m-%d")
+    chg_pct = float(row["Chg_Pct"]) if pd.notna(row["Chg_Pct"]) else 0.0
+    atr_mult = float(row["ATR_Mult"]) if pd.notna(row["ATR_Mult"]) else 0.0
+    vol_ratio = float(row["Vol_Ratio"]) if pd.notna(row["Vol_Ratio"]) else 0.0
+    latest = df.iloc[-1]
+
+    # 1단계 판단
+    f_sum = 0.0
+    i_sum = 0.0
+    if not flow_df.empty:
+        win_flow = flow_df.loc[(flow_df.index >= target_ts - pd.Timedelta(days=14)) & (flow_df.index <= target_ts + pd.Timedelta(days=7))]
+        if win_flow.empty:
+            win_flow = flow_df.tail(10)
+        f_sum = float(win_flow["Frgn_Net"].sum())
+        i_sum = float(win_flow["Inst_Net"].sum())
+    if f_sum > 0 and i_sum > 0 and vol_ratio >= 1.5:
+        s1_verdict = "기관·외국인 쌍끌이 유입 — 추세 유효"
+        s1_reason = f"기준일({target_date_str}) 거래량 {vol_ratio:.2f}배, ATR {atr_mult:.2f}배 변동과 함께 외국인({f_sum:+,.0f}원)·기관({i_sum:+,.0f}원) 동시 순매수가 확인되어 단기 노이즈보다 수급 기반 변곡점 가능성이 높습니다."
+    elif f_sum > 0 or i_sum > 0:
+        s1_verdict = "단독 수급 유입 — 지속성 확인 필요"
+        s1_reason = f"외국인({f_sum:+,.0f}원)·기관({i_sum:+,.0f}원) 중 한 축만 유입되었습니다. 후속 3~5거래일 추가 순매수 전환 여부를 보며 비중을 조절해야 합니다."
+    else:
+        s1_verdict = "메이저 수급 약화/이탈 — 변동성·분산 주의"
+        s1_reason = f"기준일 전후 외국인({f_sum:+,.0f}원)·기관({i_sum:+,.0f}원) 순매수가 약하거나 음수입니다. 고점 거래량 급증이라면 차익실현(분산) 가능성을 우선 점검하세요."
+
+    # 2단계 판단
+    if news_items:
+        titles = " / ".join(n["title"] for n in news_items[:3])
+        s2_verdict = "뉴스 키워드 포착 — 공시·리포트 정합성 검증"
+        s2_reason = f"수집된 주요 헤드라인({titles}) 기준, 실제 DART 계약/CAPEX 공시 또는 목표주가 상향과 연결되는지 확인해야 합니다. 단순 테마성 기사만 있다면 선반영 소멸 위험이 큽니다."
+    else:
+        s2_verdict = "자동 수집 헤드라인 제한 — DART/컨센서스 직접 대조"
+        s2_reason = f"{target_date_str} 전후 뉴스 본문/제목이 자동 파싱되지 않았으므로 DART 공시와 한경 컨센서스에서 계약 규모·증설·목표주가 변경 여부를 직접 확인 후 진입을 판단하세요."
+
+    # 3단계 판단
+    ma60 = float(latest["MA60"]) if pd.notna(latest["MA60"]) else float(latest["Close"])
+    ma120 = float(latest["MA120"]) if pd.notna(latest["MA120"]) else float(latest["Close"])
+    disp60 = (float(latest["Close"]) / ma60 - 1.0) * 100.0 if ma60 > 0 else 0.0
+    disp120 = (float(latest["Close"]) / ma120 - 1.0) * 100.0 if ma120 > 0 else 0.0
+    fund_txt = ", ".join(f"{k}: {v}" for k, v in list(fund_summary.items())[:3]) if fund_summary else "PER/PBR 지표 미수집"
+    if disp120 >= 35.0 or disp60 >= 25.0:
+        s3_verdict = "멀티플·이격 확장 — 실적 확인 전 추격 자제"
+        s3_reason = f"60일선 {disp60:+.1f}%, 120일선 {disp120:+.1f}% 이격({fund_txt}). 기대감이 선반영된 구간이므로 다음 분기 EPS 상향이 찍히는지 확인 전에는 분할 접근이 유리합니다."
+    elif disp120 <= -15.0:
+        s3_verdict = "하단 이격 구간 — 실적 턴어라운드 시 재평가 여지"
+        s3_reason = f"120일선 대비 {disp120:+.1f}% 수준({fund_txt}). 악재 소화 후 이익 추정치가 반등한다면 PER 리레이팅 여력이 있습니다."
+    else:
+        s3_verdict = "중립~초중반 밸류에이션 — EPS 추세 추적"
+        s3_reason = f"60일선 {disp60:+.1f}%, 120일선 {disp120:+.1f}%({fund_txt}). 과열 극단은 아니므로 컨센서스 상향 지속 여부를 기준으로 보유/추가 여부를 결정하세요."
+
+    # 4단계 판단
+    if not idx_series.empty and target_ts in idx_series.index:
+        idx_pos = idx_series.index.get_loc(target_ts)
+        if isinstance(idx_pos, int) and idx_pos > 0:
+            idx_chg = (float(idx_series.iloc[idx_pos]) / float(idx_series.iloc[idx_pos - 1]) - 1.0) * 100.0
+            rel_diff = chg_pct - idx_chg
+            if rel_diff >= 3.0:
+                s4_verdict = "지수 대비 강한 상대강도 — 개별 모멘텀 우위"
+                s4_reason = f"{market} 지수({idx_chg:+.2f}%) 대비 {rel_diff:+.2f}%p 초과수익을 기록했습니다. 동종업계가 함께 뛰는지 확인해 업황 동반 상승인지 개별 해자(독점/신제품)인지 구분하세요."
+            elif rel_diff <= -3.0:
+                s4_verdict = "지수 대비 열위 — 수급 소외/약세 점검"
+                s4_reason = f"{market} 지수({idx_chg:+.2f}%) 대비 {rel_diff:+.2f}%p 부진했습니다. 섹터 내 대장주 대비 소외되고 있으므로 반등 시 리더십 회복 여부를 확인하세요."
+            else:
+                s4_verdict = "지수 동행 수준 — 업황 베타 점검"
+                s4_reason = f"{market} 지수({idx_chg:+.2f}%)와 격차 {rel_diff:+.2f}%p로 시장/업황 흐름에 연동된 움직임입니다."
+        else:
+            s4_verdict = "상대강도 데이터 제한 — 피어 동반 등락 확인"
+            s4_reason = "기준일 직전 지수 비교값이 부족해 동종업계 뉴스 링크로 경쟁사 동반 상승 여부를 확인해야 합니다."
+    else:
+        s4_verdict = "상대강도 데이터 제한 — 피어 동반 등락 확인"
+        s4_reason = "지수 시계열 매칭이 제한되어 동종업계 경쟁사 주가/뉴스와 함께 비교 판단하세요."
+
+    # 5단계 판단
+    ret_60 = (float(latest["Close"]) / float(df["Close"].iloc[max(0, len(df) - 61)]) - 1.0) * 100.0
+    if ret_60 >= 40.0 and len(news_items) >= 3:
+        s5_verdict = "내러티브 확산 후기 — 과열·차익실현 경계"
+        s5_reason = f"60거래일 누적 {ret_60:+.1f}%와 다수 뉴스 노출이 겹쳐 대중 인지도 상승 구간을 통과 중입니다. 신규 호재에도 윗꼬리가 길어지면 단기 정점 신호로 해석하세요."
+    elif ret_60 >= 15.0:
+        s5_verdict = "내러티브 전환 진행 — 후속 촉매 검증"
+        s5_reason = f"60거래일 누적 {ret_60:+.1f}%로 스토리 전환이 진행 중입니다. 기존 업종명 대신 신성장 키워드가 반복 등장하는지 확인하며 손절/트레일링 기준을 두세요."
+    else:
+        s5_verdict = "초기 탐색 구간 — 선행 지표 확인"
+        s5_reason = f"60거래일 누적 {ret_60:+.1f}%로 대중 과열 징후는 제한적입니다. 수주·수출·BSR 등 선행 지표가 실제 숫자로 이어지는지 지켜보는 단계입니다."
+
+    return [
+        {"단계": "1단계 (수급·변곡점)", "현재 판단": s1_verdict, "근거 기반 해석": s1_reason},
+        {"단계": "2단계 (공시·리포트)", "현재 판단": s2_verdict, "근거 기반 해석": s2_reason},
+        {"단계": "3단계 (EPS·PER)", "현재 판단": s3_verdict, "근거 기반 해석": s3_reason},
+        {"단계": "4단계 (동종업계·상대강도)", "현재 판단": s4_verdict, "근거 기반 해석": s4_reason},
+        {"단계": "5단계 (내러티브·온도차)", "현재 판단": s5_verdict, "근거 기반 해석": s5_reason},
+    ]
+
+
 def _evaluate_priced_in_checklist(
     df: pd.DataFrame,
     target_ts: pd.Timestamp,
@@ -742,6 +897,8 @@ def render() -> None:
         except Exception:
             df_daily_buy = pd.DataFrame()
         idx_series = _fetch_index_ohlcv(market)
+        news_items = _fetch_naver_news_headlines(name, target_ts.strftime('%Y-%m-%d'), limit=5)
+        fund_summary = _fetch_naver_fundamentals_summary(code)
 
     target_date_str = target_ts.strftime("%Y-%m-%d")
     links = _build_source_links(code, name, target_date_str)
@@ -783,6 +940,34 @@ def render() -> None:
 
     st.markdown("---")
     st.markdown("### 📊 5단계 주가 급등/급락 원인 분석 결과")
+    stage_judgments = _build_stage_judgments(
+        code=code,
+        name=name,
+        market=market,
+        target_ts=target_ts,
+        row=row,
+        df=df,
+        flow_df=flow_df,
+        df_total_val=df_total_val,
+        idx_series=idx_series,
+        news_items=news_items,
+        fund_summary=fund_summary,
+    )
+    st.markdown("#### 🧠 단계별 현재 판단 요약 (수집 뉴스·수급·밸류에이션 근거)")
+    st.dataframe(pd.DataFrame(stage_judgments), use_container_width=True, hide_index=True)
+
+    if news_items:
+        with st.expander("📰 자동 수집된 기준일 전후 뉴스 헤드라인 (근거 자료)", expanded=False):
+            for n in news_items:
+                st.markdown(f"- [{n['title']}]({n['url']})")
+
+    if fund_summary:
+        with st.expander("📌 자동 수집된 밸류에이션/재무 지표 (근거 자료)", expanded=False):
+            st.dataframe(
+                pd.DataFrame([{"항목": k, "값": v} for k, v in fund_summary.items()]),
+                use_container_width=True,
+                hide_index=True,
+            )
 
     with st.expander("1단계: 수급과 타이밍의 '변곡점' 찾기 (When & Who)", expanded=True):
         st.markdown(
