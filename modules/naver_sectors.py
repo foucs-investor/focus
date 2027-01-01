@@ -1087,26 +1087,15 @@ def render() -> None:
                     row=1, col=1, secondary_y=True,
                 )
 
-                # 하단 서브플롯: 맨스필드 RS
-                rs_pos = np.where(mansfield_rs.values >= 0, mansfield_rs.values, 0.0)
-                rs_neg = np.where(mansfield_rs.values < 0, mansfield_rs.values, 0.0)
+                # 하단 서브플롯: 맨스필드 RS (선 그래프)
                 fig_detail.add_trace(
-                    go.Bar(
+                    go.Scatter(
                         x=x_vals,
-                        y=rs_pos,
-                        name="맨스필드 RS (+)",
-                        marker_color="#ef4444",
-                        opacity=0.75,
-                    ),
-                    row=2, col=1,
-                )
-                fig_detail.add_trace(
-                    go.Bar(
-                        x=x_vals,
-                        y=rs_neg,
-                        name="맨스필드 RS (-)",
-                        marker_color="#10b981",
-                        opacity=0.75,
+                        y=mansfield_rs.values,
+                        mode="lines",
+                        name="맨스필드 RS",
+                        line=dict(color="#f59e0b", width=2.2),
+                        hovertemplate="<b>맨스필드 RS</b>: %{y:+.2f}<extra></extra>",
                     ),
                     row=2, col=1,
                 )
