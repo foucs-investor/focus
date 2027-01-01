@@ -404,12 +404,13 @@ def _build_synthetic_industry_etfs(
         else:
             idx_period_ret = float(((idx_series.iloc[-1] / idx_series.iloc[0]) - 1.0) * 100.0) if len(idx_series) >= 2 else 0.0
 
-        # 빨간색 기준만 유지 (기준지수 * 1.2 <= 해당 업종 -> 빨강, 나머지 -> 회색)
-        red_thresh = ref_idx_daily_ret * 1.2
-        if red_thresh <= daily_ret:
-            color_zone = "강세(기준×1.2 이상)"
+        # 임계값 색상 기준 제거 (당일 등락률 기준 방향성 색상만 사용)
+        if daily_ret > 0:
+            color_zone = "상승"
+        elif daily_ret < 0:
+            color_zone = "하락"
         else:
-            color_zone = "기타(회색)"
+            color_zone = "보합"
 
         if abs(ref_idx_daily_ret) > 1e-9:
             rel_pct = ((daily_ret / ref_idx_daily_ret) - 1.0) * 100.0 if ref_idx_daily_ret > 0 else (1.0 - (daily_ret / ref_idx_daily_ret)) * 100.0
@@ -476,7 +477,7 @@ def render() -> None:
     col_t, col_r = st.columns([8, 2])
     with col_t:
         st.markdown(f"## 📊 {MENU_NAME}")
-        st.caption("기준지수(KOSPI·KOSDAQ 중 높은 등락률) 대비 ±20% 임계 색상 비트맵 · 클릭 시 3개월 상세")
+        st.caption("전업종 비트맵 (임계값 색상 기준 제거) · 클릭 시 상세")
     with col_r:
         if st.button("🔄 새로고침", key="refresh_market_analysis_industry"):
             st.cache_data.clear()
@@ -554,8 +555,9 @@ def render() -> None:
             weighting=weighting,
         )
 
-    red_cnt = int(df_summary["색상구간"].astype(str).str.startswith("강세").sum()) if not df_summary.empty else 0
-    gray_cnt = max(len(df_summary) - red_cnt, 0)
+    up_cnt = int((df_summary["당일등락률(%)"] > 0).sum()) if not df_summary.empty else 0
+    flat_cnt = int((df_summary["당일등락률(%)"] == 0).sum()) if not df_summary.empty else 0
+    down_cnt = int((df_summary["당일등락률(%)"] < 0).sum()) if not df_summary.empty else 0
 
     st.markdown(
         f"""
@@ -573,9 +575,10 @@ def render() -> None:
                 </div>
             </div>
             <div style="border-top: 1px solid #334155; padding-top: 10px; display: flex; gap: 20px; font-size: 15px; color: #e2e8f0;">
-                <span>색상 기준 (기준지수 × 1.2 ≤ 업종):</span>
-                <span style="color: #ef4444; font-weight: bold;">빨강 (≥ {ref_idx_daily_ret*1.2:+.2f}%): {red_cnt}개</span>
-                <span style="color: #94a3b8; font-weight: bold;">회색 (나머지): {gray_cnt}개</span>
+                <span>색상 기준 (임계값 기준 삭제 · 당일 등락률 기준):</span>
+                <span style="color: #ef4444; font-weight: bold;">상승 (&gt; 0%): {up_cnt}개</span>
+                <span style="color: #94a3b8; font-weight: bold;">보합 (0%): {flat_cnt}개</span>
+                <span style="color: #10b981; font-weight: bold;">하락 (&lt; 0%): {down_cnt}개</span>
             </div>
         </div>
         """,
@@ -587,7 +590,7 @@ def render() -> None:
         return
 
     df_tree = df_summary.copy()
-    df_tree["Root"] = f"기준지수({ref_idx_name}) 대비 당일({run_date_str}) ±20% 맵"
+    df_tree["Root"] = f"전업종 당일({run_date_str}) 비트맵"
     # 전업종이 찌그러지지 않고 모두 보이도록 최소 면적 바닥값 부여
     df_tree["Size"] = np.clip(df_tree["기준지수대비(%)"].abs(), 0.0, 200.0) * 0.15 + 10.0
 
@@ -598,11 +601,13 @@ def render() -> None:
         maxdepth=2,
         custom_data=["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"],
     )
-    red_thresh_ui = ref_idx_daily_ret * 1.2
-
     def _row_to_hex(row) -> str:
         d_ret = float(row["당일등락률(%)"])
-        return "#ef4444" if red_thresh_ui <= d_ret else "#64748b"
+        if d_ret > 0:
+            return "#ef4444"
+        if d_ret < 0:
+            return "#10b981"
+        return "#64748b"
 
     sector_color_map = {
         row["업종명(F열)"]: _row_to_hex(row)
@@ -627,7 +632,7 @@ def render() -> None:
     )
     fig.update_layout(
         title=dict(
-            text=f"<b>시장분석(업종별) - {ref_idx_name} 대비 ±20% 비트맵 ({run_date_str})</b>",
+            text=f"<b>시장분석(업종별) - 전업종 비트맵 ({run_date_str})</b>",
             font=dict(size=22, color="#f8fafc"),
             x=0.02,
         ),
