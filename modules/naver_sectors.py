@@ -1177,10 +1177,17 @@ def render() -> None:
         ).reset_index(drop=True)
         df_stocks["순위"] = range(1, len(df_stocks) + 1)
 
-    # "소속 기업 주가내역" 옆 통계 요약(최대 상승률 기업, 최대 하락률 기업, 중위값, 평균값)
+    # "소속 기업 주가내역" 옆 통계 요약(상승/보합/하락 기업수 및 비율, 최대 상승률 기업, 최대 하락률 기업, 중위값, 평균값)
     stat_html = ""
     if not df_stocks.empty and df_stocks["등락률(%)"].notna().any():
         valid_s = df_stocks.dropna(subset=["등락률(%)"]).copy()
+        tot_cnt = len(valid_s)
+        up_s_cnt = int((valid_s["등락률(%)"] > 0).sum())
+        flat_s_cnt = int((valid_s["등락률(%)"] == 0).sum())
+        down_s_cnt = int((valid_s["등락률(%)"] < 0).sum())
+        up_s_pct = (up_s_cnt / tot_cnt * 100.0) if tot_cnt > 0 else 0.0
+        flat_s_pct = (flat_s_cnt / tot_cnt * 100.0) if tot_cnt > 0 else 0.0
+        down_s_pct = (down_s_cnt / tot_cnt * 100.0) if tot_cnt > 0 else 0.0
         max_row = valid_s.loc[valid_s["등락률(%)"].idxmax()]
         min_row = valid_s.loc[valid_s["등락률(%)"].idxmin()]
         max_txt = f"{html.escape(str(max_row['종목명']))} ({float(max_row['등락률(%)']):+.2f}%)"
@@ -1189,6 +1196,9 @@ def render() -> None:
         avg_val = float(valid_s["등락률(%)"].mean())
         stat_html = (
             "<div style=\"display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px;\">"
+            f"<span style=\"background:#271719;color:#fca5a5;border:1px solid #7f1d1d;padding:4px 10px;border-radius:999px;\">상승: <b>{up_s_cnt}개 ({up_s_pct:.1f}%)</b></span>"
+            f"<span style=\"background:#1f2937;color:#d1d5db;border:1px solid #4b5563;padding:4px 10px;border-radius:999px;\">보합: <b>{flat_s_cnt}개 ({flat_s_pct:.1f}%)</b></span>"
+            f"<span style=\"background:#0f2922;color:#6ee7b7;border:1px solid #065f46;padding:4px 10px;border-radius:999px;\">하락: <b>{down_s_cnt}개 ({down_s_pct:.1f}%)</b></span>"
             f"<span style=\"background:#271719;color:#fca5a5;border:1px solid #7f1d1d;padding:4px 10px;border-radius:999px;\">▲ 최대상승: <b>{max_txt}</b></span>"
             f"<span style=\"background:#132238;color:#93c5fd;border:1px solid #1e3a8a;padding:4px 10px;border-radius:999px;\">▼ 최대하락: <b>{min_txt}</b></span>"
             f"<span style=\"background:#18181b;color:#e4e4e7;border:1px solid #3f3f46;padding:4px 10px;border-radius:999px;\">중위값: <b>{med_val:+.2f}%</b></span>"
