@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from io import BytesIO
+from pathlib import Path
 import re
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -10,22 +11,12 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import plotly.express as px
-import requests
 import streamlit as st
 import yfinance as yf
 
 # 사이드바 라디오 버튼에 표시될 메뉴명
 MENU_NAME = "시장분석(업종별)"
 KST = ZoneInfo("Asia/Seoul")
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Referer": "https://finance.naver.com/",
-    "Accept": "application/json, text/plain, */*",
-}
 
 DEFAULT_MAPPING_ROWS: list[dict[str, str]] = [
     {"종목코드": "000210", "종목명": "DL", "시장구분": "KOSPI", "섹터": "화학", "WI26": "화학", "네이버증권_업종별": "화학"},
@@ -55,38 +46,20 @@ def _normalize_market(raw: Any) -> str:
     return "KOSPI"
 
 
-def _to_float(val: Any) -> float | None:
-    if val is None:
-        return None
-    if isinstance(val, (int, float)):
-        return float(val) if pd.notna(val) else None
-    cleaned = str(val).replace(",", "").replace("%", "").strip()
-    if not cleaned:
-        return None
-    try:
-        return float(cleaned)
-    except ValueError:
-        return None
-
-
 def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
-    """
-    업로드된 엑셀/CSV에서 종목코드, 종목명, 시장구분, 섹터, WI26, 네이버증권_업종별(F열) 파싱.
-    업로드가 없으면 워크스페이스 내 기존 xlsx/폴백 샘플 사용.
-    """
+    """업로드된 엑셀/CSV에서 A:종목코드 ~ F:네이버증권_업종별 파싱"""
     if uploaded_file is not None:
         name = uploaded_file.name.lower()
         if name.endswith(".csv"):
             df = pd.read_csv(uploaded_file, dtype=str)
         else:
             xls = pd.ExcelFile(uploaded_file)
-            sheet = xls.sheet_names[0]
-            df = pd.read_excel(xls, sheet_name=sheet, dtype=str)
+            df = pd.read_excel(xls, sheet_name=xls.sheet_names[0], dtype=str)
         src_label = f"업로드 파일: {uploaded_file.name}"
     else:
         for cand in ("네이버_업종별_소속종목_정리-v3.xlsx", "네이버_업종별_소속종목_정리.xlsx"):
-            p = Path(cand) if "Path" in globals() else None
-            if p and p.exists():
+            p = Path(cand)
+            if p.exists():
                 try:
                     xls = pd.ExcelFile(p)
                     for sh in xls.sheet_names:
@@ -143,8 +116,8 @@ def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _fetch_index_series(benchmark: str, start_str: str, end_str: str) -> tuple[pd.Series, float, float]:
-    """선택 벤치마크(^KS11 또는 ^KQ11) 기간 종가 시계열 및 최신가/기간수익률 반환"""
+def _fetch_index_series(benchmark: str, start_str: str, end_str: str) -> tuple[pd.Series, float, float, float]:
+    """선택 벤치마크(^KS11 또는 ^KQ11) 시계열, 최신가, 당일 등락률(%), 기간 누적수익률(%) 반환"""
     ticker = "^KQ11" if "코스닥" in benchmark or "KQ11" in benchmark else "^KS11"
     fdr_sym = "KQ11" if ticker == "^KQ11" else "KS11"
 
@@ -171,12 +144,14 @@ def _fetch_index_series(benchmark: str, start_str: str, end_str: str) -> tuple[p
             pass
 
     if s.empty:
-        return pd.Series(dtype=float), 0.0, 0.0
+        return pd.Series(dtype=float), 0.0, 0.0, 0.0
 
     last_val = float(s.iloc[-1])
+    prev_val = float(s.iloc[-2]) if len(s) >= 2 else last_val
     first_val = float(s.iloc[0])
+    daily_ret = ((last_val / prev_val) - 1.0) * 100.0 if prev_val > 0 else 0.0
     period_ret = ((last_val / first_val) - 1.0) * 100.0 if first_val > 0 else 0.0
-    return s, last_val, period_ret
+    return s, last_val, daily_ret, period_ret
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -194,11 +169,10 @@ def _fetch_stock_closes(codes_markets: tuple[tuple[str, str], ...], start_str: s
         code_to_yf[code] = yt
 
     close_df = pd.DataFrame()
-    # 1) FinanceDataReader 시도 (소량~중량)
     try:
         import FinanceDataReader as fdr
         series_map: dict[str, pd.Series] = {}
-        for code, _ in codes_markets[:120]:
+        for code, _ in codes_markets[:150]:
             try:
                 sdf = fdr.DataReader(code, start_str, end_str)
                 if isinstance(sdf, pd.DataFrame) and not sdf.empty and "Close" in sdf.columns:
@@ -212,7 +186,6 @@ def _fetch_stock_closes(codes_markets: tuple[tuple[str, str], ...], start_str: s
     except Exception:
         pass
 
-    # 2) yfinance 배치 폴백/보완
     if close_df.empty:
         try:
             dl = yf.download(
@@ -256,10 +229,12 @@ def _build_synthetic_industry_etfs(
     weighting: str = "동일가중(Equal)",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    F열(네이버증권_업종별) 기준으로 업종별 가상 ETF 일별 누적수익률(%) 및 요약 테이블 생성.
+    F열(네이버증권_업종별) 기준 가상 ETF 일별 누적수익률(%) 시계열 및
+    당일 등락률 / 기간 누적수익률 / 지수대비 상대강도 요약 테이블 생성.
     """
     ret_matrix = close_df.pct_change().replace([np.inf, -np.inf], np.nan) if not close_df.empty else pd.DataFrame()
     idx_ret = idx_series.pct_change().replace([np.inf, -np.inf], np.nan) if not idx_series.empty else pd.Series(dtype=float)
+    idx_daily_ret = float(idx_ret.dropna().iloc[-1] * 100.0) if not idx_ret.dropna().empty else 0.0
 
     etf_cum_series: dict[str, pd.Series] = {}
     summary_rows: list[dict[str, Any]] = []
@@ -278,12 +253,14 @@ def _build_synthetic_industry_etfs(
             else:
                 port_ret = sub_ret.mean(axis=1, skipna=True).fillna(0.0)
 
+            daily_ret = float(port_ret.iloc[-1] * 100.0) if not port_ret.empty else 0.0
             cum_pct = ((1.0 + port_ret).cumprod() - 1.0) * 100.0
             if not cum_pct.empty:
                 cum_pct.iloc[0] = 0.0
             etf_cum_series[ind_name] = cum_pct
             period_ret = float(cum_pct.iloc[-1]) if not cum_pct.empty else 0.0
         else:
+            daily_ret = 0.0
             period_ret = 0.0
 
         if not idx_ret.empty and ind_name in etf_cum_series:
@@ -292,21 +269,25 @@ def _build_synthetic_industry_etfs(
         else:
             idx_period_ret = float(((idx_series.iloc[-1] / idx_series.iloc[0]) - 1.0) * 100.0) if len(idx_series) >= 2 else 0.0
 
-        rel_strength = period_ret - idx_period_ret
+        daily_diff = daily_ret - idx_daily_ret
+        period_diff = period_ret - idx_period_ret
+
         summary_rows.append({
             "업종명(F열)": ind_name,
             "구성종목수": int(grp["종목코드"].nunique()),
             "시세매칭수": len(codes),
+            "당일등락률(%)": round(daily_ret, 2),
+            "당일_지수대비(%)": round(daily_diff, 2),
             "기간수익률(%)": round(period_ret, 2),
-            "지수대비(%)": round(rel_strength, 2),
-            "상대강도": "강세(Outperform)" if rel_strength >= 0 else "약세(Underperform)",
+            "기간_지수대비(%)": round(period_diff, 2),
+            "상대강도": "강세(Outperform)" if daily_diff >= 0 else "약세(Underperform)",
             "주요구성종목": holdings_txt,
         })
 
     df_etf_cum = pd.DataFrame(etf_cum_series).sort_index() if etf_cum_series else pd.DataFrame()
     df_summary = pd.DataFrame(summary_rows)
     if not df_summary.empty:
-        df_summary = df_summary.sort_values("지수대비(%)", ascending=False).reset_index(drop=True)
+        df_summary = df_summary.sort_values("당일_지수대비(%)", ascending=False).reset_index(drop=True)
     return df_etf_cum, df_summary
 
 
@@ -321,6 +302,25 @@ def _build_excel_bytes(df_mapping: pd.DataFrame, df_summary: pd.DataFrame, df_et
     return buf.getvalue()
 
 
+def _extract_clicked_sector(selection_event: Any, fallback_sector: str) -> str:
+    """Plotly st.plotly_chart(on_select='rerun') 이벤트에서 클릭된 업종명 추출"""
+    try:
+        pts = None
+        if isinstance(selection_event, dict):
+            pts = selection_event.get("selection", {}).get("points")
+        else:
+            sel = getattr(selection_event, "selection", None)
+            pts = getattr(sel, "points", None) if sel is not None else None
+        if pts and isinstance(pts, list):
+            for pt in pts:
+                lbl = pt.get("label") if isinstance(pt, dict) else getattr(pt, "label", None)
+                if lbl and not str(lbl).startswith("코스피") and not str(lbl).startswith("코스닥"):
+                    return str(lbl)
+    except Exception:
+        pass
+    return fallback_sector
+
+
 def render() -> None:
     now = datetime.now(KST)
     run_date_str = now.strftime("%Y-%m-%d")
@@ -329,13 +329,12 @@ def render() -> None:
     col_t, col_r = st.columns([8, 2])
     with col_t:
         st.markdown(f"## 📊 {MENU_NAME}")
-        st.caption("F열(네이버증권_업종별) 기준 가상 ETF 구성 · 기간 누적수익률 · 코스피/코스닥 대비 상대강도 트리맵")
+        st.caption("당일 기준 업종 비트맵(트리맵) · 업종 클릭 시 해당 업종의 3개월 가상 ETF/구성종목 상세 표시")
     with col_r:
         if st.button("🔄 새로고침", key="refresh_market_analysis_industry"):
             st.cache_data.clear()
             st.rerun()
 
-    # 컨트롤 바 (업로드 + 기간(기본 3개월, 입력 가능) + 벤치마크(기본 코스피))
     c1, c2, c3, c4 = st.columns([3, 1.5, 2, 1.5])
     with c1:
         uploaded_file = st.file_uploader(
@@ -344,7 +343,7 @@ def render() -> None:
             key="industry_mapping_uploader",
         )
     with c2:
-        months = st.number_input("조회 기간 (개월)", min_value=1, max_value=36, value=3, step=1, key="industry_months")
+        months = st.number_input("상세 조회 기간 (개월)", min_value=1, max_value=36, value=3, step=1, key="industry_months")
     with c3:
         benchmark = st.selectbox("비교 지수", ["코스피 (^KS11)", "코스닥 (^KQ11)"], index=0, key="industry_benchmark")
     with c4:
@@ -361,35 +360,36 @@ def render() -> None:
         sorted(set(zip(mapping_df["종목코드"].tolist(), mapping_df["시장구분"].tolist())))
     )
 
-    with st.spinner(f"{mapping_src} 기준 시세 및 지수 데이터를 조회 중입니다..."):
-        idx_series, idx_last, idx_period_ret = _fetch_index_series(benchmark, start_str, end_str)
+    with st.spinner(f"{run_date_str} 기준 당일 비트맵 및 {months}개월 시세 데이터를 조회 중입니다..."):
+        idx_series, idx_last, idx_daily_ret, idx_period_ret = _fetch_index_series(benchmark, start_str, end_str)
         close_df = _fetch_stock_closes(codes_markets, start_str, end_str)
         df_etf_cum, df_summary = _build_synthetic_industry_etfs(mapping_df, close_df, idx_series, weighting=weighting)
 
     bench_label = "코스닥 (KOSDAQ)" if "코스닥" in benchmark else "코스피 (KOSPI)"
-    bench_color = "#ef4444" if idx_period_ret >= 0 else "#10b981"
+    bench_color = "#ef4444" if idx_daily_ret >= 0 else "#10b981"
 
-    up_cnt = int((df_summary["지수대비(%)"] >= 0).sum()) if not df_summary.empty else 0
-    dn_cnt = int((df_summary["지수대비(%)"] < 0).sum()) if not df_summary.empty else 0
+    up_cnt = int((df_summary["당일_지수대비(%)"] >= 0).sum()) if not df_summary.empty else 0
+    dn_cnt = int((df_summary["당일_지수대비(%)"] < 0).sum()) if not df_summary.empty else 0
     tot_cnt = max(len(df_summary), 1)
 
-    # 상단 요약 바 (00_today_market.py 스타일)
+    # 상단 요약 바 (당일 기준)
     st.markdown(
         f"""
         <div style="background-color: #0f172a; padding: 16px 24px; border-radius: 12px; margin-bottom: 18px; border: 1px solid #334155;">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
                 <div style="display: flex; gap: 28px;">
                     <div><span style="color: #94a3b8; font-size: 16px;">📈 기준 지수 ({bench_label})</span><br>
-                    <span style="color: {bench_color}; font-size: 22px;"><b>{idx_last:,.2f} ({idx_period_ret:+.2f}% / {months}개월)</b></span></div>
+                    <span style="color: {bench_color}; font-size: 22px;"><b>{idx_last:,.2f} (당일 {idx_daily_ret:+.2f}% / {months}M {idx_period_ret:+.2f}%)</b></span></div>
                     <div style="border-left: 1px solid #334155; padding-left: 24px;"><span style="color: #94a3b8; font-size: 16px;">📁 매핑 소스</span><br>
                     <span style="color: #f8fafc; font-size: 15px;"><b>{mapping_src}</b> ({len(mapping_df)}행 · {len(df_summary)}업종)</span></div>
                 </div>
                 <div style="text-align: right; color: #94a3b8; font-size: 14px;">
+                    비트맵 기준일: <b style="color: #38bdf8;">{run_date_str}</b><br>
                     조회 시각: <b style="color: #f8fafc;">{run_timestamp}</b>
                 </div>
             </div>
             <div style="border-top: 1px solid #334155; padding-top: 10px; display: flex; gap: 20px; font-size: 15px; color: #e2e8f0;">
-                <span>지수 대비 상대강도:</span>
+                <span>당일 지수 대비 상대강도:</span>
                 <span style="color: #ef4444; font-weight: bold;">강세(Outperform): {up_cnt}개 ({up_cnt/tot_cnt*100:.1f}%)</span>
                 <span style="color: #10b981; font-weight: bold;">약세(Underperform): {dn_cnt}개 ({dn_cnt/tot_cnt*100:.1f}%)</span>
             </div>
@@ -402,11 +402,11 @@ def render() -> None:
         st.warning("표시할 업종 데이터가 없습니다. 엑셀의 F열(네이버증권_업종별)을 확인해 주세요.")
         return
 
-    # 트리맵 (두번째 이미지 스타일: 빨강=지수대비 강세, 초록=지수대비 약세)
+    # 1. 당일 날짜 기준 비트맵(트리맵) - 클릭 이벤트 지원
     df_tree = df_summary.copy()
-    df_tree["Root"] = f"{bench_label} 대비 {months}개월 상대강도"
-    df_tree["Size"] = df_tree["지수대비(%)"].abs() + 2.0
-    df_tree["ColorGroup"] = np.where(df_tree["지수대비(%)"] >= 0, "강세(Outperform)", "약세(Underperform)")
+    df_tree["Root"] = f"{bench_label} 대비 당일({run_date_str}) 상대강도"
+    df_tree["Size"] = df_tree["당일_지수대비(%)"].abs() + 2.0
+    df_tree["ColorGroup"] = np.where(df_tree["당일_지수대비(%)"] >= 0, "강세(Outperform)", "약세(Underperform)")
 
     fig = px.treemap(
         df_tree,
@@ -417,50 +417,147 @@ def render() -> None:
             "강세(Outperform)": "#ef4444",
             "약세(Underperform)": "#10b981",
         },
-        custom_data=["기간수익률(%)", "지수대비(%)", "구성종목수", "주요구성종목"],
+        custom_data=["당일등락률(%)", "당일_지수대비(%)", "기간수익률(%)", "기간_지수대비(%)", "구성종목수", "주요구성종목"],
     )
     fig.update_traces(
-        texttemplate="<b>%{label}</b><br>%{customdata[0]:+.2f}%<br>지수대비 %{customdata[1]:+.2f}%",
+        texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>지수대비 %{customdata[1]:+.2f}%",
         textfont=dict(size=14, family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
         hovertemplate=(
             "<b>업종:</b> %{label}<br>"
-            "<b>기간수익률:</b> %{customdata[0]:+.2f}%<br>"
-            "<b>지수대비:</b> %{customdata[1]:+.2f}%p<br>"
-            "<b>종목수:</b> %{customdata[2]}개<br>"
-            "<b>주요종목:</b> %{customdata[3]}<extra></extra>"
+            "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
+            "<b>당일 지수대비:</b> %{customdata[1]:+.2f}%p<br>"
+            f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}% (지수대비 %{{customdata[3]:+.2f}}%p)<br>"
+            "<b>종목수:</b> %{customdata[4]}개<br>"
+            "<b>주요종목:</b> %{customdata[5]}<extra></extra>"
         ),
     )
     fig.update_layout(
         title=dict(
-            text=f"<b>시장분석(업종별) - {months}개월 가상 ETF 등락률 & 지수대비 트리맵 ({run_date_str} 기준)</b>",
+            text=f"<b>시장분석(업종별) - 당일({run_date_str}) 등락률 & 지수대비 비트맵 (클릭 시 {months}개월 상세)</b>",
             font=dict(size=22, color="#f8fafc"),
             x=0.02,
         ),
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
-        height=720,
+        height=680,
         margin=dict(l=16, r=16, t=56, b=16),
     )
-    st.plotly_chart(fig, use_container_width=True)
 
-    # 누적수익률 비교 라인차트 (업종 ETF vs 벤치마크 지수)
-    if not df_etf_cum.empty and not idx_series.empty:
-        st.markdown("### 📈 업종별 가상 ETF vs 벤치마크 누적수익률 추이")
-        idx_cum = ((idx_series / float(idx_series.iloc[0])) - 1.0) * 100.0
-        top_sectors = df_summary["업종명(F열)"].head(8).tolist()
-        plot_df = df_etf_cum[[c for c in top_sectors if c in df_etf_cum.columns]].copy()
-        plot_df[bench_label] = idx_cum.reindex(plot_df.index).ffill()
-        st.line_chart(plot_df, height=360)
+    try:
+        event = st.plotly_chart(
+            fig,
+            use_container_width=True,
+            key="industry_bitmap_treemap",
+            on_select="rerun",
+            selection_mode=("points",),
+        )
+    except TypeError:
+        event = None
+        st.plotly_chart(fig, use_container_width=True, key="industry_bitmap_treemap")
 
-    # 요약 테이블 & 엑셀 다운로드
-    st.markdown("### 📋 업종별 가상 ETF 요약표")
+    sector_list = df_summary["업종명(F열)"].tolist()
+    default_sector = st.session_state.get("selected_industry_sector", sector_list[0])
+    if default_sector not in sector_list:
+        default_sector = sector_list[0]
+
+    clicked_sector = _extract_clicked_sector(event, default_sector)
+    if clicked_sector in sector_list:
+        st.session_state["selected_industry_sector"] = clicked_sector
+    else:
+        clicked_sector = default_sector
+
+    # 2. 선택 업종의 3개월(입력 기간) 상세 자료
+    st.markdown("---")
+    col_sel_l, col_sel_r = st.columns([5, 5])
+    with col_sel_l:
+        st.markdown(f"### 🔍 선택 업종 `{clicked_sector}` — {months}개월 상세 자료")
+    with col_sel_r:
+        picked_sector = st.selectbox(
+            "업종 직접 선택(비트맵 클릭과 동기화)",
+            options=sector_list,
+            index=sector_list.index(clicked_sector),
+            key="industry_detail_selector",
+        )
+        if picked_sector != clicked_sector:
+            clicked_sector = picked_sector
+            st.session_state["selected_industry_sector"] = clicked_sector
+
+    cutoff_dt = pd.Timestamp(end_dt) - pd.DateOffset(months=int(months))
+    detail_col_a, detail_col_b = st.columns([7, 3])
+
+    with detail_col_a:
+        if not df_etf_cum.empty and clicked_sector in df_etf_cum.columns:
+            sec_cum = df_etf_cum[clicked_sector].dropna()
+            sec_cum = sec_cum[sec_cum.index >= cutoff_dt]
+            if not sec_cum.empty:
+                sec_rebased = ((1.0 + sec_cum / 100.0) / (1.0 + float(sec_cum.iloc[0]) / 100.0) - 1.0) * 100.0
+                chart_df = pd.DataFrame({f"{clicked_sector} (가상 ETF)": sec_rebased})
+                if not idx_series.empty:
+                    idx_sub = idx_series[idx_series.index >= sec_cum.index[0]].reindex(sec_cum.index).ffill()
+                    if not idx_sub.empty and float(idx_sub.iloc[0]) > 0:
+                        idx_rebased = ((idx_sub / float(idx_sub.iloc[0])) - 1.0) * 100.0
+                        chart_df[bench_label] = idx_rebased
+                        chart_df["상대강도(ETF-지수 %p)"] = chart_df[f"{clicked_sector} (가상 ETF)"] - chart_df[bench_label]
+                st.line_chart(chart_df, height=340)
+            else:
+                st.info(f"`{clicked_sector}`의 {months}개월 시계열 데이터가 없습니다.")
+        else:
+            st.info("가상 ETF 누적수익률 시계열을 불러올 수 없습니다.")
+
+    with detail_col_b:
+        sec_meta = df_summary[df_summary["업종명(F열)"] == clicked_sector].iloc[0]
+        st.metric("당일 등락률", f"{sec_meta['당일등락률(%)']:+.2f}%", f"지수대비 {sec_meta['당일_지수대비(%)']:+.2f}%p")
+        st.metric(f"{months}개월 누적수익률", f"{sec_meta['기간수익률(%)']:+.2f}%", f"지수대비 {sec_meta['기간_지수대비(%)']:+.2f}%p")
+        st.metric("구성 종목 수", f"{int(sec_meta['구성종목수'])}개 (매칭 {int(sec_meta['시세매칭수'])}개)")
+
+    # 선택 업종 구성 종목별 3개월 성과 테이블
+    grp_stocks = mapping_df[mapping_df["네이버증권_업종별"] == clicked_sector].copy()
+    stock_rows: list[dict[str, Any]] = []
+    for _, r in grp_stocks.iterrows():
+        code = r["종목코드"]
+        name = r["종목명"]
+        mkt = r["시장구분"]
+        if not close_df.empty and code in close_df.columns:
+            s = close_df[code].dropna()
+            s_win = s[s.index >= cutoff_dt]
+            if len(s_win) >= 2:
+                last_p = float(s_win.iloc[-1])
+                prev_p = float(s_win.iloc[-2])
+                first_p = float(s_win.iloc[0])
+                d_ret = ((last_p / prev_p) - 1.0) * 100.0 if prev_p > 0 else 0.0
+                p_ret = ((last_p / first_p) - 1.0) * 100.0 if first_p > 0 else 0.0
+                stock_rows.append({
+                    "종목코드": code,
+                    "종목명": name,
+                    "시장구분": mkt,
+                    "현재가": round(last_p, 0),
+                    "당일등락률(%)": round(d_ret, 2),
+                    f"{months}개월수익률(%)": round(p_ret, 2),
+                })
+                continue
+        stock_rows.append({
+            "종목코드": code,
+            "종목명": name,
+            "시장구분": mkt,
+            "현재가": None,
+            "당일등락률(%)": None,
+            f"{months}개월수익률(%)": None,
+        })
+
+    df_sec_stocks = pd.DataFrame(stock_rows)
+    if not df_sec_stocks.empty and f"{months}개월수익률(%)" in df_sec_stocks.columns:
+        df_sec_stocks = df_sec_stocks.sort_values(f"{months}개월수익률(%)", ascending=False, na_position="last")
+    st.dataframe(df_sec_stocks, use_container_width=True, hide_index=True)
+
+    # 3. 전체 업종 요약표 & 엑셀 다운로드
+    st.markdown("### 📋 전체 업종 요약표")
     st.dataframe(df_summary, use_container_width=True, hide_index=True)
 
     excel_bytes = _build_excel_bytes(mapping_df, df_summary, df_etf_cum)
     st.download_button(
         label="📥 시장분석_업종별_ETF_결과.xlsx 다운로드",
         data=excel_bytes,
-        file_name=f"시장분석_업종별_ETF_{months}M_{now.strftime('%Y%m%d')}.xlsx",
+        file_name=f"시장분석_업종별_ETF_{run_date_str.replace('-', '')}_{months}M.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
