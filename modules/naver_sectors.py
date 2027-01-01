@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import html
 from io import BytesIO
 import json
 from pathlib import Path
@@ -474,6 +475,54 @@ def _fetch_sector_stocks_naver(sector_name: str, group_no: str = "") -> pd.DataF
         pass
     return pd.DataFrame()
 
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _enrich_stocks_with_yf(stocks_df: pd.DataFrame, mapping_df: pd.DataFrame) -> pd.DataFrame:
+    """네이버 상세 시세가 비어 있는 경우 매핑 엑셀의 종목코드/시장구분으로 최근 시세 보완."""
+    if stocks_df.empty:
+        return stocks_df
+    if stocks_df["현재가"].notna().any():
+        return stocks_df
+    code_map = dict(zip(mapping_df["종목명"].astype(str).str.strip(), zip(mapping_df["종목코드"], mapping_df["시장구분"])))
+    tickers = []
+    name_to_ticker = {}
+    for nm in stocks_df["종목명"].astype(str).str.strip():
+        if nm in code_map:
+            code, mkt = code_map[nm]
+            sfx = ".KQ" if _normalize_market(mkt) == "KOSDAQ" else ".KS"
+            yt = f"{code}{sfx}"
+            tickers.append(yt)
+            name_to_ticker[nm] = yt
+    if not tickers:
+        return stocks_df
+    try:
+        dl = yf.download(list(dict.fromkeys(tickers)), period="5d", auto_adjust=True, progress=False, group_by="ticker", threads=True)
+        if isinstance(dl, pd.DataFrame) and not dl.empty:
+            out = stocks_df.copy()
+            for idx, r in out.iterrows():
+                yt = name_to_ticker.get(str(r["종목명"]).strip())
+                if not yt:
+                    continue
+                sub = dl[yt] if isinstance(dl.columns, pd.MultiIndex) and yt in dl.columns.get_level_values(0) else dl
+                if "Close" in sub.columns:
+                    closes = pd.to_numeric(sub["Close"], errors="coerce").dropna()
+                    if len(closes) >= 1:
+                        last_p = float(closes.iloc[-1])
+                        prev_p = float(closes.iloc[-2]) if len(closes) >= 2 else last_p
+                        diff_p = last_p - prev_p
+                        rate_p = (diff_p / prev_p * 100.0) if prev_p > 0 else 0.0
+                        out.at[idx, "현재가"] = round(last_p, 0)
+                        out.at[idx, "전일대비"] = round(diff_p, 0)
+                        out.at[idx, "등락률(%)"] = round(rate_p, 2)
+                    if "Volume" in sub.columns:
+                        vols = pd.to_numeric(sub["Volume"], errors="coerce").dropna()
+                        if len(vols) >= 1:
+                            out.at[idx, "거래량"] = float(vols.iloc[-1])
+            return out
+    except Exception:
+        pass
+    return stocks_df
+
 def _format_krw_eok(val: Any) -> str:
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return "-"
@@ -736,6 +785,8 @@ def render() -> None:
     st.markdown(f"### 🏢 `{clicked_sector}` 소속 기업 주가내역")
     grp_no = str(official_sectors.get(clicked_sector, {}).get("no") or "").strip()
     df_stocks = _fetch_sector_stocks_naver(clicked_sector, group_no=grp_no)
+    if not df_stocks.empty:
+        df_stocks = _enrich_stocks_with_yf(df_stocks, mapping_df)
     if df_stocks.empty and not grp_stocks.empty:
         df_stocks = pd.DataFrame({
             "순위": range(1, len(grp_stocks) + 1),
@@ -748,19 +799,10 @@ def render() -> None:
             "시가총액(억원)": np.nan,
         })
     if not df_stocks.empty:
-        cards_html = [
-            """
-            <div style="background:#18181b;border:1px solid #27272a;border-radius:12px;padding:12px 18px;margin-bottom:10px;">
-                <div style="display:grid;grid-template-columns:44px 1.8fr 1fr 1.4fr 1fr 1.2fr 1.3fr;color:#a1a1aa;font-size:13px;padding-bottom:8px;border-bottom:1px solid #27272a;">
-                    <div>#</div><div>종목명</div><div style="text-align:right;">현재가</div>
-                    <div style="text-align:right;">전일대비</div><div style="text-align:right;">거래량</div>
-                    <div style="text-align:right;">거래대금</div><div style="text-align:right;">시가총액</div>
-                </div>
-            """
-        ]
-        for _, r in df_stocks.head(30).iterrows():
+        rows_html: list[str] = []
+        for _, r in df_stocks.head(50).iterrows():
             rank = int(r.get("순위", 0) or 0)
-            nm = str(r.get("종목명", ""))
+            nm = html.escape(str(r.get("종목명", "")))
             price_v = r.get("현재가")
             diff_v = r.get("전일대비")
             rate_v = r.get("등락률(%)")
@@ -786,22 +828,28 @@ def render() -> None:
             vol_str = f"{float(vol_v):,.0f}" if pd.notna(vol_v) else "-"
             amt_str = _format_krw_eok(amt_v)
             mcap_str = _format_krw_eok(mcap_v)
-            cards_html.append(
-                f"""
-                <div style="display:grid;grid-template-columns:44px 1.8fr 1fr 1.4fr 1fr 1.2fr 1.3fr;align-items:center;padding:10px 0;border-bottom:1px solid #27272a;font-size:15px;color:#f4f4f5;">
-                    <div style="color:#a1a1aa;font-weight:600;">{rank}</div>
-                    <div style="font-weight:700;">{nm}</div>
-                    <div style="text-align:right;font-variant-numeric:tabular-nums;">{price_str}</div>
-                    <div style="text-align:right;color:{diff_color};font-weight:600;font-variant-numeric:tabular-nums;">{diff_str}</div>
-                    <div style="text-align:right;color:#d4d4d8;font-variant-numeric:tabular-nums;">{vol_str}</div>
-                    <div style="text-align:right;color:#d4d4d8;font-variant-numeric:tabular-nums;">{amt_str}</div>
-                    <div style="text-align:right;color:#e4e4e7;font-variant-numeric:tabular-nums;">{mcap_str}</div>
-                </div>
-                """
+            rows_html.append(
+                f"<div style=\"display:grid;grid-template-columns:44px 1.8fr 1fr 1.4fr 1fr 1.2fr 1.3fr;align-items:center;padding:10px 0;border-bottom:1px solid #27272a;font-size:15px;color:#f4f4f5;\">"
+                f"<div style=\"color:#a1a1aa;font-weight:600;\">{rank}</div>"
+                f"<div style=\"font-weight:700;\">{nm}</div>"
+                f"<div style=\"text-align:right;font-variant-numeric:tabular-nums;\">{price_str}</div>"
+                f"<div style=\"text-align:right;color:{diff_color};font-weight:600;font-variant-numeric:tabular-nums;\">{diff_str}</div>"
+                f"<div style=\"text-align:right;color:#d4d4d8;font-variant-numeric:tabular-nums;\">{vol_str}</div>"
+                f"<div style=\"text-align:right;color:#d4d4d8;font-variant-numeric:tabular-nums;\">{amt_str}</div>"
+                f"<div style=\"text-align:right;color:#e4e4e7;font-variant-numeric:tabular-nums;\">{mcap_str}</div>"
+                f"</div>"
             )
-        cards_html.append("</div>")
-        st.markdown("".join(cards_html), unsafe_allow_html=True)
-        st.dataframe(df_stocks, use_container_width=True, hide_index=True)
+        card_html = (
+            "<div style=\"background:#18181b;border:1px solid #27272a;border-radius:12px;padding:12px 18px;margin-bottom:12px;\">"
+            "<div style=\"display:grid;grid-template-columns:44px 1.8fr 1fr 1.4fr 1fr 1.2fr 1.3fr;color:#a1a1aa;font-size:13px;padding-bottom:8px;border-bottom:1px solid #27272a;\">"
+            "<div>#</div><div>종목명</div><div style=\"text-align:right;\">현재가</div>"
+            "<div style=\"text-align:right;\">전일대비</div><div style=\"text-align:right;\">거래량</div>"
+            "<div style=\"text-align:right;\">거래대금</div><div style=\"text-align:right;\">시가총액</div>"
+            "</div>"
+            + "".join(rows_html)
+            + "</div>"
+        )
+        st.markdown(card_html, unsafe_allow_html=True)
         stock_csv = df_stocks.to_csv(index=False).encode("utf-8-sig")
         st.download_button(
             label=f"📥 {clicked_sector}_종목_주가내역.csv 다운로드",
