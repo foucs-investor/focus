@@ -423,105 +423,226 @@ def _fetch_sector_stocks_naver(sector_name: str, group_no: str = "") -> pd.DataF
                 df.columns = headers
                 df = df.dropna(subset=["종목명"]).reset_index(drop=True)
                 if not df.empty:
+                    rate_col = pd.to_numeric(df.get("등락률"), errors="coerce")
+                    if rate_col.notna().any() and rate_col.abs().max() <= 1.5:
+                        rate_col = rate_col * 100.0
                     out = pd.DataFrame({
                         "순위": range(1, len(df) + 1),
+                        "종목코드": df.get("종목코드", pd.Series([""] * len(df))).map(_normalize_code),
                         "종목명": df["종목명"].astype(str).str.strip(),
                         "현재가": pd.to_numeric(df.get("현재가"), errors="coerce"),
                         "전일대비": pd.to_numeric(df.get("전일대비"), errors="coerce"),
-                        "등락률(%)": pd.to_numeric(df.get("등락률"), errors="coerce") * 100.0,
+                        "등락률(%)": rate_col,
                         "거래량": pd.to_numeric(df.get("거래량"), errors="coerce"),
                         "거래대금(억원)": pd.to_numeric(df.get("거래대금(억원)"), errors="coerce"),
                         "시가총액(억원)": pd.to_numeric(df.get("시가총액(억원)"), errors="coerce"),
                     })
-                    return out.dropna(subset=["종목명"]).reset_index(drop=True)
+                    out = out.dropna(subset=["종목명"]).reset_index(drop=True)
+                    if out["현재가"].notna().any():
+                        return out
         except Exception:
             pass
 
-    if not group_no:
-        return pd.DataFrame()
-    try:
-        from bs4 import BeautifulSoup
-        url = f"https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no={group_no}"
-        resp = requests.get(url, headers=HEADERS, timeout=8)
-        resp.raise_for_status()
-        resp.encoding = "euc-kr"
-        soup = BeautifulSoup(resp.text, "html.parser")
-        rows = []
-        for tr in soup.select("table.type_5 tr"):
-            a = tr.select_one("td.name a")
-            if not a:
+    rows: list[dict[str, Any]] = []
+
+    # 1) PC 네이버금융 업종 상세 테이블 조회
+    if group_no:
+        try:
+            from bs4 import BeautifulSoup
+            url = f"https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no={group_no}"
+            resp = requests.get(url, headers=HEADERS, timeout=8)
+            resp.raise_for_status()
+            resp.encoding = "euc-kr"
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for tr in soup.select("table.type_5 tr"):
+                a = tr.select_one("td.name a")
+                if not a:
+                    continue
+                href = a.get("href") or ""
+                m_code = re.search(r"code=([0-9A-Za-z]{6})", href)
+                code = m_code.group(1) if m_code else ""
+                tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                name = a.get_text(strip=True)
+                price = _to_float(tds[1]) if len(tds) > 1 else None
+                diff_val = _to_float(tds[2]) if len(tds) > 2 else None
+                rate_val = _to_float(tds[3]) if len(tds) > 3 else None
+                vol = _to_float(tds[6]) if len(tds) > 6 else None
+                mcap_raw = _to_float(tds[5]) if len(tds) > 5 else None
+                amt_raw = _to_float(tds[7]) if len(tds) > 7 else None
+                rows.append({
+                    "순위": len(rows) + 1,
+                    "종목코드": code,
+                    "종목명": name,
+                    "현재가": price,
+                    "전일대비": diff_val,
+                    "등락률(%)": rate_val,
+                    "거래량": vol,
+                    "거래대금(억원)": round(amt_raw / 100.0, 2) if amt_raw is not None else None,
+                    "시가총액(억원)": mcap_raw,
+                })
+        except Exception:
+            pass
+
+    # 2) 모바일 네이버증권 업종 구성종목 API 보완/대체
+    if not rows and group_no:
+        for api_url in (
+            f"https://m.stock.naver.com/api/stocks/upjong/{group_no}/stocks?page=1&pageSize=100",
+            f"https://m.stock.naver.com/api/stocks/industry/{group_no}/stocks?page=1&pageSize=100",
+        ):
+            try:
+                resp = requests.get(api_url, headers=HEADERS, timeout=6)
+                resp.raise_for_status()
+                data = json.loads(resp.text)
+                items = data.get("stocks") or data.get("result") or (data if isinstance(data, list) else [])
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    code = _normalize_code(it.get("itemCode") or it.get("code"))
+                    name = str(it.get("stockName") or it.get("name") or "").strip()
+                    if not name:
+                        continue
+                    price = _to_float(it.get("closePrice") or it.get("nowVal"))
+                    diff_val = _to_float(it.get("compareToPreviousClosePrice") or it.get("changeVal"))
+                    rate_val = _to_float(it.get("fluctuationsRatio") or it.get("changeRate"))
+                    vol = _to_float(it.get("accumulatedTradingVolume") or it.get("quant"))
+                    amt_raw = _to_float(it.get("accumulatedTradingValue"))
+                    mcap_str = str(it.get("marketValue") or "")
+                    mcap_val = None
+                    if "조" in mcap_str:
+                        m_jo = re.search(r"([0-9,]+)\s*조", mcap_str)
+                        m_eo = re.search(r"조\s*([0-9,]+)", mcap_str)
+                        jo = float(m_jo.group(1).replace(",", "")) if m_jo else 0.0
+                        eo = float(m_eo.group(1).replace(",", "")) if m_eo else 0.0
+                        mcap_val = jo * 10000.0 + eo
+                    rows.append({
+                        "순위": len(rows) + 1,
+                        "종목코드": code,
+                        "종목명": name,
+                        "현재가": price,
+                        "전일대비": diff_val,
+                        "등락률(%)": rate_val,
+                        "거래량": vol,
+                        "거래대금(억원)": round(amt_raw / 1e8, 2) if amt_raw is not None else None,
+                        "시가총액(억원)": mcap_val,
+                    })
+                if rows:
+                    break
+            except Exception:
                 continue
-            tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
-            name = a.get_text(strip=True)
-            price = _to_float(tds[1]) if len(tds) > 1 else None
-            diff_val = _to_float(tds[2]) if len(tds) > 2 else None
-            rate_val = _to_float(tds[3]) if len(tds) > 3 else None
-            vol = _to_float(tds[6]) if len(tds) > 6 else None
-            mcap_raw = _to_float(tds[5]) if len(tds) > 5 else None
-            amt_raw = _to_float(tds[7]) if len(tds) > 7 else None
-            rows.append({
-                "순위": len(rows) + 1,
-                "종목명": name,
-                "현재가": price,
-                "전일대비": diff_val,
-                "등락률(%)": rate_val,
-                "거래량": vol,
-                "거래대금(억원)": round(amt_raw / 100.0, 2) if amt_raw is not None else None,
-                "시가총액(억원)": mcap_raw,
-            })
-        if rows:
-            return pd.DataFrame(rows)
-    except Exception:
-        pass
+
+    if rows:
+        return pd.DataFrame(rows)
     return pd.DataFrame()
 
 
 @st.cache_data(ttl=600, show_spinner=False)
 def _enrich_stocks_with_yf(stocks_df: pd.DataFrame, mapping_df: pd.DataFrame) -> pd.DataFrame:
-    """네이버 상세 시세가 비어 있는 경우 매핑 엑셀의 종목코드/시장구분으로 최근 시세 보완."""
+    """가장 최근일 기준으로 현재가/전일대비/등락률/거래량/시가총액을 네이버 polling API 및 yfinance로 보완."""
     if stocks_df.empty:
         return stocks_df
-    if stocks_df["현재가"].notna().any():
-        return stocks_df
-    code_map = dict(zip(mapping_df["종목명"].astype(str).str.strip(), zip(mapping_df["종목코드"], mapping_df["시장구분"])))
-    tickers = []
-    name_to_ticker = {}
-    for nm in stocks_df["종목명"].astype(str).str.strip():
-        if nm in code_map:
-            code, mkt = code_map[nm]
-            sfx = ".KQ" if _normalize_market(mkt) == "KOSDAQ" else ".KS"
-            yt = f"{code}{sfx}"
+    out = stocks_df.copy()
+    if "종목코드" not in out.columns:
+        out["종목코드"] = ""
+
+    name_to_code_mkt: dict[str, tuple[str, str]] = {}
+    for _, mr in mapping_df.iterrows():
+        nm = str(mr.get("종목명", "")).strip()
+        cd = _normalize_code(mr.get("종목코드", ""))
+        mk = _normalize_market(mr.get("시장구분", "KOSPI"))
+        if nm and cd:
+            name_to_code_mkt[nm] = (cd, mk)
+
+    # 종목코드 채우기
+    for idx, r in out.iterrows():
+        cd = _normalize_code(r.get("종목코드", ""))
+        nm = str(r.get("종목명", "")).strip()
+        if not cd and nm in name_to_code_mkt:
+            cd = name_to_code_mkt[nm][0]
+            out.at[idx, "종목코드"] = cd
+
+    # 1) 네이버 polling API 일괄 조회 (가장 최근일 종가/전일대비/등락률/거래량/시총)
+    codes_unique = [c for c in out["종목코드"].map(_normalize_code).unique().tolist() if len(c) == 6]
+    if codes_unique and out["현재가"].isna().any():
+        try:
+            for i in range(0, len(codes_unique), 60):
+                chunk = codes_unique[i:i + 60]
+                q = ",".join(chunk)
+                url = f"https://polling.finance.naver.com/api/realtime/domestic/stock/{q}"
+                resp = requests.get(url, headers=HEADERS, timeout=6)
+                resp.raise_for_status()
+                data = json.loads(resp.text)
+                datas = data.get("datas") or []
+                by_code = {str(d.get("itemCode") or "").strip(): d for d in datas if isinstance(d, dict)}
+                for idx, r in out.iterrows():
+                    cd = _normalize_code(r.get("종목코드", ""))
+                    d = by_code.get(cd)
+                    if not d:
+                        continue
+                    cp = _to_float(d.get("closePrice"))
+                    cv = _to_float(d.get("compareToPreviousClosePrice"))
+                    cr = _to_float(d.get("fluctuationsRatio"))
+                    vol = _to_float(d.get("accumulatedTradingVolume"))
+                    amt = _to_float(d.get("accumulatedTradingValue"))
+                    if pd.isna(r.get("현재가")) and cp is not None:
+                        out.at[idx, "현재가"] = cp
+                    if pd.isna(r.get("전일대비")) and cv is not None:
+                        out.at[idx, "전일대비"] = cv
+                    if pd.isna(r.get("등락률(%)")) and cr is not None:
+                        out.at[idx, "등락률(%)"] = cr
+                    if pd.isna(r.get("거래량")) and vol is not None:
+                        out.at[idx, "거래량"] = vol
+                    if pd.isna(r.get("거래대금(억원)")) and amt is not None:
+                        out.at[idx, "거래대금(억원)"] = round(amt / 1e8, 2)
+        except Exception:
+            pass
+
+    # 2) 여전히 현재가/거래량이 비어 있는 종목은 yfinance 최근 5일 종가/거래량으로 보완
+    if out["현재가"].isna().any():
+        code_to_mkt = {cd: mk for cd, mk in name_to_code_mkt.values()}
+        tickers: list[str] = []
+        code_to_ticker: dict[str, str] = {}
+        for cd in codes_unique:
+            mk = code_to_mkt.get(cd, "KOSPI")
+            sfx = ".KQ" if mk == "KOSDAQ" else ".KS"
+            yt = f"{cd}{sfx}"
             tickers.append(yt)
-            name_to_ticker[nm] = yt
-    if not tickers:
-        return stocks_df
-    try:
-        dl = yf.download(list(dict.fromkeys(tickers)), period="5d", auto_adjust=True, progress=False, group_by="ticker", threads=True)
-        if isinstance(dl, pd.DataFrame) and not dl.empty:
-            out = stocks_df.copy()
-            for idx, r in out.iterrows():
-                yt = name_to_ticker.get(str(r["종목명"]).strip())
-                if not yt:
-                    continue
-                sub = dl[yt] if isinstance(dl.columns, pd.MultiIndex) and yt in dl.columns.get_level_values(0) else dl
-                if "Close" in sub.columns:
-                    closes = pd.to_numeric(sub["Close"], errors="coerce").dropna()
-                    if len(closes) >= 1:
-                        last_p = float(closes.iloc[-1])
-                        prev_p = float(closes.iloc[-2]) if len(closes) >= 2 else last_p
-                        diff_p = last_p - prev_p
-                        rate_p = (diff_p / prev_p * 100.0) if prev_p > 0 else 0.0
-                        out.at[idx, "현재가"] = round(last_p, 0)
-                        out.at[idx, "전일대비"] = round(diff_p, 0)
-                        out.at[idx, "등락률(%)"] = round(rate_p, 2)
-                    if "Volume" in sub.columns:
-                        vols = pd.to_numeric(sub["Volume"], errors="coerce").dropna()
-                        if len(vols) >= 1:
-                            out.at[idx, "거래량"] = float(vols.iloc[-1])
-            return out
-    except Exception:
-        pass
-    return stocks_df
+            code_to_ticker[cd] = yt
+        if tickers:
+            try:
+                dl = yf.download(
+                    list(dict.fromkeys(tickers)),
+                    period="5d",
+                    auto_adjust=True,
+                    progress=False,
+                    group_by="ticker",
+                    threads=True,
+                )
+                if isinstance(dl, pd.DataFrame) and not dl.empty:
+                    for idx, r in out.iterrows():
+                        cd = _normalize_code(r.get("종목코드", ""))
+                        yt = code_to_ticker.get(cd)
+                        if not yt:
+                            continue
+                        sub = dl[yt] if isinstance(dl.columns, pd.MultiIndex) and yt in dl.columns.get_level_values(0) else dl
+                        if "Close" in sub.columns:
+                            closes = pd.to_numeric(sub["Close"], errors="coerce").dropna()
+                            if len(closes) >= 1 and pd.isna(out.at[idx, "현재가"]):
+                                last_p = float(closes.iloc[-1])
+                                prev_p = float(closes.iloc[-2]) if len(closes) >= 2 else last_p
+                                diff_p = last_p - prev_p
+                                rate_p = (diff_p / prev_p * 100.0) if prev_p > 0 else 0.0
+                                out.at[idx, "현재가"] = round(last_p, 0)
+                                if pd.isna(out.at[idx, "전일대비"]):
+                                    out.at[idx, "전일대비"] = round(diff_p, 0)
+                                if pd.isna(out.at[idx, "등락률(%)"]):
+                                    out.at[idx, "등락률(%)"] = round(rate_p, 2)
+                        if "Volume" in sub.columns and pd.isna(out.at[idx, "거래량"]):
+                            vols = pd.to_numeric(sub["Volume"], errors="coerce").dropna()
+                            if len(vols) >= 1:
+                                out.at[idx, "거래량"] = float(vols.iloc[-1])
+            except Exception:
+                pass
+    return out
 
 def _format_krw_eok(val: Any) -> str:
     if val is None or (isinstance(val, float) and np.isnan(val)):
@@ -790,6 +911,7 @@ def render() -> None:
     if df_stocks.empty and not grp_stocks.empty:
         df_stocks = pd.DataFrame({
             "순위": range(1, len(grp_stocks) + 1),
+            "종목코드": grp_stocks["종목코드"].values,
             "종목명": grp_stocks["종목명"].values,
             "현재가": np.nan,
             "전일대비": np.nan,
@@ -798,6 +920,7 @@ def render() -> None:
             "거래대금(억원)": np.nan,
             "시가총액(억원)": np.nan,
         })
+        df_stocks = _enrich_stocks_with_yf(df_stocks, mapping_df)
     if not df_stocks.empty:
         rows_html: list[str] = []
         for _, r in df_stocks.head(50).iterrows():
@@ -850,14 +973,27 @@ def render() -> None:
             + "</div>"
         )
         st.markdown(card_html, unsafe_allow_html=True)
-        stock_csv = df_stocks.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            label=f"📥 {clicked_sector}_종목_주가내역.csv 다운로드",
-            data=stock_csv,
-            file_name=f"{clicked_sector}_주가내역_{run_date_str.replace('-', '')}.csv",
-            mime="text/csv",
-            key=f"dl_sector_stocks_{clicked_sector}",
-        )
+        dl_c1, dl_c2 = st.columns(2)
+        with dl_c1:
+            stock_csv = df_stocks.to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                label=f"📥 {clicked_sector}_종목_주가내역.csv 다운로드",
+                data=stock_csv,
+                file_name=f"{clicked_sector}_주가내역_{run_date_str.replace('-', '')}.csv",
+                mime="text/csv",
+                key=f"dl_sector_stocks_csv_{clicked_sector}",
+            )
+        with dl_c2:
+            buf_s = BytesIO()
+            with pd.ExcelWriter(buf_s, engine="openpyxl") as writer:
+                df_stocks.to_excel(writer, sheet_name="종목_주가내역", index=False)
+            st.download_button(
+                label=f"📊 {clicked_sector}_종목_주가내역.xlsx 다운로드",
+                data=buf_s.getvalue(),
+                file_name=f"{clicked_sector}_주가내역_{run_date_str.replace('-', '')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"dl_sector_stocks_xlsx_{clicked_sector}",
+            )
     else:
         st.info(f"`{clicked_sector}` 업종의 소속 기업 주가내역을 불러올 수 없습니다.")
 
