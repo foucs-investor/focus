@@ -546,17 +546,24 @@ def render() -> None:
         df_tree,
         path=["Root", "업종명(F열)"],
         values="Size",
-        color="색상구간",
-        color_discrete_map={
-            "강세(+20% 이상)": "#ef4444",
-            "중립(-20%~+20%)": "#64748b",
-            "약세(-20% 이하)": "#10b981",
-        },
         custom_data=["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"],
     )
+    sector_color_map = {
+        row["업종명(F열)"]: (
+            "#ef4444"
+            if float(row["기준지수대비(%)"]) >= 20.0
+            else ("#10b981" if float(row["기준지수대비(%)"]) <= -20.0 else "#64748b")
+        )
+        for _, row in df_tree.iterrows()
+    }
+    # Plotly treemap includes Root at the end of trace.labels; assign explicit per-tile hex colors
+    trace_labels = list(fig.data[0].labels) if fig.data and getattr(fig.data[0], "labels", None) is not None else []
+    tile_colors = [sector_color_map.get(lbl, "#1e293b") for lbl in trace_labels]
+
     fig.update_traces(
+        marker=dict(colors=tile_colors, line=dict(width=1.5, color="#0f172a")),
         texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>기준대비 %{customdata[1]:+.2f}%",
-        textfont=dict(size=14, family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
+        textfont=dict(size=14, color="#f8fafc", family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
         hovertemplate=(
             "<b>업종:</b> %{label} (%{customdata[3]})<br>"
             "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
