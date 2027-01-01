@@ -209,6 +209,37 @@ def _fetch_naver_official_sectors() -> dict[str, dict[str, Any]]:
     except Exception:
         pass
 
+    # BeautifulSoup fallback for finance.naver.com/sise/sise_group.naver?type=upjong
+    try:
+        from bs4 import BeautifulSoup
+        url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
+        resp = requests.get(url, headers=HEADERS, timeout=8)
+        resp.raise_for_status()
+        resp.encoding = "euc-kr"
+        soup = BeautifulSoup(resp.text, "html.parser")
+        out = {}
+        for tr in soup.select("table.type_1 tr"):
+            tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+            if len(tds) >= 5:
+                name = tds[0].strip()
+                rate = _to_float(tds[1])
+                if name and rate is not None:
+                    up = int(_to_float(tds[4]) or 0) if len(tds) > 4 else 0
+                    flat = int(_to_float(tds[5]) or 0) if len(tds) > 5 else 0
+                    down = int(_to_float(tds[6]) or 0) if len(tds) > 6 else 0
+                    out[name] = {
+                        "no": "",
+                        "daily_ret": round(rate, 2),
+                        "up": up,
+                        "flat": flat,
+                        "down": down,
+                        "count": up + flat + down,
+                    }
+        if out:
+            return out
+    except Exception:
+        pass
+
     return {}
 
 
@@ -326,7 +357,7 @@ def _build_synthetic_industry_etfs(
     summary_rows: list[dict[str, Any]] = []
 
     mapped_groups = {k: v for k, v in mapping_df.groupby("네이버증권_업종별")}
-    all_sector_names = list(dict.fromkeys(list(mapped_groups.keys()) + (list(official_sectors.keys()) if bitmap_mode.startswith("네이버 공식") else [])))
+    all_sector_names = list(dict.fromkeys(list(mapped_groups.keys()) + list(official_sectors.keys())))
 
     for ind_name in all_sector_names:
         grp = mapped_groups.get(ind_name)
@@ -375,24 +406,31 @@ def _build_synthetic_industry_etfs(
         else:
             idx_period_ret = float(((idx_series.iloc[-1] / idx_series.iloc[0]) - 1.0) * 100.0) if len(idx_series) >= 2 else 0.0
 
-        # 기준지수(KOSPI·KOSDAQ 중 크게 상승한 지수) 대비 상대비율(%)
-        # 예: 기준지수 +1.0%일 때 +1.2% -> +20.0% (빨강), +0.8% -> -20.0% (초록)
+        # 기준지수 대비 상대비율 (배율 기준: >= 1.2배 빨강, <= 0.8배 초록, 그 사이 회색)
         if abs(ref_idx_daily_ret) > 1e-9:
+            ratio_vs_ref = daily_ret / ref_idx_daily_ret
             if ref_idx_daily_ret > 0:
-                rel_pct = ((daily_ret / ref_idx_daily_ret) - 1.0) * 100.0
+                rel_pct = (ratio_vs_ref - 1.0) * 100.0
+                if ratio_vs_ref >= 1.2:
+                    color_zone = "강세(1.2배 이상)"
+                elif ratio_vs_ref <= 0.8:
+                    color_zone = "약세(0.8배 이하)"
+                else:
+                    color_zone = "중립(0.8~1.2배)"
             else:
-                rel_pct = (1.0 - (daily_ret / ref_idx_daily_ret)) * 100.0
+                # 하락장(-): 더 크게 하락(비율 >= 1.2배)하면 약세(초록), 덜 하락(비율 <= 0.8배)하면 강세(빨강)
+                rel_pct = (1.0 - ratio_vs_ref) * 100.0
+                if ratio_vs_ref >= 1.2:
+                    color_zone = "약세(0.8배 이하)"
+                elif ratio_vs_ref <= 0.8:
+                    color_zone = "강세(1.2배 이상)"
+                else:
+                    color_zone = "중립(0.8~1.2배)"
         else:
             rel_pct = daily_ret * 100.0 if daily_ret != 0 else 0.0
+            color_zone = "강세(1.2배 이상)" if daily_ret > 0 else ("약세(0.8배 이하)" if daily_ret < 0 else "중립(0.8~1.2배)")
 
         period_diff = period_ret - idx_period_ret
-
-        if rel_pct >= 20.0:
-            color_zone = "강세(+20% 이상)"
-        elif rel_pct <= -20.0:
-            color_zone = "약세(-20% 이하)"
-        else:
-            color_zone = "중립(-20%~+20%)"
 
         summary_rows.append({
             "업종명(F열)": ind_name,
@@ -519,7 +557,7 @@ def render() -> None:
             bench_label = "코스피 (KOSPI)"
 
         close_df = _fetch_stock_closes(codes_markets, start_str, end_str)
-        eff_bitmap_mode = "가상 ETF 동일가중" if sector_scope == "매핑업종만" else bitmap_mode
+        eff_bitmap_mode = "가상 ETF 동일가중" if sector_scope == "매핑업종만" else "네이버 공식 업종 등락률(권장)"
         df_etf_cum, df_summary = _build_synthetic_industry_etfs(
             mapping_df,
             close_df,
@@ -530,8 +568,8 @@ def render() -> None:
             weighting=weighting,
         )
 
-    red_cnt = int((df_summary["기준지수대비(%)"] >= 20.0).sum()) if not df_summary.empty else 0
-    green_cnt = int((df_summary["기준지수대비(%)"] <= -20.0).sum()) if not df_summary.empty else 0
+    red_cnt = int(df_summary["색상구간"].astype(str).str.startswith("강세").sum()) if not df_summary.empty else 0
+    green_cnt = int(df_summary["색상구간"].astype(str).str.startswith("약세").sum()) if not df_summary.empty else 0
     gray_cnt = max(len(df_summary) - red_cnt - green_cnt, 0)
 
     st.markdown(
@@ -551,9 +589,9 @@ def render() -> None:
             </div>
             <div style="border-top: 1px solid #334155; padding-top: 10px; display: flex; gap: 20px; font-size: 15px; color: #e2e8f0;">
                 <span>색상 기준 (기준지수 대비):</span>
-                <span style="color: #ef4444; font-weight: bold;">빨강 (+20% 이상): {red_cnt}개</span>
-                <span style="color: #94a3b8; font-weight: bold;">회색 (-20%~+20%): {gray_cnt}개</span>
-                <span style="color: #10b981; font-weight: bold;">초록 (-20% 이하): {green_cnt}개</span>
+                <span style="color: #ef4444; font-weight: bold;">빨강 (1.2배 이상): {red_cnt}개</span>
+                <span style="color: #94a3b8; font-weight: bold;">회색 (0.8~1.2배): {gray_cnt}개</span>
+                <span style="color: #10b981; font-weight: bold;">초록 (0.8배 이하): {green_cnt}개</span>
             </div>
         </div>
         """,
@@ -566,7 +604,8 @@ def render() -> None:
 
     df_tree = df_summary.copy()
     df_tree["Root"] = f"기준지수({ref_idx_name}) 대비 당일({run_date_str}) ±20% 맵"
-    df_tree["Size"] = df_tree["기준지수대비(%)"].abs() + 2.0
+    # 전업종이 찌그러지지 않고 모두 보이도록 최소 면적 바닥값 부여
+    df_tree["Size"] = np.clip(df_tree["기준지수대비(%)"].abs(), 0.0, 200.0) * 0.15 + 10.0
 
     fig = px.treemap(
         df_tree,
@@ -574,12 +613,15 @@ def render() -> None:
         values="Size",
         custom_data=["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"],
     )
+    def _zone_to_hex(zone: str) -> str:
+        if zone.startswith("강세"):
+            return "#ef4444"
+        if zone.startswith("약세"):
+            return "#10b981"
+        return "#64748b"
+
     sector_color_map = {
-        row["업종명(F열)"]: (
-            "#ef4444"
-            if float(row["기준지수대비(%)"]) >= 20.0
-            else ("#10b981" if float(row["기준지수대비(%)"]) <= -20.0 else "#64748b")
-        )
+        row["업종명(F열)"]: _zone_to_hex(str(row["색상구간"]))
         for _, row in df_tree.iterrows()
     }
     # Plotly treemap includes Root at the end of trace.labels; assign explicit per-tile hex colors
@@ -607,7 +649,7 @@ def render() -> None:
         ),
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
-        height=680,
+        height=max(760, min(1200, 480 + len(df_summary) * 6)),
         margin=dict(l=16, r=16, t=56, b=16),
     )
 
