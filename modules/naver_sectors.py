@@ -827,14 +827,36 @@ def render() -> None:
             weighting=weighting,
         )
 
-    up_cnt = int((df_summary["기준지수대비(%)"] >= 0.5).sum()) if not df_summary.empty else 0
-    flat_cnt = int(((df_summary["기준지수대비(%)"] > -0.5) & (df_summary["기준지수대비(%)"] < 0.5)).sum()) if not df_summary.empty else 0
-    down_cnt = int((df_summary["기준지수대비(%)"] <= -0.5).sum()) if not df_summary.empty else 0
+    if "bitmap_color_by_benchmark" not in st.session_state:
+        st.session_state["bitmap_color_by_benchmark"] = False
+
+    use_bench_color = bool(st.session_state.get("bitmap_color_by_benchmark", False))
+
+    if use_bench_color:
+        up_cnt = int((df_summary["기준지수대비(%)"] >= 0.5).sum()) if not df_summary.empty else 0
+        flat_cnt = int(((df_summary["기준지수대비(%)"] > -0.5) & (df_summary["기준지수대비(%)"] < 0.5)).sum()) if not df_summary.empty else 0
+        down_cnt = int((df_summary["기준지수대비(%)"] <= -0.5).sum()) if not df_summary.empty else 0
+        legend_html = (
+            "<span>색상 기준 (기준지수 대비):</span>"
+            f"<span style=\"color: #ef4444; font-weight: bold;\">강세 (&ge; +0.5%p): {up_cnt}개</span>"
+            f"<span style=\"color: #94a3b8; font-weight: bold;\">중립 (-0.5 ~ +0.5%p): {flat_cnt}개</span>"
+            f"<span style=\"color: #10b981; font-weight: bold;\">약세 (&le; -0.5%p): {down_cnt}개</span>"
+        )
+    else:
+        up_cnt = int((df_summary["당일등락률(%)"] > 0).sum()) if not df_summary.empty else 0
+        flat_cnt = int((df_summary["당일등락률(%)"] == 0).sum()) if not df_summary.empty else 0
+        down_cnt = int((df_summary["당일등락률(%)"] < 0).sum()) if not df_summary.empty else 0
+        legend_html = (
+            "<span>색상 기준 (업종 당일등락률):</span>"
+            f"<span style=\"color: #ef4444; font-weight: bold;\">상승 (&gt; 0%): {up_cnt}개</span>"
+            f"<span style=\"color: #94a3b8; font-weight: bold;\">보합 (0.00%): {flat_cnt}개</span>"
+            f"<span style=\"color: #10b981; font-weight: bold;\">하락 (&lt; 0%): {down_cnt}개</span>"
+        )
 
     st.markdown(
         f"""
-        <div style="background-color: #0f172a; padding: 16px 24px; border-radius: 12px; margin-bottom: 18px; border: 1px solid #334155;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+        <div style="background-color: #0f172a; padding: 16px 24px 10px 24px; border-radius: 12px 12px 0 0; margin-bottom: 0; border: 1px solid #334155; border-bottom: none;">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
                 <div style="display: flex; gap: 28px;">
                     <div><span style="color: #94a3b8; font-size: 16px;">📈 기준 지수 ({ref_idx_name})</span><br>
                     <span style="color: #f8fafc; font-size: 22px;"><b>{ref_idx_last:,.2f} ({ref_idx_daily_ret:+.2f}%)</b></span></div>
@@ -846,74 +868,166 @@ def render() -> None:
                     시각: <b style="color: #f8fafc;">{run_timestamp}</b>
                 </div>
             </div>
-            <div style="border-top: 1px solid #334155; padding-top: 10px; display: flex; gap: 20px; font-size: 15px; color: #e2e8f0;">
-                <span>색상 기준 (기준지수 대비):</span>
-                <span style="color: #ef4444; font-weight: bold;">강세 (&ge; +0.5%p): {up_cnt}개</span>
-                <span style="color: #94a3b8; font-weight: bold;">중립 (-0.5 ~ +0.5%p): {flat_cnt}개</span>
-                <span style="color: #10b981; font-weight: bold;">약세 (&le; -0.5%p): {down_cnt}개</span>
-            </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+    bar_l, bar_r = st.columns([8.3, 1.7])
+    with bar_l:
+        st.markdown(
+            f"""
+            <div style="background-color: #0f172a; padding: 10px 24px 14px 24px; border-radius: 0 0 0 12px; margin-bottom: 18px; border: 1px solid #334155; border-top: 1px solid #334155; border-right: none; display: flex; gap: 20px; align-items: center; font-size: 15px; color: #e2e8f0; height: 54px;">
+                {legend_html}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with bar_r:
+        st.markdown(
+            """
+            <div style="background-color: #0f172a; padding: 8px 14px 10px 10px; border-radius: 0 0 12px 0; margin-bottom: 18px; border: 1px solid #334155; border-top: 1px solid #334155; border-left: none; display: flex; align-items: center; justify-content: flex-end; height: 54px;">
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            """
+            <style>
+            div[data-testid="stCheckbox"] {
+                margin-top: -62px;
+                margin-bottom: 18px;
+                padding-right: 14px;
+                display: flex;
+                justify-content: flex-end;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+        use_bench_color = st.checkbox(
+            "기준대비",
+            value=use_bench_color,
+            key="bitmap_color_by_benchmark",
+            help="체크 시 기준지수대비 색상 기준(강세 ≥ +0.5%p, 약세 ≤ -0.5%p) 적용. 해제 시 업종 당일등락률(+빨강 / -초록 / 0.00%회색) 적용.",
+        )
 
     if df_summary.empty:
         st.warning("표시할 업종 데이터가 없습니다.")
         return
 
-    df_tree = df_summary.copy()
-    df_tree["Size"] = np.clip(df_tree["기준지수대비(%)"].abs(), 0.0, 200.0) * 0.15 + 10.0
+    def _color_metric_val(row) -> float:
+        return float(row["기준지수대비(%)"]) if use_bench_color else float(row["당일등락률(%)"])
 
     def _row_to_hex(row) -> str:
-        rel_ret = float(row["기준지수대비(%)"])
-        if rel_ret >= 0.5:
+        val = _color_metric_val(row)
+        if use_bench_color:
+            if val >= 0.5:
+                return "#ef4444"
+            if val <= -0.5:
+                return "#10b981"
+            return "#64748b"
+        if val > 0.0:
             return "#ef4444"
-        if rel_ret <= -0.5:
+        if val < 0.0:
             return "#10b981"
         return "#64748b"
 
-    labels_list = df_tree["업종명(F열)"].tolist()
-    parents_list = [""] * len(labels_list)
-    values_list = df_tree["Size"].tolist()
-    tile_colors = [_row_to_hex(row) for _, row in df_tree.iterrows()]
-    custom_data_list = df_tree[
-        ["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"]
-    ].values.tolist()
+    def _zone_order(val: float) -> int:
+        if use_bench_color:
+            if val >= 0.5:
+                return 0  # 왼쪽: 빨간색(강세)
+            if val > -0.5:
+                return 1  # 중간: 회색(중립)
+            return 2      # 오른쪽: 초록색(약세)
+        if val > 0.0:
+            return 0  # 왼쪽: 빨간색(상승)
+        if val < 0.0:
+            return 2  # 오른쪽: 초록색(하락)
+        return 1      # 중간: 회색(보합 0.00%)
+
+    df_tree = df_summary.copy()
+    df_tree["Size"] = np.clip(df_tree["기준지수대비(%)"].abs(), 0.0, 200.0) * 0.15 + 10.0
+    df_tree["_color_val"] = df_tree.apply(_color_metric_val, axis=1)
+    df_tree["_zone"] = df_tree["_color_val"].map(lambda x: _zone_order(float(x)))
+    df_tree = df_tree.sort_values(
+        by=["_zone", "_color_val", "업종명(F열)"],
+        ascending=[True, False, True],
+    ).reset_index(drop=True)
 
     import plotly.graph_objects as go
-    fig = go.Figure(
-        go.Treemap(
-            ids=labels_list,
-            labels=labels_list,
-            parents=parents_list,
-            values=values_list,
-            branchvalues="total",
-            customdata=custom_data_list,
-            marker=dict(colors=tile_colors, line=dict(width=1.5, color="#0f172a")),
-            texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>기준대비 %{customdata[1]:+.2f}%p",
-            textfont=dict(size=14, color="#f8fafc", family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
-            hovertemplate=(
-                "<b>업종:</b> %{label} (%{customdata[3]})<br>"
-                "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
-                "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%p<br>"
-                "<b>종목현황:</b> %{customdata[4]}<br>"
-                f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}%<br>"
-                "<b>주요종목:</b> %{customdata[5]}<extra></extra>"
-            ),
-            tiling=dict(packing="squarify"),
-        )
+    from plotly.subplots import make_subplots
+
+    if use_bench_color:
+        zone_specs = [
+            (0, "강세 (≥ +0.5%p)", "#ef4444", 0.36),
+            (1, "중립 (-0.5 ~ +0.5%p)", "#64748b", 0.28),
+            (2, "약세 (≤ -0.5%p)", "#10b981", 0.36),
+        ]
+    else:
+        zone_specs = [
+            (0, "상승 (> 0%)", "#ef4444", 0.36),
+            (1, "보합 (0.00%)", "#64748b", 0.28),
+            (2, "하락 (< 0%)", "#10b981", 0.36),
+        ]
+    active_zones = [(z, title, col, w) for z, title, col, w in zone_specs if (df_tree["_zone"] == z).any()]
+    total_w = sum(w for _, _, _, w in active_zones) or 1.0
+    col_widths = [w / total_w for _, _, _, w in active_zones]
+
+    fig = make_subplots(
+        rows=1,
+        cols=len(active_zones),
+        column_widths=col_widths,
+        horizontal_spacing=0.015,
+        specs=[[{"type": "treemap"} for _ in active_zones]],
+        subplot_titles=[f"<b>{title}</b>" for _, title, _, _ in active_zones],
     )
+
+    for col_idx, (z_id, _z_title, _z_col, _z_w) in enumerate(active_zones, start=1):
+        sub_df = df_tree[df_tree["_zone"] == z_id].copy()
+        labels_list = sub_df["업종명(F열)"].tolist()
+        parents_list = [""] * len(labels_list)
+        values_list = sub_df["Size"].tolist()
+        tile_colors = [_row_to_hex(row) for _, row in sub_df.iterrows()]
+        custom_data_list = sub_df[
+            ["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"]
+        ].values.tolist()
+
+        fig.add_trace(
+            go.Treemap(
+                ids=labels_list,
+                labels=labels_list,
+                parents=parents_list,
+                values=values_list,
+                branchvalues="total",
+                customdata=custom_data_list,
+                marker=dict(colors=tile_colors, line=dict(width=1.5, color="#0f172a")),
+                texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>기준대비 %{customdata[1]:+.2f}%p",
+                textfont=dict(size=13, color="#f8fafc", family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
+                hovertemplate=(
+                    "<b>업종:</b> %{label} (%{customdata[3]})<br>"
+                    "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
+                    "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%p<br>"
+                    "<b>종목현황:</b> %{customdata[4]}<br>"
+                    f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}%<br>"
+                    "<b>주요종목:</b> %{customdata[5]}<extra></extra>"
+                ),
+                tiling=dict(packing="squarify"),
+            ),
+            row=1,
+            col=col_idx,
+        )
+
     fig.update_layout(
         title=dict(
-            text=f"<b>시장분석(업종별) - 전업종 비트맵 ({run_date_str})</b>",
+            text=f"<b>시장분석(업종별) - 전업종 비트맵 좌·중·우 배치 ({run_date_str})</b>",
             font=dict(size=22, color="#f8fafc"),
             x=0.02,
         ),
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
         height=max(760, min(1200, 480 + len(df_summary) * 6)),
-        margin=dict(l=16, r=16, t=56, b=16),
-        uirevision="static_bitmap",
+        margin=dict(l=16, r=16, t=72, b=16),
+        uirevision="keep_full_bitmap",
         clickmode="event",
     )
 
