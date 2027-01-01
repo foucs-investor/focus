@@ -827,9 +827,9 @@ def render() -> None:
             weighting=weighting,
         )
 
-    up_cnt = int((df_summary["당일등락률(%)"] > 0).sum()) if not df_summary.empty else 0
-    flat_cnt = int((df_summary["당일등락률(%)"] == 0).sum()) if not df_summary.empty else 0
-    down_cnt = int((df_summary["당일등락률(%)"] < 0).sum()) if not df_summary.empty else 0
+    up_cnt = int((df_summary["기준지수대비(%)"] >= 0.5).sum()) if not df_summary.empty else 0
+    flat_cnt = int(((df_summary["기준지수대비(%)"] > -0.5) & (df_summary["기준지수대비(%)"] < 0.5)).sum()) if not df_summary.empty else 0
+    down_cnt = int((df_summary["기준지수대비(%)"] <= -0.5).sum()) if not df_summary.empty else 0
 
     st.markdown(
         f"""
@@ -847,10 +847,10 @@ def render() -> None:
                 </div>
             </div>
             <div style="border-top: 1px solid #334155; padding-top: 10px; display: flex; gap: 20px; font-size: 15px; color: #e2e8f0;">
-                <span>색상 기준 (임계값 기준 삭제 · 당일 등락률 기준):</span>
-                <span style="color: #ef4444; font-weight: bold;">상승 (&gt; 0%): {up_cnt}개</span>
-                <span style="color: #94a3b8; font-weight: bold;">보합 (0%): {flat_cnt}개</span>
-                <span style="color: #10b981; font-weight: bold;">하락 (&lt; 0%): {down_cnt}개</span>
+                <span>색상 기준 (기준지수 대비):</span>
+                <span style="color: #ef4444; font-weight: bold;">강세 (&ge; +0.5%p): {up_cnt}개</span>
+                <span style="color: #94a3b8; font-weight: bold;">중립 (-0.5 ~ +0.5%p): {flat_cnt}개</span>
+                <span style="color: #10b981; font-weight: bold;">약세 (&le; -0.5%p): {down_cnt}개</span>
             </div>
         </div>
         """,
@@ -865,10 +865,10 @@ def render() -> None:
     df_tree["Size"] = np.clip(df_tree["기준지수대비(%)"].abs(), 0.0, 200.0) * 0.15 + 10.0
 
     def _row_to_hex(row) -> str:
-        d_ret = float(row["당일등락률(%)"])
-        if d_ret > 0:
+        rel_ret = float(row["기준지수대비(%)"])
+        if rel_ret >= 0.5:
             return "#ef4444"
-        if d_ret < 0:
+        if rel_ret <= -0.5:
             return "#10b981"
         return "#64748b"
 
