@@ -235,68 +235,99 @@ def _fetch_ohlcv(code: str, market: str, days: int = 420) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _fetch_investor_flow_12009(code: str, pages: int = 3) -> tuple[pd.DataFrame, str]:
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_investor_flow_pykrx(
+    code: str,
+    start_date_str: str,
+    end_date_str: str,
+    on_mode: str = "순매수",
+) -> tuple[pd.DataFrame, pd.DataFrame, str]:
     """
-    [12009] 투자자별 거래실적(개별종목) 기반 외국인/기관 매매동향 조회
-    우선순위:
-    1) Kiwoom REST API / 로컬 [12009] 브리지(환경변수 KIWOOM_12009_URL 또는 KIWOOM_APP_KEY/SECRET 설정 시)
-    2) KRX 투자자별 거래실적(종목별) Open API / 데이터 조회
-    3) 네이버 금융 투자자별 매매동향(frgn.naver) 폴백
+    pykrx 기반 외국인/기관 매매동향 조회:
+    1. [기간합계] 투자자별 거래대금 (get_market_trading_value_by_investor)
+    2. [일별추이] 일자별 투자자 거래대금 추이 (get_market_trading_value_by_date, detail=True)
+    - pykrx 조회 실패 시 [12009] 브리지 또는 네이버 금융 frgn.naver 폴백
     """
     import os
 
     clean_code = (code or "").strip().zfill(6)
-    rows: list[dict] = []
+    start_ymd = re.sub(r"[^0-9]", "", str(start_date_str))[:8]
+    end_ymd = re.sub(r"[^0-9]", "", str(end_date_str))[:8]
 
-    def _to_int(val) -> int:
-        if val is None or (isinstance(val, float) and np.isnan(val)):
-            return 0
-        s = re.sub(r"[^0-9\-]", "", str(val))
-        return int(s) if s not in ("", "-") else 0
+    df_total = pd.DataFrame()
+    df_daily = pd.DataFrame()
 
-    # 1) [12009] Kiwoom REST API / 브리지 연동 (설정된 경우)
+    try:
+        from pykrx import stock as pykrx_stock
+
+        df_total = pykrx_stock.get_market_trading_value_by_investor(start_ymd, end_ymd, clean_code)
+        df_daily = pykrx_stock.get_market_trading_value_by_date(
+            start_ymd, end_ymd, clean_code, on=on_mode, detail=True
+        )
+        if isinstance(df_daily, pd.DataFrame) and not df_daily.empty:
+            df_daily = df_daily.copy()
+            df_daily.index = pd.to_datetime(df_daily.index)
+            df_daily = df_daily.loc[~df_daily.index.duplicated(keep="last")].sort_index()
+
+            # 4대 체크리스트 및 1단계 요약 호환 컬럼 매핑 (기관합계 / 외국인합계)
+            inst_cols = [
+                c for c in ["기관합계", "금융투자", "보험", "투신", "사모", "은행", "기타금융", "연기금등"]
+                if c in df_daily.columns
+            ]
+            if "기관합계" in df_daily.columns:
+                df_daily["Inst_Net"] = pd.to_numeric(df_daily["기관합계"], errors="coerce").fillna(0.0)
+            elif inst_cols:
+                df_daily["Inst_Net"] = df_daily[inst_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0).sum(axis=1)
+            else:
+                df_daily["Inst_Net"] = 0.0
+
+            frgn_cols = [c for c in ["외국인합계", "기타외국인"] if c in df_daily.columns]
+            if "외국인합계" in df_daily.columns:
+                df_daily["Frgn_Net"] = pd.to_numeric(df_daily["외국인합계"], errors="coerce").fillna(0.0)
+            elif frgn_cols:
+                df_daily["Frgn_Net"] = df_daily[frgn_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0).sum(axis=1)
+            else:
+                df_daily["Frgn_Net"] = 0.0
+
+            df_daily["Frgn_Ratio"] = "-"
+            return df_total, df_daily, f"pykrx 투자자별 거래대금 (on={on_mode}, detail=True)"
+    except Exception:
+        pass
+
+    # 폴백 1: [12009] 브리지 URL
     bridge_url = (os.getenv("KIWOOM_12009_URL") or "").strip()
     if bridge_url:
         try:
             resp = requests.get(
                 bridge_url,
-                params={"screen": "12009", "stk_cd": clean_code, "code": clean_code},
+                params={"screen": "12009", "stk_cd": clean_code, "start": start_ymd, "end": end_ymd},
                 timeout=5,
             )
             resp.raise_for_status()
             payload = resp.json()
             records = payload.get("data") if isinstance(payload, dict) else payload
-            if isinstance(records, list) and records:
-                for rec in records:
-                    dt_raw = str(rec.get("dt") or rec.get("date") or rec.get("날짜") or "").strip()
-                    dt_norm = re.sub(r"[^0-9]", "", dt_raw)
-                    if len(dt_norm) != 8:
-                        continue
-                    rows.append(
-                        {
-                            "Date": pd.to_datetime(dt_norm, format="%Y%m%d"),
-                            "Inst_Net": _to_int(rec.get("orgn_netprps") or rec.get("inst_net") or rec.get("기관")),
-                            "Frgn_Net": _to_int(rec.get("frgnr_netprps") or rec.get("frgn_net") or rec.get("외국인")),
-                            "Frgn_Ratio": str(rec.get("frgnr_posesn_rt") or rec.get("외국인보유율") or "-"),
-                        }
-                    )
-                if rows:
-                    out = pd.DataFrame(rows).drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
-                    return out, "Kiwoom [12009] 투자자별 거래실적(API/브리지)"
-        except Exception:
             rows = []
+            if isinstance(records, list):
+                for rec in records:
+                    dt_norm = re.sub(r"[^0-9]", "", str(rec.get("dt") or rec.get("date") or ""))
+                    if len(dt_norm) == 8:
+                        rows.append({
+                            "Date": pd.to_datetime(dt_norm, format="%Y%m%d"),
+                            "기관합계": float(rec.get("orgn_netprps") or 0),
+                            "외국인합계": float(rec.get("frgnr_netprps") or 0),
+                            "Inst_Net": float(rec.get("orgn_netprps") or 0),
+                            "Frgn_Net": float(rec.get("frgnr_netprps") or 0),
+                            "Frgn_Ratio": str(rec.get("frgnr_posesn_rt") or "-"),
+                        })
+            if rows:
+                fb_daily = pd.DataFrame(rows).drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
+                return pd.DataFrame(), fb_daily, "Kiwoom [12009] 브리지 폴백"
+        except Exception:
+            pass
 
-    # 2) KRX 투자자별 거래실적(개별종목) 조회 시도
-    end_dt = datetime.now(KST).strftime("%Y%m%d")
-    start_dt = (datetime.now(KST) - timedelta(days=75)).strftime("%Y%m%d")
-    try:
-        krx_url = "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
-        _ = (krx_url, start_dt, end_dt)
-    except Exception:
-        pass
-
-    # 3) 네이버 금융 투자자별 매매동향(frgn.naver) 폴백
-    for p in range(1, pages + 1):
+    # 폴백 2: 네이버 금융 frgn.naver
+    rows = []
+    for p in range(1, 4):
         try:
             url = f"https://finance.naver.com/item/frgn.naver?code={clean_code}&page={p}"
             resp = requests.get(url, headers=HEADERS, timeout=5)
@@ -310,26 +341,64 @@ def _fetch_investor_flow_12009(code: str, pages: int = 3) -> tuple[pd.DataFrame,
                     break
             if target_tbl is None:
                 continue
-            target_tbl = target_tbl.dropna(how="all")
-            for _, r in target_tbl.iterrows():
+            for _, r in target_tbl.dropna(how="all").iterrows():
                 dt_raw = str(r.iloc[0]).strip()
                 if not re.match(r"^\d{4}\.\d{2}\.\d{2}$", dt_raw):
                     continue
-                rows.append(
-                    {
-                        "Date": pd.to_datetime(dt_raw, format="%Y.%m.%d"),
-                        "Inst_Net": _to_int(r.iloc[5]) if len(r) > 5 else 0,
-                        "Frgn_Net": _to_int(r.iloc[6]) if len(r) > 6 else 0,
-                        "Frgn_Ratio": str(r.iloc[8]).strip() if len(r) > 8 else "-",
-                    }
-                )
+                def _to_num(v):
+                    s = re.sub(r"[^0-9\-]", "", str(v))
+                    return float(s) if s not in ("", "-") else 0.0
+                inst_v = _to_num(r.iloc[5]) if len(r) > 5 else 0.0
+                frgn_v = _to_num(r.iloc[6]) if len(r) > 6 else 0.0
+                rows.append({
+                    "Date": pd.to_datetime(dt_raw, format="%Y.%m.%d"),
+                    "기관합계": inst_v,
+                    "외국인합계": frgn_v,
+                    "Inst_Net": inst_v,
+                    "Frgn_Net": frgn_v,
+                    "Frgn_Ratio": str(r.iloc[8]).strip() if len(r) > 8 else "-",
+                })
         except Exception:
             continue
+    if rows:
+        fb_daily = pd.DataFrame(rows).drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
+        return pd.DataFrame(), fb_daily, "폴백: 네이버 금융 투자자별 매매동향(frgn.naver)"
 
-    if not rows:
-        return pd.DataFrame(), "[12009] 투자자별 거래실적(데이터 없음)"
-    out = pd.DataFrame(rows).drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
-    return out, "[12009] 기준 폴백: 네이버 투자자별 매매동향(frgn.naver)"
+    return pd.DataFrame(), pd.DataFrame(), "투자자별 매매동향(데이터 없음)"
+
+
+def _build_investor_excel_bytes(
+    code: str,
+    name: str,
+    start_ymd: str,
+    end_ymd: str,
+    df_total_val: pd.DataFrame,
+    df_daily_val: pd.DataFrame,
+    df_daily_buy: pd.DataFrame,
+) -> bytes:
+    """pykrx 기간합계 및 일별추이 엑셀(xlsx) 바이트 생성"""
+    from io import BytesIO
+
+    buf = BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        if isinstance(df_total_val, pd.DataFrame) and not df_total_val.empty:
+            df_total_val.to_excel(writer, sheet_name="기간합계_거래대금")
+        else:
+            pd.DataFrame({"안내": [f"{name}({code}) 기간합계 데이터 없음"]}).to_excel(writer, sheet_name="기간합계_거래대금", index=False)
+
+        if isinstance(df_daily_val, pd.DataFrame) and not df_daily_val.empty:
+            d_export = df_daily_val.drop(columns=["Inst_Net", "Frgn_Net", "Frgn_Ratio"], errors="ignore").copy()
+            d_export.index = pd.to_datetime(d_export.index).strftime("%Y-%m-%d")
+            d_export.to_excel(writer, sheet_name="일별추이_순매수")
+        else:
+            pd.DataFrame({"안내": [f"{name}({code}) 일별추이 데이터 없음"]}).to_excel(writer, sheet_name="일별추이_순매수", index=False)
+
+        if isinstance(df_daily_buy, pd.DataFrame) and not df_daily_buy.empty:
+            b_export = df_daily_buy.drop(columns=["Inst_Net", "Frgn_Net", "Frgn_Ratio"], errors="ignore").copy()
+            b_export.index = pd.to_datetime(b_export.index).strftime("%Y-%m-%d")
+            b_export.to_excel(writer, sheet_name="일별추이_매수")
+    buf.seek(0)
+    return buf.getvalue()
 
 
 def _fetch_index_ohlcv(market: str, days: int = 420) -> pd.Series:
@@ -539,19 +608,19 @@ def _evaluate_priced_in_checklist(
     if frgn_sum > 0 and inst_sum > 0:
         c3_status = "진행 중 우세 (쌍끌이)"
         c3_detail = (
-            f"변곡점 전후 외국인({frgn_sum:+,}주)·기관({inst_sum:+,}주) 동시 순매수, 거래량 {vol_ratio:.2f}배. "
+            f"변곡점 전후 외국인({frgn_sum:+,.0f}원)·기관({inst_sum:+,.0f}원) 동시 순매수, 거래량 {vol_ratio:.2f}배. "
             "단순 테마가 아닌 펀더멘털 매집 신호가 강합니다."
         )
     elif frgn_sum > 0 or inst_sum > 0:
         c3_status = "진행 중/중립"
         c3_detail = (
-            f"외국인({frgn_sum:+,}주) 또는 기관({inst_sum:+,}주) 중 한 주체 유입, 거래량 {vol_ratio:.2f}배. "
+            f"외국인({frgn_sum:+,.0f}원) 또는 기관({inst_sum:+,.0f}원) 중 한 주체 유입, 거래량 {vol_ratio:.2f}배. "
             "고점 대량 거래 후 정체(분산) 여부를 추가 확인하세요."
         )
     else:
         c3_status = "선반영/분산 주의"
         c3_detail = (
-            f"기준일 거래량 {vol_ratio:.2f}배, 최근 외국인({frgn_sum:+,}주)·기관({inst_sum:+,}주) 수급이 약하거나 이탈 중입니다."
+            f"기준일 거래량 {vol_ratio:.2f}배, 최근 외국인({frgn_sum:+,.0f}원)·기관({inst_sum:+,.0f}원) 수급이 약하거나 이탈 중입니다."
         )
 
     # 4. 증권가·대중 온도차 (내러티브 확산)
@@ -657,7 +726,21 @@ def render() -> None:
         )
 
         target_ts, is_auto = _select_target_date(df, selected_date)
-        flow_df, flow_source_label = _fetch_investor_flow_12009(code, pages=3)
+        pykrx_start_ymd = (target_ts - pd.Timedelta(days=25)).strftime("%Y%m%d")
+        pykrx_end_ymd = min(datetime.now(KST).date(), (target_ts + pd.Timedelta(days=15)).date()).strftime("%Y%m%d")
+        if pykrx_end_ymd < pykrx_start_ymd:
+            pykrx_end_ymd = datetime.now(KST).strftime("%Y%m%d")
+        df_total_val, flow_df, flow_source_label = _fetch_investor_flow_pykrx(
+            code, pykrx_start_ymd, pykrx_end_ymd, on_mode="순매수"
+        )
+        df_daily_buy = pd.DataFrame()
+        try:
+            from pykrx import stock as pykrx_stock
+            df_daily_buy = pykrx_stock.get_market_trading_value_by_date(
+                pykrx_start_ymd, pykrx_end_ymd, code, on="매수", detail=True
+            )
+        except Exception:
+            df_daily_buy = pd.DataFrame()
         idx_series = _fetch_index_ohlcv(market)
 
     target_date_str = target_ts.strftime("%Y-%m-%d")
@@ -717,11 +800,31 @@ def render() -> None:
                 if (f_sum > 0 and i_sum > 0)
                 else ("외국인 또는 기관 **단독 순매수**" if (f_sum > 0 or i_sum > 0) else "메이저 수급 미흡/이탈 주의 (개인 테마성 여부 점검 필요)")
             )
-            st.markdown(f"- **주체 확인 (기준일 전후)**: 외국인 **{f_sum:+,}주**, 기관 **{i_sum:+,}주** → {who_msg}")
-            show_flow = win_flow.copy().sort_index(ascending=False)
-            show_flow.index = show_flow.index.strftime("%Y-%m-%d")
-            show_flow.columns = ["기관 순매수(주)", "외국인 순매수(주)", "외국인 보유율"]
+            st.markdown(f"- **주체 확인 (기준일 전후)**: 외국인 **{f_sum:+,.0f}원**, 기관 **{i_sum:+,.0f}원** → {who_msg}")
+            show_flow = win_flow.drop(columns=["Inst_Net", "Frgn_Net", "Frgn_Ratio"], errors="ignore").copy().sort_index(ascending=False)
+            show_flow.index = pd.to_datetime(show_flow.index).strftime("%Y-%m-%d")
             st.dataframe(show_flow, use_container_width=True)
+
+            if isinstance(df_total_val, pd.DataFrame) and not df_total_val.empty:
+                st.markdown(f"**[기간합계] 투자자별 거래대금 ({pykrx_start_ymd} ~ {pykrx_end_ymd})**")
+                st.dataframe(df_total_val, use_container_width=True)
+
+            excel_bytes = _build_investor_excel_bytes(
+                code=code,
+                name=name,
+                start_ymd=pykrx_start_ymd,
+                end_ymd=pykrx_end_ymd,
+                df_total_val=df_total_val,
+                df_daily_val=flow_df,
+                df_daily_buy=df_daily_buy,
+            )
+            st.download_button(
+                label=f"📥 투자자별거래실적_{code}.xlsx 다운로드",
+                data=excel_bytes,
+                file_name=f"투자자별거래실적_{code}_{pykrx_start_ymd}_{pykrx_end_ymd}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"download_investor_excel_{code}_{target_date_str}",
+            )
         else:
             st.info(f"[{flow_source_label}] 자동 조회에 실패했습니다. 아래 출처 링크에서 직접 확인하세요.")
         st.markdown(
