@@ -735,7 +735,7 @@ def _extract_clicked_sector(selection_event: Any, fallback_sector: str) -> str:
         if pts and isinstance(pts, list):
             for pt in pts:
                 lbl = pt.get("label") if isinstance(pt, dict) else getattr(pt, "label", None)
-                if lbl and not str(lbl).startswith("기준지수"):
+                if lbl and not str(lbl).startswith("기준지수") and not str(lbl).startswith("전업종 당일"):
                     return str(lbl)
     except Exception:
         pass
@@ -872,6 +872,8 @@ def render() -> None:
         maxdepth=2,
         custom_data=["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"],
     )
+    # 클릭 시 해당 업종 타일만 크게 확대(drilldown)되지 않도록 루트 레벨 고정
+    fig.update_traces(level=f"전업종 당일({run_date_str}) 비트맵", maxdepth=2)
     def _row_to_hex(row) -> str:
         d_ret = float(row["당일등락률(%)"])
         if d_ret > 0:
@@ -909,17 +911,24 @@ def render() -> None:
         margin=dict(l=16, r=16, t=56, b=16),
     )
 
+    # 비트맵 클릭 시 차트 영역이 해당 타일로 확대되지 않도록 고정 키 + config 설정
+    treemap_config = {
+        "displayModeBar": False,
+        "doubleClick": False,
+        "scrollZoom": False,
+    }
     try:
         event = st.plotly_chart(
             fig,
             use_container_width=True,
             key="industry_bitmap_treemap",
+            config=treemap_config,
             on_select="rerun",
             selection_mode=("points",),
         )
     except TypeError:
         event = None
-        st.plotly_chart(fig, use_container_width=True, key="industry_bitmap_treemap")
+        st.plotly_chart(fig, use_container_width=True, key="industry_bitmap_treemap", config=treemap_config)
 
     sector_list = df_summary["업종명(F열)"].tolist()
     default_sector = st.session_state.get("selected_industry_sector", sector_list[0])
