@@ -923,40 +923,56 @@ def render() -> None:
         "doubleClick": False,
         "scrollZoom": False,
     }
-    prev_sector = st.session_state.get("selected_industry_sector", labels_list[0] if labels_list else "")
-    chart_key = f"industry_bitmap_treemap_{prev_sector}"
+    sector_list = df_summary["업종명(F열)"].tolist()
+    if "selected_industry_sector" not in st.session_state or st.session_state["selected_industry_sector"] not in sector_list:
+        st.session_state["selected_industry_sector"] = sector_list[0]
+
+    # Plotly treemap 클릭 시 내부 drilldown(확대)을 막기 위해 매 렌더마다 동일 루트 뷰를 유지하되
+    # 고정 key로 selection 이벤트를 안정적으로 수신
+    fig.update_layout(uirevision="keep_full_bitmap")
     try:
         event = st.plotly_chart(
             fig,
             use_container_width=True,
-            key=chart_key,
+            key="industry_bitmap_treemap",
             config=treemap_config,
             on_select="rerun",
             selection_mode=("points",),
         )
     except TypeError:
         event = None
-        st.plotly_chart(fig, use_container_width=True, key=chart_key, config=treemap_config)
+        st.plotly_chart(fig, use_container_width=True, key="industry_bitmap_treemap", config=treemap_config)
 
-    sector_list = df_summary["업종명(F열)"].tolist()
-    default_sector = st.session_state.get("selected_industry_sector", sector_list[0])
-    if default_sector not in sector_list:
-        default_sector = sector_list[0]
-    clicked_sector = _extract_clicked_sector(event, default_sector)
-    if clicked_sector in sector_list:
-        st.session_state["selected_industry_sector"] = clicked_sector
-    else:
-        clicked_sector = default_sector
+    # 이벤트에서 실제 선택된 포인트 목록 추출
+    pts = None
+    if isinstance(event, dict):
+        pts = event.get("selection", {}).get("points")
+    elif event is not None:
+        sel = getattr(event, "selection", None)
+        pts = getattr(sel, "points", None) if sel is not None else None
+
+    pts_sig = json.dumps(pts, ensure_ascii=False, sort_keys=True, default=str) if pts else ""
+    prev_pts_sig = st.session_state.get("_last_bitmap_pts_sig", "")
+
+    clicked_sector = st.session_state["selected_industry_sector"]
+    if pts and pts_sig != prev_pts_sig:
+        candidate = _extract_clicked_sector(event, clicked_sector)
+        if candidate in sector_list:
+            clicked_sector = candidate
+            st.session_state["selected_industry_sector"] = clicked_sector
+            st.session_state["industry_detail_selector"] = clicked_sector
+        st.session_state["_last_bitmap_pts_sig"] = pts_sig
 
     st.markdown("---")
     col_sel_l, col_sel_r = st.columns([5, 5])
     with col_sel_l:
         st.markdown(f"### 🔍 선택 업종 `{clicked_sector}` — {months}개월 상세 자료")
     with col_sel_r:
+        if "industry_detail_selector" not in st.session_state or st.session_state["industry_detail_selector"] not in sector_list:
+            st.session_state["industry_detail_selector"] = clicked_sector
         picked_sector = st.selectbox(
             "업종 직접 선택(비트맵 클릭과 동기화)",
             options=sector_list,
-            index=sector_list.index(clicked_sector),
             key="industry_detail_selector",
         )
         if picked_sector != clicked_sector:
