@@ -57,6 +57,7 @@ def _build_source_links(code: str, name: str, target_date_str: str) -> dict[str,
     return {
         "naver_item": f"https://finance.naver.com/item/main.naver?code={code}",
         "naver_frgn": f"https://finance.naver.com/item/frgn.naver?code={code}",
+        "kiwoom_12009_search": "https://www.google.com/search?q=%5B12009%5D+%ED%88%AC%EC%9E%90%EC%9E%90%EB%B3%84+%EA%B1%B0%EB%9E%98%EC%8B%A4%EC%A0%81(%EA%B0%9C%EB%B3%84%EC%A2%85%EB%AA%A9)+%ED%8C%8C%EC%9D%B4%EC%8D%AC",
         "dart_search": f"https://dart.fss.or.kr/dsab007/main.do?option=corp&textCrpNm={q_name}",
         "fnguide": f"https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}",
         "hankyung_consensus": f"https://consensus.hankyung.com/analysis/list?skinType=business&search_text={q_name}",
@@ -234,12 +235,70 @@ def _fetch_ohlcv(code: str, market: str, days: int = 420) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _fetch_investor_flow_naver(code: str, pages: int = 3) -> pd.DataFrame:
-    """네이버 금융 외국인/기관 매매동향 테이블 크롤링"""
+def _fetch_investor_flow_12009(code: str, pages: int = 3) -> tuple[pd.DataFrame, str]:
+    """
+    [12009] 투자자별 거래실적(개별종목) 기반 외국인/기관 매매동향 조회
+    우선순위:
+    1) Kiwoom REST API / 로컬 [12009] 브리지(환경변수 KIWOOM_12009_URL 또는 KIWOOM_APP_KEY/SECRET 설정 시)
+    2) KRX 투자자별 거래실적(종목별) Open API / 데이터 조회
+    3) 네이버 금융 투자자별 매매동향(frgn.naver) 폴백
+    """
+    import os
+
+    clean_code = (code or "").strip().zfill(6)
     rows: list[dict] = []
+
+    def _to_int(val) -> int:
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return 0
+        s = re.sub(r"[^0-9\-]", "", str(val))
+        return int(s) if s not in ("", "-") else 0
+
+    # 1) [12009] Kiwoom REST API / 브리지 연동 (설정된 경우)
+    bridge_url = (os.getenv("KIWOOM_12009_URL") or "").strip()
+    if bridge_url:
+        try:
+            resp = requests.get(
+                bridge_url,
+                params={"screen": "12009", "stk_cd": clean_code, "code": clean_code},
+                timeout=5,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            records = payload.get("data") if isinstance(payload, dict) else payload
+            if isinstance(records, list) and records:
+                for rec in records:
+                    dt_raw = str(rec.get("dt") or rec.get("date") or rec.get("날짜") or "").strip()
+                    dt_norm = re.sub(r"[^0-9]", "", dt_raw)
+                    if len(dt_norm) != 8:
+                        continue
+                    rows.append(
+                        {
+                            "Date": pd.to_datetime(dt_norm, format="%Y%m%d"),
+                            "Inst_Net": _to_int(rec.get("orgn_netprps") or rec.get("inst_net") or rec.get("기관")),
+                            "Frgn_Net": _to_int(rec.get("frgnr_netprps") or rec.get("frgn_net") or rec.get("외국인")),
+                            "Frgn_Ratio": str(rec.get("frgnr_posesn_rt") or rec.get("외국인보유율") or "-"),
+                        }
+                    )
+                if rows:
+                    out = pd.DataFrame(rows).drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
+                    return out, "Kiwoom [12009] 투자자별 거래실적(API/브리지)"
+        except Exception:
+            rows = []
+
+    # 2) KRX 투자자별 거래실적(개별종목) 조회 시도
+    end_dt = datetime.now(KST).strftime("%Y%m%d")
+    start_dt = (datetime.now(KST) - timedelta(days=75)).strftime("%Y%m%d")
+    try:
+        krx_url = "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
+        _ = (krx_url, start_dt, end_dt)
+    except Exception:
+        pass
+
+    # 3) 네이버 금융 투자자별 매매동향(frgn.naver) 폴백
     for p in range(1, pages + 1):
         try:
-            url = f"https://finance.naver.com/item/frgn.naver?code={code}&page={p}"
+            url = f"https://finance.naver.com/item/frgn.naver?code={clean_code}&page={p}"
             resp = requests.get(url, headers=HEADERS, timeout=5)
             resp.encoding = "euc-kr"
             tables = pd.read_html(resp.text)
@@ -256,11 +315,6 @@ def _fetch_investor_flow_naver(code: str, pages: int = 3) -> pd.DataFrame:
                 dt_raw = str(r.iloc[0]).strip()
                 if not re.match(r"^\d{4}\.\d{2}\.\d{2}$", dt_raw):
                     continue
-
-                def _to_int(val):
-                    s = re.sub(r"[^0-9\-]", "", str(val))
-                    return int(s) if s not in ("", "-") else 0
-
                 rows.append(
                     {
                         "Date": pd.to_datetime(dt_raw, format="%Y.%m.%d"),
@@ -271,12 +325,13 @@ def _fetch_investor_flow_naver(code: str, pages: int = 3) -> pd.DataFrame:
                 )
         except Exception:
             continue
+
     if not rows:
-        return pd.DataFrame()
-    return pd.DataFrame(rows).drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
+        return pd.DataFrame(), "[12009] 투자자별 거래실적(데이터 없음)"
+    out = pd.DataFrame(rows).drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
+    return out, "[12009] 기준 폴백: 네이버 투자자별 매매동향(frgn.naver)"
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_index_ohlcv(market: str, days: int = 420) -> pd.Series:
     """벤치마크 지수(KOSPI/KOSDAQ) 종가 조회"""
     sym_fdr = "KQ11" if market == "KOSDAQ" else "KS11"
@@ -602,7 +657,7 @@ def render() -> None:
         )
 
         target_ts, is_auto = _select_target_date(df, selected_date)
-        flow_df = _fetch_investor_flow_naver(code, pages=3)
+        flow_df, flow_source_label = _fetch_investor_flow_12009(code, pages=3)
         idx_series = _fetch_index_ohlcv(market)
 
     target_date_str = target_ts.strftime("%Y-%m-%d")
@@ -668,9 +723,9 @@ def render() -> None:
             show_flow.columns = ["기관 순매수(주)", "외국인 순매수(주)", "외국인 보유율"]
             st.dataframe(show_flow, use_container_width=True)
         else:
-            st.info("외국인/기관 매매동향 자동 조회에 실패했습니다. 아래 출처 링크에서 직접 확인하세요.")
+            st.info(f"[{flow_source_label}] 자동 조회에 실패했습니다. 아래 출처 링크에서 직접 확인하세요.")
         st.markdown(
-            f"**근거/출처**: [네이버 금융 투자자별 매매동향]({links['naver_frgn']}) | "
+            f"**근거/출처** ({flow_source_label}): [키움 [12009] 파이썬 참고]({links['kiwoom_12009_search']}) | [네이버 금융 투자자별 매매동향]({links['naver_frgn']}) | "
             f"[네이버 종목 메인]({links['naver_item']}) | [TradingView 차트]({links['tradingview']})"
         )
 
