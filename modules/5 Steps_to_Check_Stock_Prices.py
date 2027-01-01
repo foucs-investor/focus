@@ -1,0 +1,752 @@
+# modules/5 Steps_to_Check_Stock_Prices.py
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+import re
+from urllib.parse import quote
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import requests
+import streamlit as st
+import yfinance as yf
+
+# 사이드바 라디오 버튼에 표시될 메뉴명
+MENU_NAME = "주가 확인 5단계"
+
+KST = ZoneInfo("Asia/Seoul")
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://finance.naver.com/",
+}
+
+FALLBACK_KR_STOCKS: list[dict[str, str]] = [
+    {"Code": "290550", "Name": "디케이티", "Market": "KOSDAQ"},
+    {"Code": "005930", "Name": "삼성전자", "Market": "KOSPI"},
+    {"Code": "000660", "Name": "SK하이닉스", "Market": "KOSPI"},
+    {"Code": "373220", "Name": "LG에너지솔루션", "Market": "KOSPI"},
+    {"Code": "207940", "Name": "삼성바이오로직스", "Market": "KOSPI"},
+    {"Code": "005380", "Name": "현대차", "Market": "KOSPI"},
+    {"Code": "000270", "Name": "기아", "Market": "KOSPI"},
+    {"Code": "068270", "Name": "셀트리온", "Market": "KOSPI"},
+    {"Code": "035420", "Name": "NAVER", "Market": "KOSPI"},
+    {"Code": "035720", "Name": "카카오", "Market": "KOSPI"},
+    {"Code": "042700", "Name": "한미반도체", "Market": "KOSPI"},
+    {"Code": "007660", "Name": "이수페타시스", "Market": "KOSPI"},
+    {"Code": "222800", "Name": "심텍", "Market": "KOSDAQ"},
+    {"Code": "353200", "Name": "대덕전자", "Market": "KOSPI"},
+    {"Code": "267260", "Name": "HD현대일렉트릭", "Market": "KOSPI"},
+    {"Code": "012450", "Name": "한화에어로스페이스", "Market": "KOSPI"},
+    {"Code": "196170", "Name": "알테오젠", "Market": "KOSDAQ"},
+    {"Code": "277810", "Name": "레인보우로보틱스", "Market": "KOSDAQ"},
+]
+
+
+def _build_source_links(code: str, name: str, target_date_str: str) -> dict[str, str]:
+    """기업 분석 근거/출처로 바로 이동할 수 있는 공식/포털 링크 모음"""
+    q_name = quote(name)
+    q_date = quote(f"{name} {target_date_str}")
+    q_report = quote(f"{name} 리포트 목표주가")
+    q_peer = quote(f"{name} 동종업계 경쟁사")
+    return {
+        "naver_item": f"https://finance.naver.com/item/main.naver?code={code}",
+        "naver_frgn": f"https://finance.naver.com/item/frgn.naver?code={code}",
+        "dart_search": f"https://dart.fss.or.kr/dsab007/main.do?option=corp&textCrpNm={q_name}",
+        "fnguide": f"https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={code}",
+        "hankyung_consensus": f"https://consensus.hankyung.com/analysis/list?skinType=business&search_text={q_name}",
+        "naver_news_date": f"https://search.naver.com/search.naver?where=news&query={q_date}&sort=1",
+        "naver_news_report": f"https://search.naver.com/search.naver?where=news&query={q_report}&sort=1",
+        "google_news": f"https://www.google.com/search?q={q_name}+주가+급등+원인&tbm=nws",
+        "naver_blog": f"https://search.naver.com/search.naver?where=blog&query={q_name}",
+        "peer_search": f"https://search.naver.com/search.naver?where=news&query={q_peer}&sort=1",
+        "tradingview": f"https://kr.tradingview.com/chart/?symbol=KRX%3A{code}",
+    }
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _load_krx_listing() -> pd.DataFrame:
+    """KRX 전체 상장종목 마스터 로드 (실패 시 폴백 사용)"""
+    try:
+        import FinanceDataReader as fdr
+
+        df = fdr.StockListing("KRX")
+        if isinstance(df, pd.DataFrame) and not df.empty:
+            cols = {c.lower(): c for c in df.columns}
+            code_col = cols.get("code") or cols.get("symbol")
+            name_col = cols.get("name")
+            mkt_col = cols.get("market")
+            if code_col and name_col:
+                out = pd.DataFrame(
+                    {
+                        "Code": df[code_col].astype(str).str.strip().str.zfill(6),
+                        "Name": df[name_col].astype(str).str.strip(),
+                        "Market": df[mkt_col].astype(str).str.strip() if mkt_col else "KRX",
+                    }
+                )
+                out = out[out["Code"].str.len() == 6].drop_duplicates(subset=["Code"])
+                return out.reset_index(drop=True)
+    except Exception:
+        pass
+    return pd.DataFrame(FALLBACK_KR_STOCKS)
+
+
+def _normalize_market(raw: str) -> str:
+    m = (raw or "").strip().upper()
+    if "KOSDAQ" in m or m == "KQ":
+        return "KOSDAQ"
+    if "KOSPI" in m or m in {"KS", "STK"}:
+        return "KOSPI"
+    return raw.strip() if raw else "KRX"
+
+
+def _search_naver_stock_code(query: str) -> tuple[str, str, str] | None:
+    q = (query or "").strip()
+    if not q:
+        return None
+    try:
+        resp = requests.get(
+            "https://ac.stock.naver.com/ac",
+            params={"q": q, "target": "stock"},
+            headers=HEADERS,
+            timeout=4,
+        )
+        resp.raise_for_status()
+        items = resp.json().get("items") or []
+        for it in items:
+            code = str(it.get("code", "")).strip().upper()
+            name = str(it.get("name", "")).strip()
+            mkt = str(it.get("typeCode", "") or it.get("market", "")).strip()
+            if len(code) == 6 and code.isalnum() and name:
+                return code, name, _normalize_market(mkt)
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_company(query: str, listing_df: pd.DataFrame) -> tuple[str, str, str] | None:
+    q = (query or "").strip()
+    if not q:
+        return None
+    if not listing_df.empty:
+        exact_name = listing_df[listing_df["Name"] == q]
+        if not exact_name.empty:
+            r = exact_name.iloc[0]
+            return str(r["Code"]), str(r["Name"]), _normalize_market(str(r["Market"]))
+        exact_code = listing_df[listing_df["Code"] == q.zfill(6)]
+        if not exact_code.empty:
+            r = exact_code.iloc[0]
+            return str(r["Code"]), str(r["Name"]), _normalize_market(str(r["Market"]))
+        q_comp = re.sub(r"\s+", "", q).lower()
+        comp_match = listing_df[
+            listing_df["Name"].astype(str).apply(lambda x: re.sub(r"\s+", "", x).lower()) == q_comp
+        ]
+        if not comp_match.empty:
+            r = comp_match.iloc[0]
+            return str(r["Code"]), str(r["Name"]), _normalize_market(str(r["Market"]))
+        partial = listing_df[listing_df["Name"].str.contains(q, case=False, na=False, regex=False)]
+        if not partial.empty:
+            r = partial.iloc[0]
+            return str(r["Code"]), str(r["Name"]), _normalize_market(str(r["Market"]))
+
+    naver_res = _search_naver_stock_code(q)
+    if naver_res:
+        return naver_res
+
+    cleaned = q.split(".")[0].strip().upper()
+    if len(cleaned) == 6 and cleaned.isalnum():
+        return cleaned, q, "KRX"
+    return None
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_ohlcv(code: str, market: str, days: int = 420) -> pd.DataFrame:
+    """최근 일봉 OHLCV 데이터 조회 (FinanceDataReader 우선, yfinance 폴백)"""
+    start_dt = (datetime.now(KST) - timedelta(days=days)).strftime("%Y-%m-%d")
+    df = pd.DataFrame()
+    try:
+        import FinanceDataReader as fdr
+
+        fdr_df = fdr.DataReader(code, start_dt)
+        if isinstance(fdr_df, pd.DataFrame) and not fdr_df.empty and "Close" in fdr_df.columns:
+            df = fdr_df.copy()
+    except Exception:
+        pass
+
+    if df.empty:
+        suffixes = [".KQ", ".KS"] if market == "KOSDAQ" else [".KS", ".KQ"]
+        for sfx in suffixes:
+            try:
+                yf_df = yf.download(f"{code}{sfx}", period="18mo", auto_adjust=True, progress=False)
+                if isinstance(yf_df, pd.DataFrame) and not yf_df.empty:
+                    if isinstance(yf_df.columns, pd.MultiIndex):
+                        yf_df.columns = yf_df.columns.get_level_values(0)
+                    if "Close" in yf_df.columns:
+                        df = yf_df.copy()
+                        break
+            except Exception:
+                continue
+
+    if df.empty or "Close" not in df.columns:
+        return pd.DataFrame()
+
+    df.index = pd.to_datetime(df.index)
+    df = df.loc[~df.index.duplicated(keep="last")].sort_index()
+    for col in ("Open", "High", "Low", "Close", "Volume"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        else:
+            df[col] = df["Close"] if col != "Volume" else 0.0
+    df = df.dropna(subset=["Close"]).copy()
+    df["Prev_Close"] = df["Close"].shift(1)
+    df["Chg_Abs"] = df["Close"] - df["Prev_Close"]
+    df["Chg_Pct"] = (df["Close"] / df["Prev_Close"] - 1.0) * 100.0
+    df["Vol_MA20"] = df["Volume"].shift(1).rolling(20, min_periods=5).mean()
+    df["Vol_Ratio"] = np.where(df["Vol_MA20"] > 0, df["Volume"] / df["Vol_MA20"], np.nan)
+
+    # ATR(14) 및 일간 변동폭 대비 ATR 배수 계산
+    tr1 = df["High"] - df["Low"]
+    tr2 = (df["High"] - df["Prev_Close"]).abs()
+    tr3 = (df["Low"] - df["Prev_Close"]).abs()
+    df["TR"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    df["ATR14"] = df["TR"].rolling(14, min_periods=5).mean()
+    df["ATR14_Prev"] = df["ATR14"].shift(1)
+    df["ATR_Mult"] = np.where(
+        (df["ATR14_Prev"].notna()) & (df["ATR14_Prev"] > 0),
+        df["Chg_Abs"].abs() / df["ATR14_Prev"],
+        np.nan,
+    )
+    df["Is_Spike"] = df["ATR_Mult"] >= 1.5
+    df["Spike_Dir"] = np.where(
+        df["Is_Spike"] & (df["Chg_Abs"] >= 0),
+        "급등",
+        np.where(df["Is_Spike"] & (df["Chg_Abs"] < 0), "급락", ""),
+    )
+    df["MA20"] = df["Close"].rolling(20, min_periods=5).mean()
+    df["MA60"] = df["Close"].rolling(60, min_periods=15).mean()
+    df["MA120"] = df["Close"].rolling(120, min_periods=30).mean()
+    return df
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_investor_flow_naver(code: str, pages: int = 3) -> pd.DataFrame:
+    """네이버 금융 외국인/기관 매매동향 테이블 크롤링"""
+    rows: list[dict] = []
+    for p in range(1, pages + 1):
+        try:
+            url = f"https://finance.naver.com/item/frgn.naver?code={code}&page={p}"
+            resp = requests.get(url, headers=HEADERS, timeout=5)
+            resp.encoding = "euc-kr"
+            tables = pd.read_html(resp.text)
+            target_tbl = None
+            for t in tables:
+                cols_str = " ".join(str(c) for c in t.columns)
+                if "날짜" in cols_str and ("기관" in cols_str or "외국인" in cols_str):
+                    target_tbl = t
+                    break
+            if target_tbl is None:
+                continue
+            target_tbl = target_tbl.dropna(how="all")
+            for _, r in target_tbl.iterrows():
+                dt_raw = str(r.iloc[0]).strip()
+                if not re.match(r"^\d{4}\.\d{2}\.\d{2}$", dt_raw):
+                    continue
+
+                def _to_int(val):
+                    s = re.sub(r"[^0-9\-]", "", str(val))
+                    return int(s) if s not in ("", "-") else 0
+
+                rows.append(
+                    {
+                        "Date": pd.to_datetime(dt_raw, format="%Y.%m.%d"),
+                        "Inst_Net": _to_int(r.iloc[5]) if len(r) > 5 else 0,
+                        "Frgn_Net": _to_int(r.iloc[6]) if len(r) > 6 else 0,
+                        "Frgn_Ratio": str(r.iloc[8]).strip() if len(r) > 8 else "-",
+                    }
+                )
+        except Exception:
+            continue
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).drop_duplicates(subset=["Date"]).sort_values("Date").set_index("Date")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_index_ohlcv(market: str, days: int = 420) -> pd.Series:
+    """벤치마크 지수(KOSPI/KOSDAQ) 종가 조회"""
+    sym_fdr = "KQ11" if market == "KOSDAQ" else "KS11"
+    sym_yf = "^KQ11" if market == "KOSDAQ" else "^KS11"
+    start_dt = (datetime.now(KST) - timedelta(days=days)).strftime("%Y-%m-%d")
+    try:
+        import FinanceDataReader as fdr
+
+        idf = fdr.DataReader(sym_fdr, start_dt)
+        if isinstance(idf, pd.DataFrame) and not idf.empty and "Close" in idf.columns:
+            idf.index = pd.to_datetime(idf.index)
+            return pd.to_numeric(idf["Close"], errors="coerce").dropna().sort_index()
+    except Exception:
+        pass
+    try:
+        ydf = yf.download(sym_yf, period="18mo", auto_adjust=True, progress=False)
+        if isinstance(ydf, pd.DataFrame) and not ydf.empty:
+            if isinstance(ydf.columns, pd.MultiIndex):
+                ydf.columns = ydf.columns.get_level_values(0)
+            ydf.index = pd.to_datetime(ydf.index)
+            return pd.to_numeric(ydf["Close"], errors="coerce").dropna().sort_index()
+    except Exception:
+        pass
+    return pd.Series(dtype=float)
+
+
+def _select_target_date(df: pd.DataFrame, user_date) -> tuple[pd.Timestamp, bool]:
+    """
+    날짜를 입력한 경우: 가장 가까운 거래일 반환
+    날짜를 입력하지 않은 경우: 가장 최근 ATR(14) * 1.5 이상 급등/급락일 반환
+    """
+    if user_date is not None:
+        target_ts = pd.Timestamp(user_date)
+        if target_ts in df.index:
+            return target_ts, False
+        idx_pos = df.index.searchsorted(target_ts, side="right") - 1
+        idx_pos = max(0, min(len(df) - 1, idx_pos))
+        return df.index[idx_pos], False
+
+    spike_df = df[df["Is_Spike"].fillna(False)]
+    if not spike_df.empty:
+        return spike_df.index[-1], True
+
+    valid_atr = df["ATR_Mult"].dropna()
+    if not valid_atr.empty:
+        return valid_atr.idxmax(), True
+    return df.index[-1], True
+
+
+def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str, code: str) -> go.Figure:
+    """가격 + 이동평균 + ATR*1.5 급등/급락 마커 + 거래량 2단 차트"""
+    sub = df.tail(120).copy()
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.06,
+        row_heights=[0.70, 0.30],
+    )
+
+    fig.add_trace(
+        go.Candlestick(
+            x=sub.index,
+            open=sub["Open"],
+            high=sub["High"],
+            low=sub["Low"],
+            close=sub["Close"],
+            name="일봉",
+            increasing_line_color="#ef4444",
+            decreasing_line_color="#3b82f6",
+        ),
+        row=1,
+        col=1,
+    )
+    for col, color, label in [("MA20", "#f59e0b", "20일선"), ("MA60", "#10b981", "60일선"), ("MA120", "#a855f7", "120일선")]:
+        if col in sub.columns:
+            fig.add_trace(
+                go.Scatter(x=sub.index, y=sub[col], mode="lines", name=label, line=dict(color=color, width=1.4)),
+                row=1,
+                col=1,
+            )
+
+    spikes = sub[sub["Is_Spike"].fillna(False)]
+    if not spikes.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=spikes.index,
+                y=spikes["High"] * 1.02,
+                mode="markers",
+                name="ATR×1.5 급등/급락",
+                marker=dict(symbol="diamond", size=8, color="#facc15", line=dict(color="#0f172a", width=1)),
+                hovertemplate="날짜: %{x|%Y-%m-%d}<br>등락: %{customdata[0]:+.2f}%<br>ATR배수: %{customdata[1]:.2f}x<extra></extra>",
+                customdata=np.column_stack([spikes["Chg_Pct"].fillna(0.0), spikes["ATR_Mult"].fillna(0.0)]),
+            ),
+            row=1,
+            col=1,
+        )
+
+    if target_ts in sub.index:
+        fig.add_vline(x=target_ts, line_width=1.6, line_dash="dash", line_color="#fbbf24")
+
+    vol_colors = ["#ef4444" if c >= o else "#3b82f6" for c, o in zip(sub["Close"], sub["Open"])]
+    fig.add_trace(
+        go.Bar(x=sub.index, y=sub["Volume"], name="거래량", marker_color=vol_colors, opacity=0.75),
+        row=2,
+        col=1,
+    )
+    if "Vol_MA20" in sub.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=sub.index,
+                y=sub["Vol_MA20"],
+                mode="lines",
+                name="20일 평균 거래량",
+                line=dict(color="#38bdf8", width=1.3, dash="dot"),
+            ),
+            row=2,
+            col=1,
+        )
+
+    fig.update_layout(
+        title=f"{name} ({code}) 일봉 & ATR×1.5 변곡점 차트 (기준일: {target_ts.strftime('%Y-%m-%d')})",
+        template="plotly_dark",
+        height=470,
+        margin=dict(l=45, r=20, t=55, b=35),
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=10)),
+    )
+    return fig
+
+
+def _evaluate_priced_in_checklist(
+    df: pd.DataFrame,
+    target_ts: pd.Timestamp,
+    flow_df: pd.DataFrame,
+) -> tuple[str, str, list[dict[str, str]]]:
+    """'진행 중' vs '선반영(Priced-in)' 판별 4대 체크리스트 평가"""
+    pos = df.index.get_loc(target_ts)
+    if isinstance(pos, slice):
+        pos = pos.stop - 1
+    row = df.iloc[pos]
+    latest = df.iloc[-1]
+
+    after_df = df.iloc[pos + 1 :]
+    chg_since = (float(latest["Close"]) / float(row["Close"]) - 1.0) * 100.0 if float(row["Close"]) > 0 else 0.0
+    is_up_event = float(row["Chg_Pct"]) >= 0
+
+    # 1. 뉴스 반응 (재료 소멸 테스트)
+    day_range = float(row["High"] - row["Low"])
+    upper_wick_ratio = float(row["High"] - max(row["Open"], row["Close"])) / day_range if day_range > 0 else 0.0
+    if len(after_df) == 0:
+        if upper_wick_ratio < 0.35 and is_up_event:
+            c1_status = "진행 중 우세"
+            c1_detail = f"당일 윗꼬리 비율이 {upper_wick_ratio * 100:.1f}%로 낮아 매수세가 종가까지 유지되었습니다."
+        elif is_up_event:
+            c1_status = "일부 선반영 (주의)"
+            c1_detail = f"당일 윗꼬리 비율이 {upper_wick_ratio * 100:.1f}%로 높아 차익실현 매물(Sell on News) 여부를 관찰해야 합니다."
+        else:
+            c1_status = "하락 진행/관망"
+            c1_detail = f"기준일이 하락일({row['Chg_Pct']:+.2f}%)로, 추가 악재 소화와 바닥 확인이 필요합니다."
+    else:
+        if is_up_event and chg_since >= -3.0:
+            c1_status = "진행 중 우세"
+            c1_detail = f"변곡점 이후 현재까지 {chg_since:+.2f}%로 급등분을 지키며 안착했습니다."
+        elif is_up_event and chg_since < -3.0:
+            c1_status = "선반영/재료 소멸 주의"
+            c1_detail = f"변곡점 이후 {chg_since:+.2f}% 되돌림이 발생해 단기 재료 소멸 가능성이 있습니다."
+        elif (not is_up_event) and chg_since >= 2.0:
+            c1_status = "악재 선반영 후 반등"
+            c1_detail = f"급락일 이후 {chg_since:+.2f}% 반등하며 악재가 상당 부분 선반영되었음을 시사합니다."
+        else:
+            c1_status = "하락 진행 중 주의"
+            c1_detail = f"급락일 이후 {chg_since:+.2f}% 추가 약세로 하락 모멘텀이 잔존합니다."
+
+    # 2. 내재 성장률 역산 (Reverse Valuation / 이격도 프록시)
+    ma120 = float(latest["MA120"]) if pd.notna(latest["MA120"]) else float(latest["Close"])
+    ma60 = float(latest["MA60"]) if pd.notna(latest["MA60"]) else float(latest["Close"])
+    disp_120 = (float(latest["Close"]) / ma120 - 1.0) * 100.0 if ma120 > 0 else 0.0
+    disp_60 = (float(latest["Close"]) / ma60 - 1.0) * 100.0 if ma60 > 0 else 0.0
+    if disp_120 >= 35.0 or disp_60 >= 25.0:
+        c2_status = "일부 선반영 (과열 주의)"
+        c2_detail = (
+            f"60일선 대비 {disp_60:+.1f}%, 120일선 대비 {disp_120:+.1f}% 이격. "
+            "미래 기대감이 상당 부분 주가에 반영되었을 가능성이 높으니 FnGuide/DART에서 예상 PER·매출 비중을 꼭 대조하세요."
+        )
+    elif disp_120 <= -15.0:
+        c2_status = "진행 중(저평가/바닥권)"
+        c2_detail = f"120일선 대비 {disp_120:+.1f}%로 장기 평균 하단입니다. 실적 턴어라운드만 확인되면 재평가 여력이 큽니다."
+    else:
+        c2_status = "진행 중(중립~초중반)"
+        c2_detail = (
+            f"60일선 대비 {disp_60:+.1f}%, 120일선 대비 {disp_120:+.1f}%로 과도한 버블 구간은 아닙니다. "
+            "신사업/수주가 컨센서스에 미반영인지 확인이 필요합니다."
+        )
+
+    # 3. 거래량과 수급의 질 (손바뀜 vs 분산)
+    vol_ratio = float(row["Vol_Ratio"]) if pd.notna(row["Vol_Ratio"]) else 1.0
+    frgn_sum = 0
+    inst_sum = 0
+    if not flow_df.empty:
+        win = flow_df.loc[flow_df.index >= (target_ts - pd.Timedelta(days=10))]
+        if not win.empty:
+            frgn_sum = int(win["Frgn_Net"].sum())
+            inst_sum = int(win["Inst_Net"].sum())
+    if frgn_sum > 0 and inst_sum > 0:
+        c3_status = "진행 중 우세 (쌍끌이)"
+        c3_detail = (
+            f"변곡점 전후 외국인({frgn_sum:+,}주)·기관({inst_sum:+,}주) 동시 순매수, 거래량 {vol_ratio:.2f}배. "
+            "단순 테마가 아닌 펀더멘털 매집 신호가 강합니다."
+        )
+    elif frgn_sum > 0 or inst_sum > 0:
+        c3_status = "진행 중/중립"
+        c3_detail = (
+            f"외국인({frgn_sum:+,}주) 또는 기관({inst_sum:+,}주) 중 한 주체 유입, 거래량 {vol_ratio:.2f}배. "
+            "고점 대량 거래 후 정체(분산) 여부를 추가 확인하세요."
+        )
+    else:
+        c3_status = "선반영/분산 주의"
+        c3_detail = (
+            f"기준일 거래량 {vol_ratio:.2f}배, 최근 외국인({frgn_sum:+,}주)·기관({inst_sum:+,}주) 수급이 약하거나 이탈 중입니다."
+        )
+
+    # 4. 증권가·대중 온도차 (내러티브 확산)
+    ret_60 = (float(latest["Close"]) / float(df["Close"].iloc[max(0, len(df) - 61)]) - 1.0) * 100.0
+    if ret_60 >= 40.0:
+        c4_status = "초입 통과 (정점 주의)"
+        c4_detail = (
+            f"최근 60거래일 수익률 {ret_60:+.1f}%. 대형 증권사 리포트·커뮤니티에 스토리가 널리 퍼졌을 가능성이 높아 "
+            "아래 뉴스·블로그 링크로 키워드 과열도를 확인하세요."
+        )
+    else:
+        c4_status = "진행 중(초입~중반)"
+        c4_detail = (
+            f"최근 60거래일 수익률 {ret_60:+.1f}%. 아직 시장 대중의 관심이 극단에 도달하지 않았을 가능성이 있으며, "
+            "스몰캡 리포트의 톤 변화와 신규 키워드 등장 여부를 체크하세요."
+        )
+
+    checklist = [
+        {"판별 기준": "1. 뉴스 반응 (재료 소멸 테스트)", "진단": c1_status, "근거 및 체크 포인트": c1_detail},
+        {"판별 기준": "2. 내재 성장률 역산 (멀티플/이격도)", "진단": c2_status, "근거 및 체크 포인트": c2_detail},
+        {"판별 기준": "3. 거래량과 수급의 질 (손바뀜 vs 분산)", "진단": c3_status, "근거 및 체크 포인트": c3_detail},
+        {"판별 기준": "4. 증권가·대중 온도차 (내러티브 확산)", "진단": c4_status, "근거 및 체크 포인트": c4_detail},
+    ]
+
+    prog_cnt = sum(1 for c in checklist if "진행 중" in c["진단"] or "반등" in c["진단"])
+    priced_cnt = sum(1 for c in checklist if "선반영" in c["진단"] or "정점 주의" in c["진단"] or "하락 진행" in c["진단"])
+
+    if prog_cnt >= 3:
+        verdict = "진행 중 우세 (초입~중반)"
+        summary = "수급·가격 유지력·추세 지표상 핵심 동인이 아직 진행 중일 가능성이 높습니다. 다음 분기 실적과 공시로 숫자가 찍히는지 추적하세요."
+    elif priced_cnt >= 3:
+        verdict = "선반영(Priced-in) / 고점·하락 주의"
+        summary = "단기 기대감 반영 또는 수급 분산 신호가 다수 포착되었습니다. 호재 발표 시 윗꼬리(Sell on News) 여부를 반드시 확인하세요."
+    else:
+        verdict = "분기점 (일부 선반영 + 추가 검증 필요)"
+        summary = "단기 리레이팅은 일부 반영되었으나, 실적(EPS) 증가로 2단계 상승을 이어갈지 갈림길에 있는 구간입니다."
+
+    return verdict, summary, checklist
+
+
+def render() -> None:
+    st.markdown("## 🔎 주가 확인 5단계 (기관투자자 급등/급락 원인 분석)")
+    st.caption(
+        "5단계 검증 프레임워크(변곡점/수급 → 공시/리포트 → EPS/PER → 동종업계 → 내러티브) 및 "
+        "4대 체크리스트 기반 '진행 중 vs 선반영(Priced-in)' 자동 진단"
+    )
+
+    with st.container():
+        c1, c2, c3, c4 = st.columns([4, 3, 2, 2])
+        with c1:
+            company_query = st.text_input(
+                "기업명 또는 종목코드",
+                value="디케이티",
+                placeholder="예: 디케이티, 290550, 삼성전자",
+                key="five_steps_company_input",
+            )
+        with c2:
+            use_custom_date = st.checkbox("기준 날짜 직접 선택", value=False, key="five_steps_use_date")
+            selected_date = None
+            if use_custom_date:
+                selected_date = st.date_input(
+                    "분석 기준일",
+                    value=datetime.now(KST).date(),
+                    key="five_steps_date_input",
+                )
+            else:
+                st.caption("미입력 시 **ATR(14) × 1.5 이상** 가장 최근 급등/급락일 자동 탐색")
+        with c3:
+            atr_mult_threshold = st.number_input(
+                "급등/급락 ATR 배수",
+                min_value=1.0,
+                max_value=5.0,
+                value=1.5,
+                step=0.1,
+                key="five_steps_atr_mult",
+            )
+        with c4:
+            st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+            st.button("🚀 5단계 분석 실행", type="primary", use_container_width=True, key="five_steps_run_btn")
+
+    if not company_query.strip():
+        st.info("기업명 또는 6자리 종목코드를 입력한 뒤 분석을 실행하세요.")
+        return
+
+    listing_df = _load_krx_listing()
+    resolved = _resolve_company(company_query, listing_df)
+    if resolved is None:
+        st.error(f"`{company_query}`에 해당하는 상장기업을 찾지 못했습니다. 종목코드 6자리 또는 정확한 기업명을 입력해 주세요.")
+        return
+
+    code, name, market = resolved
+    with st.spinner(f"{name}({code}) 시세·ATR·수급 데이터를 불러와 5단계 분석을 수행하는 중입니다..."):
+        df = _fetch_ohlcv(code, market)
+        if df.empty or len(df) < 20:
+            st.error(f"{name}({code})의 시세 데이터를 충분히 불러오지 못했습니다.")
+            return
+
+        df["Is_Spike"] = df["ATR_Mult"] >= float(atr_mult_threshold)
+        df["Spike_Dir"] = np.where(
+            df["Is_Spike"] & (df["Chg_Abs"] >= 0),
+            "급등",
+            np.where(df["Is_Spike"] & (df["Chg_Abs"] < 0), "급락", ""),
+        )
+
+        target_ts, is_auto = _select_target_date(df, selected_date)
+        flow_df = _fetch_investor_flow_naver(code, pages=3)
+        idx_series = _fetch_index_ohlcv(market)
+
+    target_date_str = target_ts.strftime("%Y-%m-%d")
+    links = _build_source_links(code, name, target_date_str)
+    row = df.loc[target_ts]
+    if isinstance(row, pd.DataFrame):
+        row = row.iloc[-1]
+
+    chg_pct = float(row["Chg_Pct"]) if pd.notna(row["Chg_Pct"]) else 0.0
+    atr_prev = float(row["ATR14_Prev"]) if pd.notna(row["ATR14_Prev"]) else 0.0
+    atr_mult = float(row["ATR_Mult"]) if pd.notna(row["ATR_Mult"]) else 0.0
+    vol_ratio = float(row["Vol_Ratio"]) if pd.notna(row["Vol_Ratio"]) else 0.0
+    spike_label = "급등" if chg_pct >= 0 else "급락"
+
+    st.markdown("---")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("대상 기업", f"{name} ({code})", market)
+    m2.metric("분석 기준일", target_date_str, f"자동(ATR×{atr_mult_threshold:.1f})" if is_auto else "사용자 지정")
+    m3.metric(f"기준일 종가 ({spike_label})", f"{float(row['Close']):,.0f}원", f"{chg_pct:+.2f}%")
+    m4.metric("직전 ATR(14) / 배수", f"{atr_prev:,.0f}원", f"{atr_mult:.2f} × ATR")
+    m5.metric("20일 평균 대비 거래량", f"{vol_ratio:.2f}배", f"{int(row['Volume']):,}주")
+
+    fig = _build_price_atr_chart(df, target_ts, name, code)
+    st.plotly_chart(fig, use_container_width=True)
+
+    recent_spikes = df[df["Is_Spike"].fillna(False)].tail(8).sort_index(ascending=False)
+    if not recent_spikes.empty:
+        with st.expander(f"⚡ 최근 ATR×{atr_mult_threshold:.1f} 이상 급등/급락일 목록 (최대 8일)", expanded=False):
+            sp_tbl = pd.DataFrame(
+                {
+                    "날짜": recent_spikes.index.strftime("%Y-%m-%d"),
+                    "구분": recent_spikes["Spike_Dir"].values,
+                    "종가(원)": recent_spikes["Close"].map(lambda x: f"{x:,.0f}").values,
+                    "등락률(%)": recent_spikes["Chg_Pct"].map(lambda x: f"{x:+.2f}%").values,
+                    "ATR 배수": recent_spikes["ATR_Mult"].map(lambda x: f"{x:.2f}x").values,
+                    "거래량(20일비)": recent_spikes["Vol_Ratio"].map(lambda x: f"{x:.2f}배" if pd.notna(x) else "-").values,
+                }
+            )
+            st.dataframe(sp_tbl, use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+    st.markdown("### 📊 5단계 주가 급등/급락 원인 분석 결과")
+
+    with st.expander("1단계: 수급과 타이밍의 '변곡점' 찾기 (When & Who)", expanded=True):
+        st.markdown(
+            f"- **변곡점 특정**: **{target_date_str}** ({spike_label} **{chg_pct:+.2f}%**, "
+            f"직전 ATR(14) 대비 **{atr_mult:.2f}배**, 20일 평균 대비 거래량 **{vol_ratio:.2f}배**)"
+        )
+        if not flow_df.empty:
+            win_flow = flow_df.loc[(flow_df.index >= target_ts - pd.Timedelta(days=14)) & (flow_df.index <= target_ts + pd.Timedelta(days=7))]
+            if win_flow.empty:
+                win_flow = flow_df.tail(10)
+            f_sum = int(win_flow["Frgn_Net"].sum())
+            i_sum = int(win_flow["Inst_Net"].sum())
+            who_msg = (
+                "외국인·기관 **동시 순매수(쌍끌이)** → 펀더멘털 변화 가능성 높음"
+                if (f_sum > 0 and i_sum > 0)
+                else ("외국인 또는 기관 **단독 순매수**" if (f_sum > 0 or i_sum > 0) else "메이저 수급 미흡/이탈 주의 (개인 테마성 여부 점검 필요)")
+            )
+            st.markdown(f"- **주체 확인 (기준일 전후)**: 외국인 **{f_sum:+,}주**, 기관 **{i_sum:+,}주** → {who_msg}")
+            show_flow = win_flow.copy().sort_index(ascending=False)
+            show_flow.index = show_flow.index.strftime("%Y-%m-%d")
+            show_flow.columns = ["기관 순매수(주)", "외국인 순매수(주)", "외국인 보유율"]
+            st.dataframe(show_flow, use_container_width=True)
+        else:
+            st.info("외국인/기관 매매동향 자동 조회에 실패했습니다. 아래 출처 링크에서 직접 확인하세요.")
+        st.markdown(
+            f"**근거/출처**: [네이버 금융 투자자별 매매동향]({links['naver_frgn']}) | "
+            f"[네이버 종목 메인]({links['naver_item']}) | [TradingView 차트]({links['tradingview']})"
+        )
+
+    with st.expander("2단계: 공식 팩트 체크 - 공시와 리포트 (Fact Check)", expanded=True):
+        st.markdown(
+            f"- **DART(전자공시) 점검 포인트**: 기준일({target_date_str}) 전후 1~2주 내 "
+            "매출 대비 10% 이상 단일판매·공급계약, 수주잔고 급증/가동률 80~90% 이상 증설(CAPEX), 5% 이상 지분 변동 공시 여부\n"
+            "- **증권사 리포트 톤 변화**: 목표주가 연속 상향 또는 신규 커버리지(Initiation) 리포트 발간 여부 확인"
+        )
+        st.markdown(
+            f"**근거/출처**: [DART 전자공시 검색 ({name})]({links['dart_search']}) | "
+            f"[한경 컨센서스 리포트]({links['hankyung_consensus']}) | "
+            f"[증권사 리포트 뉴스 검색]({links['naver_news_report']})"
+        )
+
+    with st.expander("3단계: 숫자의 변화 분해 - 이익(EPS) vs 멀티플(PER) (Math)", expanded=True):
+        ma20_v = float(row["MA20"]) if pd.notna(row["MA20"]) else float(row["Close"])
+        ma60_v = float(row["MA60"]) if pd.notna(row["MA60"]) else float(row["Close"])
+        ma120_v = float(row["MA120"]) if pd.notna(row["MA120"]) else float(row["Close"])
+        st.markdown(
+            "- **핵심 공식**: `주가(Price) = 주당순이익(EPS) × 주가수익비율(PER)`\n"
+            f"- **가격 위치(추세/리레이팅 참고)**: 기준일 종가 대비 20일선 `{(float(row['Close'])/ma20_v-1)*100:+.2f}%` | "
+            f"60일선 `{(float(row['Close'])/ma60_v-1)*100:+.2f}%` | 120일선 `{(float(row['Close'])/ma120_v-1)*100:+.2f}%`\n"
+            "- **판별 포인트**: 매출·영업이익 컨센서스가 최근 3~6개월 우상향했는지(실적 주도 EPS 상승), "
+            "이익은 그대로인데 주가만 뛰었는지(산업 재정의 PER 리레이팅) 아래 FnGuide에서 확인하세요."
+        )
+        st.markdown(
+            f"**근거/출처**: [FnGuide 기업분석 (실적/컨센서스/PER)]({links['fnguide']}) | "
+            f"[네이버 종목 금융정보]({links['naver_item']})"
+        )
+
+    with st.expander("4단계: 동종업계 및 밸류체인 비교 (Peer & Sector Check)", expanded=True):
+        if not idx_series.empty and target_ts in idx_series.index:
+            idx_pos = idx_series.index.get_loc(target_ts)
+            if isinstance(idx_pos, int) and idx_pos > 0:
+                idx_chg = (float(idx_series.iloc[idx_pos]) / float(idx_series.iloc[idx_pos - 1]) - 1.0) * 100.0
+                rel_diff = chg_pct - idx_chg
+                st.markdown(
+                    f"- **시장 지수({market}) 대비 초과수익률**: 기준일 {market} `{idx_chg:+.2f}%` vs "
+                    f"{name} `{chg_pct:+.2f}%` (상대강도 차이 **`{rel_diff:+.2f}%p`**)\n"
+                    "- 지수/경쟁사가 함께 올랐다면 매크로·업황 사이클, **나 홀로 상승**이라면 독점 해자·신제품·M&A 등 개별 재료 가능성을 점검합니다."
+                )
+            else:
+                st.markdown("- 지수 대비 상대 비교 데이터가 부족하여 아래 검색 링크로 동종업계 동반 상승 여부를 확인하세요.")
+        else:
+            st.markdown("- 지수 대비 상대 비교 데이터가 부족하여 아래 검색 링크로 동종업계 동반 상승 여부를 확인하세요.")
+        st.markdown(
+            f"**근거/출처**: [동종업계·경쟁사 뉴스 검색]({links['peer_search']}) | "
+            f"[기준일({target_date_str}) 전후 뉴스]({links['naver_news_date']})"
+        )
+
+    with st.expander("5단계: 시장의 내러티브 확인 - 뉴스와 커뮤니티의 온도차 (Narrative)", expanded=True):
+        st.markdown(
+            "- **키워드 변화 추적**: 기존 산업군 키워드에서 새로운 고멀티플 키워드(예: AI, 로봇, ESS, 전장 등)로 "
+            "뉴스/블로그/커뮤니티의 연관 검색어가 이동하고 있는지 확인합니다.\n"
+            "- **선행/대체 데이터**: 수출입 데이터, 아마존 판매 순위(BSR), 업계 동향 등 숫자가 찍히기 전 선행 신호를 점검합니다."
+        )
+        st.markdown(
+            f"**근거/출처**: [네이버 뉴스 ({target_date_str})]({links['naver_news_date']}) | "
+            f"[Google 뉴스 검색]({links['google_news']}) | "
+            f"[네이버 블로그 키워드 검색]({links['naver_blog']})"
+        )
+
+    st.markdown("---")
+    verdict, verdict_summary, checklist = _evaluate_priced_in_checklist(df, target_ts, flow_df)
+    st.markdown(f"### 🏁 최종 진단: **{verdict}**")
+    st.info(verdict_summary)
+
+    st.markdown("#### '진행 중' vs '선반영(Priced-in)' 판별 4대 체크리스트")
+    st.dataframe(pd.DataFrame(checklist), use_container_width=True, hide_index=True)
+
+    st.markdown(
+        "**참고 및 출처 바로가기**: "
+        f"[DART]({links['dart_search']}) · "
+        f"[FnGuide]({links['fnguide']}) · "
+        f"[한경 컨센서스]({links['hankyung_consensus']}) · "
+        f"[네이버 매매동향]({links['naver_frgn']}) · "
+        f"[Google 뉴스]({links['google_news']})"
+    )
