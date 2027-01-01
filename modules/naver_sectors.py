@@ -45,6 +45,98 @@ DEFAULT_MAPPING_ROWS: list[dict[str, str]] = [
 
 OFFICIAL_76_SECTORS: list[str] = ['IT서비스', '가구', '가스유틸리티', '가정용기기와용품', '가정용품', '건강관리기술', '건강관리업체및서비스', '건강관리장비와용품', '건설', '건축자재', '건축제품', '게임엔터테인먼트', '광고', '교육서비스', '기계', '기타금융', '다각화된소비자서비스', '다각화된통신서비스', '담배', '도로와철도운송', '디스플레이장비및부품', '디스플레이패널', '레저용장비와제품', '무선통신서비스', '무역회사와판매업체', '문구류', '반도체와반도체장비', '방송과엔터테인먼트', '백화점과일반상점', '복합기업', '복합유틸리티', '부동산', '비철금속', '사무용전자제품', '상업서비스와공급품', '생명과학도구및서비스', '생명보험', '생물공학', '섬유,의류,신발,호화품', '소프트웨어', '손해보험', '식품', '식품과기본식료품소매', '양방향미디어와서비스', '에너지장비및서비스', '우주항공과국방', '운송인프라', '은행', '음료', '인터넷과카탈로그소매', '자동차', '자동차부품', '전기유틸리티', '전기장비', '전기제품', '전문소매', '전자장비와기기', '전자제품', '제약', '조선', '종이와목재', '증권', '창업투자', '철강', '출판', '컴퓨터와주변기기', '통신장비', '판매업체', '포장재', '항공사', '항공화물운송과물류', '해운사', '핸드셋', '호텔,레스토랑,레저', '화장품', '화학']
 
+
+
+def _parse_rate_series_from_h(series: pd.Series) -> pd.Series:
+    """
+    업종별 상세 엑셀의 H열(등락률)을 % 단위 Series로 변환.
+    - 소수 형태(예: 0.0801 -> +8.01%)와 퍼센트 문자열(예: "+8.01%" -> +8.01%) 모두 지원.
+    """
+    if series is None or series.empty:
+        return pd.Series(dtype=float)
+
+    def _convert(v: Any) -> float:
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            return np.nan
+        s = str(v).strip()
+        if s in ("", "-", "N/A", "null", "None"):
+            return np.nan
+        has_pct = "%" in s
+        num = _to_float(s)
+        if num is None:
+            return np.nan
+        if has_pct:
+            return num
+        return num * 100.0 if abs(num) <= 1.5 else num
+
+    return series.map(_convert)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _load_local_sector_h_rates() -> dict[str, dict[str, Any]]:
+    """
+    로컬에 저장된 `네이버증권_업종별_<업종명>.xlsx` 파일들의 H열(등락률)을 읽어
+    상승/보합/하락 종목수와 시가총액가중·단순평균 등락률을 산출.
+    """
+    results: dict[str, dict[str, Any]] = {}
+    for p in sorted(Path(".").glob("네이버증권_업종별_*.xlsx")):
+        try:
+            xls = pd.ExcelFile(p)
+            sh = xls.sheet_names[0]
+            raw = pd.read_excel(xls, sheet_name=sh, header=None)
+            if raw.shape[1] < 8:
+                continue
+            hdr_idx = None
+            for i in range(min(10, len(raw))):
+                row_txt = [str(x).strip() for x in raw.iloc[i].tolist()]
+                if "종목명" in row_txt or "등락률" in row_txt:
+                    hdr_idx = i
+                    break
+            if hdr_idx is None:
+                continue
+            headers = [str(h).strip() if pd.notna(h) else f"col_{i}" for i, h in enumerate(raw.iloc[hdr_idx].tolist())]
+            df = raw.iloc[hdr_idx + 1:].copy()
+            df.columns = headers
+            name_col = "종목명" if "종목명" in df.columns else df.columns[2]
+            df = df.dropna(subset=[name_col]).copy()
+
+            rates_pct = _parse_rate_series_from_h(df.iloc[:, 7])
+            valid = rates_pct.dropna()
+            if valid.empty:
+                continue
+
+            up_cnt = int((valid > 0).sum())
+            flat_cnt = int((valid == 0).sum())
+            down_cnt = int((valid < 0).sum())
+            eq_ret = float(valid.mean())
+
+            mcap_col = next((c for c in df.columns if "시가총액" in str(c)), None)
+            if mcap_col is not None:
+                mcap = pd.to_numeric(df.loc[valid.index, mcap_col], errors="coerce").fillna(0.0)
+                mcap_ret = float((valid * mcap).sum() / mcap.sum()) if mcap.sum() > 0 else eq_ret
+            else:
+                mcap_ret = eq_ret
+
+            sector_name = p.stem.replace("네이버증권_업종별_", "").strip()
+            if "업종" in df.columns:
+                non_empty_sec = df["업종"].dropna().astype(str).str.strip()
+                if not non_empty_sec.empty and non_empty_sec.iloc[0] in OFFICIAL_76_SECTORS:
+                    sector_name = non_empty_sec.iloc[0]
+
+            results[sector_name] = {
+                "file": p.name,
+                "count": int(len(valid)),
+                "up": up_cnt,
+                "flat": flat_cnt,
+                "down": down_cnt,
+                "eq_ret": round(eq_ret, 2),
+                "mcap_ret": round(mcap_ret, 2),
+            }
+        except Exception:
+            continue
+    return results
+
+
 def _normalize_code(raw: Any) -> str:
     s = re.sub(r"[^0-9A-Za-z]", "", str(raw or "")).upper()
     if len(s) == 6:
@@ -366,9 +458,10 @@ def _build_synthetic_industry_etfs(
     idx_series: pd.Series,
     ref_idx_daily_ret: float,
     official_sectors: dict[str, dict[str, Any]],
-    bitmap_mode: str = "네이버 공식 업종 등락률(권장)",
+    bitmap_mode: str = "H열 등락률(시총가중·권장)",
     weighting: str = "동일가중(Equal)",
     outlier_cap_pct: float = 35.0,
+    h_sector_rates: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     당일 비트맵 기준(네이버 공식 업종 등락률 vs 가상 ETF 동일가중) 및
@@ -422,10 +515,23 @@ def _build_synthetic_industry_etfs(
             period_ret = 0.0
 
         off = official_sectors.get(ind_name)
-        if bitmap_mode.startswith("네이버 공식") and off is not None:
+        h_info = (h_sector_rates or {}).get(ind_name)
+        if bitmap_mode.startswith("H열 등락률(시총가중") and h_info is not None:
+            daily_ret = float(h_info["mcap_ret"])
+            daily_src = "H열_시총가중"
+            breadth_txt = f"상승{h_info['up']}·보합{h_info['flat']}·하락{h_info['down']}"
+        elif bitmap_mode.startswith("H열 등락률(단순평균") and h_info is not None:
+            daily_ret = float(h_info["eq_ret"])
+            daily_src = "H열_단순평균"
+            breadth_txt = f"상승{h_info['up']}·보합{h_info['flat']}·하락{h_info['down']}"
+        elif bitmap_mode.startswith("네이버 공식") and off is not None:
             daily_ret = float(off["daily_ret"])
             daily_src = "네이버공식"
             breadth_txt = f"상승{off['up']}·보합{off['flat']}·하락{off['down']}"
+        elif h_info is not None:
+            daily_ret = float(h_info["mcap_ret"])
+            daily_src = "H열_시총가중"
+            breadth_txt = f"상승{h_info['up']}·보합{h_info['flat']}·하락{h_info['down']}"
         else:
             daily_ret = round(etf_daily_ret, 2)
             daily_src = "가상ETF"
@@ -524,7 +630,7 @@ def render() -> None:
     c1, c2, c3, c4, c5, c6 = st.columns([2.3, 1.0, 1.5, 1.6, 1.5, 1.3])
     with c1:
         uploaded_file = st.file_uploader(
-            "업종 매핑 엑셀 업로드 (A:종목코드 ~ F:네이버증권_업종별)",
+            "업종 매핑/상세 엑셀 업로드 (A:F 매핑 또는 H열 등락률)",
             type=["xlsx", "xls", "csv"],
             key="industry_mapping_uploader",
         )
@@ -535,7 +641,7 @@ def render() -> None:
     with c4:
         bitmap_mode = st.selectbox(
             "당일 비트맵 기준",
-            ["네이버 공식 업종 등락률(권장)", "가상 ETF 동일가중"],
+            ["H열 등락률(시총가중·권장)", "H열 등락률(단순평균)", "네이버 공식 업종 등락률", "가상 ETF 동일가중"],
             index=0,
             key="industry_bitmap_mode",
         )
@@ -582,6 +688,7 @@ def render() -> None:
             bench_label = "코스피 (KOSPI)"
 
         close_df = _fetch_stock_closes(codes_markets, start_str, end_str)
+        h_sector_rates = _load_local_sector_h_rates()
         eff_bitmap_mode = "가상 ETF 동일가중" if sector_scope == "매핑업종만" else bitmap_mode
         df_etf_cum, df_summary = _build_synthetic_industry_etfs(
             mapping_df,
@@ -591,6 +698,7 @@ def render() -> None:
             official_sectors=official_sectors,
             bitmap_mode=eff_bitmap_mode,
             weighting=weighting,
+            h_sector_rates=h_sector_rates,
         )
 
     up_cnt = int((df_summary["당일등락률(%)"] > 0).sum()) if not df_summary.empty else 0
