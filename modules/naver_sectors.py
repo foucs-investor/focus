@@ -142,7 +142,6 @@ def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
 def _fetch_naver_official_sectors() -> dict[str, dict[str, Any]]:
     """
     네이버 증권 공식 업종별 당일 등락률 및 상승/보합/하락 종목수 조회.
-    반환: {업종명: {"no": ..., "daily_ret": ..., "up": ..., "flat": ..., "down": ..., "count": ...}}
     """
     for url in (
         "https://m.stock.naver.com/api/stocks/upjong/group",
@@ -298,7 +297,8 @@ def _fetch_stock_closes(codes_markets: tuple[tuple[str, str], ...], start_str: s
         pass
 
     if not close_df.empty:
-        close_df = close_df.loc[~close_df.index.duplicated(keep="last")].sort_index().ffill()
+        # ffill()은 결측치 복구에만 제한하고, 실제 거래일 정렬은 유지
+        close_df = close_df.loc[~close_df.index.duplicated(keep="last")].sort_index()
     return close_df
 
 
@@ -306,7 +306,7 @@ def _build_synthetic_industry_etfs(
     mapping_df: pd.DataFrame,
     close_df: pd.DataFrame,
     idx_series: pd.Series,
-    idx_daily_ret: float,
+    ref_idx_daily_ret: float,
     official_sectors: dict[str, dict[str, Any]],
     bitmap_mode: str = "네이버 공식 업종 등락률(권장)",
     weighting: str = "동일가중(Equal)",
@@ -314,7 +314,7 @@ def _build_synthetic_industry_etfs(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     당일 비트맵 기준(네이버 공식 업종 등락률 vs 가상 ETF 동일가중) 및
-    기간 누적수익률/지수대비 상대강도 요약 테이블 생성.
+    기간 누적수익률/기준지수(KOSPI·KOSDAQ 중 높은 쪽) 대비 상대강도 요약 테이블 생성.
     """
     ret_matrix = close_df.pct_change().replace([np.inf, -np.inf], np.nan) if not close_df.empty else pd.DataFrame()
     if not ret_matrix.empty:
@@ -365,8 +365,16 @@ def _build_synthetic_industry_etfs(
         else:
             idx_period_ret = float(((idx_series.iloc[-1] / idx_series.iloc[0]) - 1.0) * 100.0) if len(idx_series) >= 2 else 0.0
 
-        daily_diff = daily_ret - idx_daily_ret
+        # 기준지수(KOSPI·KOSDAQ 중 크게 상승한 지수) 대비 상대강도
+        daily_diff = daily_ret - ref_idx_daily_ret
         period_diff = period_ret - idx_period_ret
+
+        if daily_diff >= 20.0:
+            color_zone = "강세(+20% 이상)"
+        elif daily_diff <= -20.0:
+            color_zone = "약세(-20% 이하)"
+        else:
+            color_zone = "중립(-20%~+20%)"
 
         summary_rows.append({
             "업종명(F열)": ind_name,
@@ -375,17 +383,17 @@ def _build_synthetic_industry_etfs(
             "구성종목수": int(grp["종목코드"].nunique()),
             "시세매칭수": len(codes),
             "당일등락률(%)": round(daily_ret, 2),
-            "당일_지수대비(%)": round(daily_diff, 2),
+            "기준지수대비(%)": round(daily_diff, 2),
+            "색상구간": color_zone,
             "기간수익률(%)": round(period_ret, 2),
             "기간_지수대비(%)": round(period_diff, 2),
-            "상대강도": "강세(Outperform)" if daily_diff >= 0 else "약세(Underperform)",
             "주요구성종목": holdings_txt,
         })
 
     df_etf_cum = pd.DataFrame(etf_cum_series).sort_index() if etf_cum_series else pd.DataFrame()
     df_summary = pd.DataFrame(summary_rows)
     if not df_summary.empty:
-        df_summary = df_summary.sort_values("당일_지수대비(%)", ascending=False).reset_index(drop=True)
+        df_summary = df_summary.sort_values("기준지수대비(%)", ascending=False).reset_index(drop=True)
     return df_etf_cum, df_summary
 
 
@@ -411,7 +419,7 @@ def _extract_clicked_sector(selection_event: Any, fallback_sector: str) -> str:
         if pts and isinstance(pts, list):
             for pt in pts:
                 lbl = pt.get("label") if isinstance(pt, dict) else getattr(pt, "label", None)
-                if lbl and not str(lbl).startswith("코스피") and not str(lbl).startswith("코스닥"):
+                if lbl and not str(lbl).startswith("기준지수"):
                     return str(lbl)
     except Exception:
         pass
@@ -426,7 +434,7 @@ def render() -> None:
     col_t, col_r = st.columns([8, 2])
     with col_t:
         st.markdown(f"## 📊 {MENU_NAME}")
-        st.caption("당일 비트맵(네이버 공식 업종 등락률 우선 + 이상치 필터링) · 클릭 시 3개월 가상 ETF/구성종목 상세")
+        st.caption("기준지수(KOSPI·KOSDAQ 중 높은 등락률) 대비 ±20% 임계 색상 비트맵 · 클릭 시 3개월 상세")
     with col_r:
         if st.button("🔄 새로고침", key="refresh_market_analysis_industry"):
             st.cache_data.clear()
@@ -442,7 +450,7 @@ def render() -> None:
     with c2:
         months = st.number_input("상세 기간(월)", min_value=1, max_value=36, value=3, step=1, key="industry_months")
     with c3:
-        benchmark = st.selectbox("비교 지수", ["코스피 (^KS11)", "코스닥 (^KQ11)"], index=0, key="industry_benchmark")
+        benchmark = st.selectbox("상세 비교 지수", ["코스피 (^KS11)", "코스닥 (^KQ11)"], index=0, key="industry_benchmark")
     with c4:
         bitmap_mode = st.selectbox(
             "당일 비트맵 기준",
@@ -464,46 +472,62 @@ def render() -> None:
         sorted(set(zip(mapping_df["종목코드"].tolist(), mapping_df["시장구분"].tolist())))
     )
 
-    with st.spinner(f"{run_date_str} 기준 업종 공식 등락률 및 {months}개월 시세 조회 중..."):
+    with st.spinner(f"{run_date_str} 기준 코스피·코스닥 및 업종 공식 등락률 조회 중..."):
         official_sectors = _fetch_naver_official_sectors()
-        idx_series, idx_last, idx_daily_ret, idx_period_ret = _fetch_index_series(benchmark, start_str, end_str)
+        ks_series, ks_last, ks_daily_ret, ks_period_ret = _fetch_index_series("코스피 (^KS11)", start_str, end_str)
+        kq_series, kq_last, kq_daily_ret, kq_period_ret = _fetch_index_series("코스닥 (^KQ11)", start_str, end_str)
+
+        if kq_daily_ret > ks_daily_ret:
+            ref_idx_name = "코스닥 (^KQ11)"
+            ref_idx_daily_ret = kq_daily_ret
+            ref_idx_last = kq_last
+        else:
+            ref_idx_name = "코스피 (^KS11)"
+            ref_idx_daily_ret = ks_daily_ret
+            ref_idx_last = ks_last
+
+        if "코스닥" in benchmark:
+            idx_series, idx_last, idx_daily_ret, idx_period_ret = kq_series, kq_last, kq_daily_ret, kq_period_ret
+            bench_label = "코스닥 (KOSDAQ)"
+        else:
+            idx_series, idx_last, idx_daily_ret, idx_period_ret = ks_series, ks_last, ks_daily_ret, ks_period_ret
+            bench_label = "코스피 (KOSPI)"
+
         close_df = _fetch_stock_closes(codes_markets, start_str, end_str)
         df_etf_cum, df_summary = _build_synthetic_industry_etfs(
             mapping_df,
             close_df,
             idx_series,
-            idx_daily_ret=idx_daily_ret,
+            ref_idx_daily_ret=ref_idx_daily_ret,
             official_sectors=official_sectors,
             bitmap_mode=bitmap_mode,
             weighting=weighting,
         )
 
-    bench_label = "코스닥 (KOSDAQ)" if "코스닥" in benchmark else "코스피 (KOSPI)"
-    bench_color = "#ef4444" if idx_daily_ret >= 0 else "#10b981"
-
-    up_cnt = int((df_summary["당일_지수대비(%)"] >= 0).sum()) if not df_summary.empty else 0
-    dn_cnt = int((df_summary["당일_지수대비(%)"] < 0).sum()) if not df_summary.empty else 0
-    tot_cnt = max(len(df_summary), 1)
+    red_cnt = int((df_summary["기준지수대비(%)"] >= 20.0).sum()) if not df_summary.empty else 0
+    green_cnt = int((df_summary["기준지수대비(%)"] <= -20.0).sum()) if not df_summary.empty else 0
+    gray_cnt = max(len(df_summary) - red_cnt - green_cnt, 0)
 
     st.markdown(
         f"""
         <div style="background-color: #0f172a; padding: 16px 24px; border-radius: 12px; margin-bottom: 18px; border: 1px solid #334155;">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
                 <div style="display: flex; gap: 28px;">
-                    <div><span style="color: #94a3b8; font-size: 16px;">📈 기준 지수 ({bench_label})</span><br>
-                    <span style="color: {bench_color}; font-size: 22px;"><b>{idx_last:,.2f} (당일 {idx_daily_ret:+.2f}% / {months}M {idx_period_ret:+.2f}%)</b></span></div>
-                    <div style="border-left: 1px solid #334155; padding-left: 24px;"><span style="color: #94a3b8; font-size: 16px;">📁 매핑/공식업종</span><br>
-                    <span style="color: #f8fafc; font-size: 15px;"><b>{mapping_src}</b> (공식매칭 {len(official_sectors)}업종)</span></div>
+                    <div><span style="color: #94a3b8; font-size: 16px;">📈 기준 지수 ({ref_idx_name})</span><br>
+                    <span style="color: #f8fafc; font-size: 22px;"><b>{ref_idx_last:,.2f} ({ref_idx_daily_ret:+.2f}%)</b></span></div>
+                    <div style="border-left: 1px solid #334155; padding-left: 24px;"><span style="color: #94a3b8; font-size: 16px;">📊 KOSPI / KOSDAQ</span><br>
+                    <span style="color: #e2e8f0; font-size: 15px;"><b>KS {ks_daily_ret:+.2f}% · KQ {kq_daily_ret:+.2f}%</b> (공식매칭 {len(official_sectors)}업종)</span></div>
                 </div>
                 <div style="text-align: right; color: #94a3b8; font-size: 14px;">
-                    비트맵 기준일: <b style="color: #38bdf8;">{run_date_str}</b><br>
-                    조회 시각: <b style="color: #f8fafc;">{run_timestamp}</b>
+                    기준일: <b style="color: #38bdf8;">{run_date_str}</b><br>
+                    시각: <b style="color: #f8fafc;">{run_timestamp}</b>
                 </div>
             </div>
             <div style="border-top: 1px solid #334155; padding-top: 10px; display: flex; gap: 20px; font-size: 15px; color: #e2e8f0;">
-                <span>당일 지수 대비 상대강도:</span>
-                <span style="color: #ef4444; font-weight: bold;">강세(Outperform): {up_cnt}개 ({up_cnt/tot_cnt*100:.1f}%)</span>
-                <span style="color: #10b981; font-weight: bold;">약세(Underperform): {dn_cnt}개 ({dn_cnt/tot_cnt*100:.1f}%)</span>
+                <span>색상 기준 (기준지수 대비):</span>
+                <span style="color: #ef4444; font-weight: bold;">빨강 (+20% 이상): {red_cnt}개</span>
+                <span style="color: #94a3b8; font-weight: bold;">회색 (-20%~+20%): {gray_cnt}개</span>
+                <span style="color: #10b981; font-weight: bold;">초록 (-20% 이하): {green_cnt}개</span>
             </div>
         </div>
         """,
@@ -515,32 +539,36 @@ def render() -> None:
         return
 
     df_tree = df_summary.copy()
-    df_tree["Root"] = f"{bench_label} 대비 당일({run_date_str}) 상대강도"
-    df_tree["Size"] = df_tree["당일_지수대비(%)"].abs() + 2.0
-    df_tree["ColorGroup"] = np.where(df_tree["당일_지수대비(%)"] >= 0, "강세(Outperform)", "약세(Underperform)")
+    df_tree["Root"] = f"기준지수({ref_idx_name}) 대비 당일({run_date_str}) ±20% 맵"
+    df_tree["Size"] = df_tree["기준지수대비(%)"].abs() + 2.0
 
     fig = px.treemap(
         df_tree,
         path=["Root", "업종명(F열)"],
         values="Size",
-        color="ColorGroup",
-        color_discrete_map={"강세(Outperform)": "#ef4444", "약세(Underperform)": "#10b981"},
-        custom_data=["당일등락률(%)", "당일_지수대비(%)", "기간수익률(%)", "기간_지수대비(%)", "당일기준", "주요구성종목"],
+        color="색상구간",
+        color_discrete_map={
+            "강세(+20% 이상)": "#ef4444",
+            "중립(-20%~+20%)": "#64748b",
+            "약세(-20% 이하)": "#10b981",
+        },
+        custom_data=["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"],
     )
     fig.update_traces(
-        texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>지수대비 %{customdata[1]:+.2f}%",
+        texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>기준대비 %{customdata[1]:+.2f}%",
         textfont=dict(size=14, family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
         hovertemplate=(
-            "<b>업종:</b> %{label} (%{customdata[4]})<br>"
+            "<b>업종:</b> %{label} (%{customdata[3]})<br>"
             "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
-            "<b>당일 지수대비:</b> %{customdata[1]:+.2f}%p<br>"
-            f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}% (지수대비 %{{customdata[3]:+.2f}}%p)<br>"
+            "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%p<br>"
+            "<b>종목현황:</b> %{customdata[4]}<br>"
+            f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}%<br>"
             "<b>주요종목:</b> %{customdata[5]}<extra></extra>"
         ),
     )
     fig.update_layout(
         title=dict(
-            text=f"<b>시장분석(업종별) - 당일({run_date_str}) 등락률 & 지수대비 비트맵</b>",
+            text=f"<b>시장분석(업종별) - {ref_idx_name} 대비 ±20% 비트맵 ({run_date_str})</b>",
             font=dict(size=22, color="#f8fafc"),
             x=0.02,
         ),
@@ -609,47 +637,9 @@ def render() -> None:
 
     with detail_col_b:
         sec_meta = df_summary[df_summary["업종명(F열)"] == clicked_sector].iloc[0]
-        st.metric("당일 등락률", f"{sec_meta['당일등락률(%)']:+.2f}%", f"지수대비 {sec_meta['당일_지수대비(%)']:+.2f}%p")
+        st.metric("당일 등락률", f"{sec_meta['당일등락률(%)']:+.2f}%", f"기준지수대비 {sec_meta['기준지수대비(%)']:+.2f}%p")
         st.metric(f"{months}개월 누적수익률", f"{sec_meta['기간수익률(%)']:+.2f}%", f"지수대비 {sec_meta['기간_지수대비(%)']:+.2f}%p")
         st.metric("구성 종목 수", f"{int(sec_meta['구성종목수'])}개 (매칭 {int(sec_meta['시세매칭수'])}개)")
-
-    grp_stocks = mapping_df[mapping_df["네이버증권_업종별"] == clicked_sector].copy()
-    stock_rows: list[dict[str, Any]] = []
-    for _, r in grp_stocks.iterrows():
-        code = r["종목코드"]
-        name = r["종목명"]
-        mkt = r["시장구분"]
-        if not close_df.empty and code in close_df.columns:
-            s = close_df[code].dropna()
-            s_win = s[s.index >= cutoff_dt]
-            if len(s_win) >= 2:
-                last_p = float(s_win.iloc[-1])
-                prev_p = float(s_win.iloc[-2])
-                first_p = float(s_win.iloc[0])
-                d_ret = ((last_p / prev_p) - 1.0) * 100.0 if prev_p > 0 else 0.0
-                p_ret = ((last_p / first_p) - 1.0) * 100.0 if first_p > 0 else 0.0
-                stock_rows.append({
-                    "종목코드": code,
-                    "종목명": name,
-                    "시장구분": mkt,
-                    "현재가": round(last_p, 0),
-                    "당일등락률(%)": round(d_ret, 2),
-                    f"{months}개월수익률(%)": round(p_ret, 2),
-                })
-                continue
-        stock_rows.append({
-            "종목코드": code,
-            "종목명": name,
-            "시장구분": mkt,
-            "현재가": None,
-            "당일등락률(%)": None,
-            f"{months}개월수익률(%)": None,
-        })
-
-    df_sec_stocks = pd.DataFrame(stock_rows)
-    if not df_sec_stocks.empty and f"{months}개월수익률(%)" in df_sec_stocks.columns:
-        df_sec_stocks = df_sec_stocks.sort_values(f"{months}개월수익률(%)", ascending=False, na_position="last")
-    st.dataframe(df_sec_stocks, use_container_width=True, hide_index=True)
 
     st.markdown("### 📋 전체 업종 요약표")
     st.dataframe(df_summary, use_container_width=True, hide_index=True)
