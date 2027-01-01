@@ -325,10 +325,20 @@ def _build_synthetic_industry_etfs(
     etf_cum_series: dict[str, pd.Series] = {}
     summary_rows: list[dict[str, Any]] = []
 
-    for ind_name, grp in mapping_df.groupby("네이버증권_업종별"):
-        codes = [c for c in grp["종목코드"].unique().tolist() if not ret_matrix.empty and c in ret_matrix.columns]
-        names_preview = grp["종목명"].dropna().astype(str).unique().tolist()[:5]
-        holdings_txt = ", ".join(names_preview) if names_preview else "-"
+    mapped_groups = {k: v for k, v in mapping_df.groupby("네이버증권_업종별")}
+    all_sector_names = list(dict.fromkeys(list(mapped_groups.keys()) + (list(official_sectors.keys()) if bitmap_mode.startswith("네이버 공식") else [])))
+
+    for ind_name in all_sector_names:
+        grp = mapped_groups.get(ind_name)
+        if grp is not None:
+            codes = [c for c in grp["종목코드"].unique().tolist() if not ret_matrix.empty and c in ret_matrix.columns]
+            names_preview = grp["종목명"].dropna().astype(str).unique().tolist()[:5]
+            holdings_txt = ", ".join(names_preview) if names_preview else "-"
+            member_cnt = int(grp["종목코드"].nunique())
+        else:
+            codes = []
+            holdings_txt = "(공식업종만)"
+            member_cnt = int(official_sectors.get(ind_name, {}).get("count", 0))
 
         if codes:
             sub_ret = ret_matrix[codes].dropna(how="all")
@@ -388,7 +398,7 @@ def _build_synthetic_industry_etfs(
             "업종명(F열)": ind_name,
             "당일기준": daily_src,
             "종목현황": breadth_txt,
-            "구성종목수": int(grp["종목코드"].nunique()),
+            "구성종목수": member_cnt,
             "시세매칭수": len(codes),
             "당일등락률(%)": round(daily_ret, 2),
             "기준지수대비(%)": round(rel_pct, 2),
@@ -448,7 +458,7 @@ def render() -> None:
             st.cache_data.clear()
             st.rerun()
 
-    c1, c2, c3, c4, c5 = st.columns([2.6, 1.2, 1.7, 1.7, 1.5])
+    c1, c2, c3, c4, c5, c6 = st.columns([2.3, 1.0, 1.5, 1.6, 1.5, 1.3])
     with c1:
         uploaded_file = st.file_uploader(
             "업종 매핑 엑셀 업로드 (A:종목코드 ~ F:네이버증권_업종별)",
@@ -467,6 +477,13 @@ def render() -> None:
             key="industry_bitmap_mode",
         )
     with c5:
+        sector_scope = st.selectbox(
+            "표시 업종 범위",
+            ["전업종(공식+매핑)", "매핑업종만"],
+            index=0,
+            key="industry_sector_scope",
+        )
+    with c6:
         weighting = st.selectbox("ETF 가중방식", ["동일가중(Equal)", "거래대금/가격가중(근사)"], index=0, key="industry_weighting")
 
     mapping_df, mapping_src = _load_uploaded_mapping(uploaded_file)
@@ -502,13 +519,14 @@ def render() -> None:
             bench_label = "코스피 (KOSPI)"
 
         close_df = _fetch_stock_closes(codes_markets, start_str, end_str)
+        eff_bitmap_mode = "가상 ETF 동일가중" if sector_scope == "매핑업종만" else bitmap_mode
         df_etf_cum, df_summary = _build_synthetic_industry_etfs(
             mapping_df,
             close_df,
             idx_series,
             ref_idx_daily_ret=ref_idx_daily_ret,
             official_sectors=official_sectors,
-            bitmap_mode=bitmap_mode,
+            bitmap_mode=eff_bitmap_mode,
             weighting=weighting,
         )
 
@@ -651,6 +669,7 @@ def render() -> None:
             st.info("가상 ETF 누적수익률 시계열을 불러올 수 없습니다.")
 
     with detail_col_b:
+        grp_stocks = mapping_df[mapping_df["네이버증권_업종별"] == clicked_sector].copy()
         sec_meta = df_summary[df_summary["업종명(F열)"] == clicked_sector].iloc[0]
         st.metric("당일 등락률", f"{sec_meta['당일등락률(%)']:+.2f}%", f"기준지수대비 {sec_meta['기준지수대비(%)']:+.2f}%")
         st.metric(f"{months}개월 누적수익률", f"{sec_meta['기간수익률(%)']:+.2f}%", f"지수대비 {sec_meta['기간_지수대비(%)']:+.2f}%p")
