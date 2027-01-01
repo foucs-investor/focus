@@ -365,13 +365,21 @@ def _build_synthetic_industry_etfs(
         else:
             idx_period_ret = float(((idx_series.iloc[-1] / idx_series.iloc[0]) - 1.0) * 100.0) if len(idx_series) >= 2 else 0.0
 
-        # 기준지수(KOSPI·KOSDAQ 중 크게 상승한 지수) 대비 상대강도
-        daily_diff = daily_ret - ref_idx_daily_ret
+        # 기준지수(KOSPI·KOSDAQ 중 크게 상승한 지수) 대비 상대비율(%)
+        # 예: 기준지수 +1.0%일 때 +1.2% -> +20.0% (빨강), +0.8% -> -20.0% (초록)
+        if abs(ref_idx_daily_ret) > 1e-9:
+            if ref_idx_daily_ret > 0:
+                rel_pct = ((daily_ret / ref_idx_daily_ret) - 1.0) * 100.0
+            else:
+                rel_pct = (1.0 - (daily_ret / ref_idx_daily_ret)) * 100.0
+        else:
+            rel_pct = daily_ret * 100.0 if daily_ret != 0 else 0.0
+
         period_diff = period_ret - idx_period_ret
 
-        if daily_diff >= 20.0:
+        if rel_pct >= 20.0:
             color_zone = "강세(+20% 이상)"
-        elif daily_diff <= -20.0:
+        elif rel_pct <= -20.0:
             color_zone = "약세(-20% 이하)"
         else:
             color_zone = "중립(-20%~+20%)"
@@ -383,7 +391,7 @@ def _build_synthetic_industry_etfs(
             "구성종목수": int(grp["종목코드"].nunique()),
             "시세매칭수": len(codes),
             "당일등락률(%)": round(daily_ret, 2),
-            "기준지수대비(%)": round(daily_diff, 2),
+            "기준지수대비(%)": round(rel_pct, 2),
             "색상구간": color_zone,
             "기간수익률(%)": round(period_ret, 2),
             "기간_지수대비(%)": round(period_diff, 2),
@@ -567,7 +575,7 @@ def render() -> None:
         hovertemplate=(
             "<b>업종:</b> %{label} (%{customdata[3]})<br>"
             "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
-            "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%p<br>"
+            "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%<br>"
             "<b>종목현황:</b> %{customdata[4]}<br>"
             f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}%<br>"
             "<b>주요종목:</b> %{customdata[5]}<extra></extra>"
@@ -644,7 +652,7 @@ def render() -> None:
 
     with detail_col_b:
         sec_meta = df_summary[df_summary["업종명(F열)"] == clicked_sector].iloc[0]
-        st.metric("당일 등락률", f"{sec_meta['당일등락률(%)']:+.2f}%", f"기준지수대비 {sec_meta['기준지수대비(%)']:+.2f}%p")
+        st.metric("당일 등락률", f"{sec_meta['당일등락률(%)']:+.2f}%", f"기준지수대비 {sec_meta['기준지수대비(%)']:+.2f}%")
         st.metric(f"{months}개월 누적수익률", f"{sec_meta['기간수익률(%)']:+.2f}%", f"지수대비 {sec_meta['기간_지수대비(%)']:+.2f}%p")
         st.metric("구성 종목 수", f"{int(sec_meta['구성종목수'])}개 (매칭 {int(sec_meta['시세매칭수'])}개)")
 
