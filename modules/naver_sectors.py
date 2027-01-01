@@ -903,7 +903,6 @@ def render() -> None:
         st.metric(f"{months}개월 누적수익률", f"{sec_meta['기간수익률(%)']:+.2f}%", f"지수대비 {sec_meta['기간_지수대비(%)']:+.2f}%p")
         st.metric("구성 종목 수", f"{int(sec_meta['구성종목수'])}개 (매칭 {int(sec_meta['시세매칭수'])}개)")
 
-    st.markdown(f"### 🏢 `{clicked_sector}` 소속 기업 주가내역")
     grp_no = str(official_sectors.get(clicked_sector, {}).get("no") or "").strip()
     df_stocks = _fetch_sector_stocks_naver(clicked_sector, group_no=grp_no)
     if not df_stocks.empty:
@@ -921,6 +920,46 @@ def render() -> None:
             "시가총액(억원)": np.nan,
         })
         df_stocks = _enrich_stocks_with_yf(df_stocks, mapping_df)
+
+    # 전일대비 등락률 내림차순 정렬 및 순위 재부여
+    if not df_stocks.empty:
+        df_stocks["등락률(%)"] = pd.to_numeric(df_stocks.get("등락률(%)"), errors="coerce")
+        df_stocks = df_stocks.sort_values(
+            by=["등락률(%)", "종목명"],
+            ascending=[False, True],
+            na_position="last",
+        ).reset_index(drop=True)
+        df_stocks["순위"] = range(1, len(df_stocks) + 1)
+
+    # "소속 기업 주가내역" 옆 통계 요약(최대 상승률 기업, 최대 하락률 기업, 중위값, 평균값)
+    stat_html = ""
+    if not df_stocks.empty and df_stocks["등락률(%)"].notna().any():
+        valid_s = df_stocks.dropna(subset=["등락률(%)"]).copy()
+        max_row = valid_s.loc[valid_s["등락률(%)"].idxmax()]
+        min_row = valid_s.loc[valid_s["등락률(%)"].idxmin()]
+        max_txt = f"{html.escape(str(max_row['종목명']))} ({float(max_row['등락률(%)']):+.2f}%)"
+        min_txt = f"{html.escape(str(min_row['종목명']))} ({float(min_row['등락률(%)']):+.2f}%)"
+        med_val = float(valid_s["등락률(%)"].median())
+        avg_val = float(valid_s["등락률(%)"].mean())
+        stat_html = (
+            "<div style=\"display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px;\">"
+            f"<span style=\"background:#271719;color:#fca5a5;border:1px solid #7f1d1d;padding:4px 10px;border-radius:999px;\">▲ 최대상승: <b>{max_txt}</b></span>"
+            f"<span style=\"background:#132238;color:#93c5fd;border:1px solid #1e3a8a;padding:4px 10px;border-radius:999px;\">▼ 최대하락: <b>{min_txt}</b></span>"
+            f"<span style=\"background:#18181b;color:#e4e4e7;border:1px solid #3f3f46;padding:4px 10px;border-radius:999px;\">중위값: <b>{med_val:+.2f}%</b></span>"
+            f"<span style=\"background:#18181b;color:#e4e4e7;border:1px solid #3f3f46;padding:4px 10px;border-radius:999px;\">평균값: <b>{avg_val:+.2f}%</b></span>"
+            "</div>"
+        )
+
+    hdr_l, hdr_r = st.columns([4.2, 5.8])
+    with hdr_l:
+        st.markdown(f"### 🏢 `{clicked_sector}` 소속 기업 주가내역")
+    with hdr_r:
+        if stat_html:
+            st.markdown(
+                f"<div style=\"display:flex;justify-content:flex-end;align-items:center;height:100%;padding-top:14px;\">{stat_html}</div>",
+                unsafe_allow_html=True,
+            )
+
     if not df_stocks.empty:
         rows_html: list[str] = []
         for _, r in df_stocks.head(50).iterrows():
