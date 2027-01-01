@@ -466,9 +466,12 @@ def _fetch_sector_stocks_naver(sector_name: str, group_no: str = "") -> pd.DataF
                 price = _to_float(tds[1]) if len(tds) > 1 else None
                 diff_val = _to_float(tds[2]) if len(tds) > 2 else None
                 rate_val = _to_float(tds[3]) if len(tds) > 3 else None
-                vol = _to_float(tds[6]) if len(tds) > 6 else None
-                mcap_raw = _to_float(tds[5]) if len(tds) > 5 else None
-                amt_raw = _to_float(tds[7]) if len(tds) > 7 else None
+                # 네이버금융 업종 상세 테이블: 보통 4=거래량, 5=거래대금(백만원), 8=시가총액(억원) (일부 레이아웃 대비 안전 파싱)
+                vol = _to_float(tds[4]) if len(tds) > 4 else None
+                amt_raw = _to_float(tds[5]) if len(tds) > 5 else None
+                mcap_raw = _to_float(tds[8]) if len(tds) > 8 else (_to_float(tds[6]) if len(tds) > 6 and len(tds) <= 7 else None)
+                # 거래대금(백만원) -> 억원 변환 (단, 이미 억원 수준이거나 비어있으면 보완)
+                amt_eok = round(amt_raw / 100.0, 2) if amt_raw is not None else None
                 rows.append({
                     "순위": len(rows) + 1,
                     "종목코드": code,
@@ -477,7 +480,7 @@ def _fetch_sector_stocks_naver(sector_name: str, group_no: str = "") -> pd.DataF
                     "전일대비": diff_val,
                     "등락률(%)": rate_val,
                     "거래량": vol,
-                    "거래대금(억원)": round(amt_raw / 100.0, 2) if amt_raw is not None else None,
+                    "거래대금(억원)": amt_eok,
                     "시가총액(억원)": mcap_raw,
                 })
         except Exception:
@@ -562,7 +565,12 @@ def _enrich_stocks_with_yf(stocks_df: pd.DataFrame, mapping_df: pd.DataFrame) ->
 
     # 1) 네이버 polling API 일괄 조회 (가장 최근일 종가/전일대비/등락률/거래량/시총)
     codes_unique = [c for c in out["종목코드"].map(_normalize_code).unique().tolist() if len(c) == 6]
-    if codes_unique and out["현재가"].isna().any():
+    need_detail = (
+        out["현재가"].isna().any()
+        or out["거래대금(억원)"].isna().any()
+        or out["시가총액(억원)"].isna().any()
+    )
+    if codes_unique and need_detail:
         try:
             for i in range(0, len(codes_unique), 60):
                 chunk = codes_unique[i:i + 60]
@@ -591,10 +599,72 @@ def _enrich_stocks_with_yf(stocks_df: pd.DataFrame, mapping_df: pd.DataFrame) ->
                         out.at[idx, "등락률(%)"] = cr
                     if pd.isna(r.get("거래량")) and vol is not None:
                         out.at[idx, "거래량"] = vol
-                    if pd.isna(r.get("거래대금(억원)")) and amt is not None:
-                        out.at[idx, "거래대금(억원)"] = round(amt / 1e8, 2)
+                    if pd.isna(r.get("거래대금(억원)")):
+                        if amt is not None:
+                            out.at[idx, "거래대금(억원)"] = round(amt / 1e8, 2)
+                        elif cp is not None and vol is not None:
+                            out.at[idx, "거래대금(억원)"] = round((cp * vol) / 1e8, 2)
+                    mcap_val = _to_float(d.get("marketValue"))
+                    if pd.isna(r.get("시가총액(억원)")) and mcap_val is not None:
+                        out.at[idx, "시가총액(억원)"] = round(mcap_val / 1e8, 2) if mcap_val > 1e7 else mcap_val
         except Exception:
             pass
+
+    # 1-b) 여전히 거래대금/시가총액이 비어 있는 종목은 네이버 모바일 basic API로 보완
+    missing_meta_codes = [
+        _normalize_code(r.get("종목코드", ""))
+        for _, r in out.iterrows()
+        if len(_normalize_code(r.get("종목코드", ""))) == 6
+        and (pd.isna(r.get("시가총액(억원)")) or pd.isna(r.get("거래대금(억원)")))
+    ]
+    if missing_meta_codes:
+        basic_map: dict[str, tuple[float | None, float | None]] = {}
+        for cd in list(dict.fromkeys(missing_meta_codes))[:40]:
+            try:
+                b_url = f"https://m.stock.naver.com/api/stock/{cd}/basic"
+                b_resp = requests.get(b_url, headers=HEADERS, timeout=4)
+                if b_resp.status_code != 200:
+                    continue
+                b_data = json.loads(b_resp.text)
+                mcap_txt = str(b_data.get("marketValue") or "")
+                mcap_eok = None
+                if mcap_txt:
+                    jo = 0.0
+                    eok = 0.0
+                    m_jo = re.search(r"([0-9,]+)\s*조", mcap_txt)
+                    m_eo = re.search(r"(?:조|^)\s*([0-9,]+)\s*억?", mcap_txt)
+                    if m_jo:
+                        jo = float(m_jo.group(1).replace(",", ""))
+                        m_eo2 = re.search(r"조\s*([0-9,]+)", mcap_txt)
+                        eok = float(m_eo2.group(1).replace(",", "")) if m_eo2 else 0.0
+                        mcap_eok = jo * 10000.0 + eok
+                    else:
+                        v = _to_float(mcap_txt)
+                        if v is not None:
+                            mcap_eok = v
+                tv_txt = b_data.get("accumulatedTradingValue")
+                tv_eok = None
+                if tv_txt is not None:
+                    tv_num = _to_float(tv_txt)
+                    if tv_num is not None:
+                        tv_eok = round(tv_num / 1e8, 2) if tv_num > 1e6 else tv_num
+                basic_map[cd] = (tv_eok, mcap_eok)
+            except Exception:
+                continue
+        if basic_map:
+            for idx, r in out.iterrows():
+                cd = _normalize_code(r.get("종목코드", ""))
+                if cd in basic_map:
+                    tv_eok, mcap_eok = basic_map[cd]
+                    if pd.isna(r.get("거래대금(억원)")) and tv_eok is not None:
+                        out.at[idx, "거래대금(억원)"] = tv_eok
+                    if pd.isna(r.get("시가총액(억원)")) and mcap_eok is not None:
+                        out.at[idx, "시가총액(억원)"] = mcap_eok
+
+    # 1-c) 최종 안전망: 현재가·거래량이 있는데 거래대금이 비어 있으면 근사 거래대금(현재가*거래량/1억) 계산
+    for idx, r in out.iterrows():
+        if pd.isna(r.get("거래대금(억원)")) and pd.notna(r.get("현재가")) and pd.notna(r.get("거래량")):
+            out.at[idx, "거래대금(억원)"] = round(float(r["현재가"]) * float(r["거래량"]) / 1e8, 2)
 
     # 2) 여전히 현재가/거래량이 비어 있는 종목은 yfinance 최근 5일 종가/거래량으로 보완
     if out["현재가"].isna().any():
