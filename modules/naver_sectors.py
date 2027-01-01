@@ -142,7 +142,68 @@ def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
 def _fetch_naver_official_sectors() -> dict[str, dict[str, Any]]:
     """
     네이버 증권 공식 업종별 당일 등락률 및 상승/보합/하락 종목수 조회.
+    모바일 API가 일부(약 20개)만 반환할 수 있으므로 PC 업종 전체 테이블(약 70~80개)을 우선/병합 수집.
     """
+    merged: dict[str, dict[str, Any]] = {}
+
+    # 1) PC 네이버금융 업종 전체 테이블 (pd.read_html)
+    try:
+        url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
+        resp = requests.get(url, headers=HEADERS, timeout=8)
+        resp.raise_for_status()
+        resp.encoding = "euc-kr"
+        tables = pd.read_html(resp.text)
+        for t in tables:
+            if "업종명" not in t.columns:
+                continue
+            for _, r in t.dropna(subset=["업종명"]).iterrows():
+                name = str(r["업종명"]).strip()
+                rate = _to_float(r.get("전일대비"))
+                if name and name != "업종명" and rate is not None:
+                    up = int(_to_float(r.get("상승")) or 0)
+                    flat = int(_to_float(r.get("보합")) or 0)
+                    down = int(_to_float(r.get("하락")) or 0)
+                    merged[name] = {
+                        "no": "",
+                        "daily_ret": round(rate, 2),
+                        "up": up,
+                        "flat": flat,
+                        "down": down,
+                        "count": up + flat + down,
+                    }
+    except Exception:
+        pass
+
+    # 2) BeautifulSoup 보완 파싱
+    if len(merged) < 40:
+        try:
+            from bs4 import BeautifulSoup
+            url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
+            resp = requests.get(url, headers=HEADERS, timeout=8)
+            resp.raise_for_status()
+            resp.encoding = "euc-kr"
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for tr in soup.select("table.type_1 tr"):
+                tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                if len(tds) >= 5:
+                    name = tds[0].strip()
+                    rate = _to_float(tds[1])
+                    if name and rate is not None:
+                        up = int(_to_float(tds[4]) or 0) if len(tds) > 4 else 0
+                        flat = int(_to_float(tds[5]) or 0) if len(tds) > 5 else 0
+                        down = int(_to_float(tds[6]) or 0) if len(tds) > 6 else 0
+                        merged.setdefault(name, {
+                            "no": "",
+                            "daily_ret": round(rate, 2),
+                            "up": up,
+                            "flat": flat,
+                            "down": down,
+                            "count": up + flat + down,
+                        })
+        except Exception:
+            pass
+
+    # 3) 모바일 API 병합 (누락 업종 보완 및 group no 확보)
     for url in (
         "https://m.stock.naver.com/api/stocks/upjong/group",
         "https://m.stock.naver.com/api/stocks/industry",
@@ -156,7 +217,6 @@ def _fetch_naver_official_sectors() -> dict[str, dict[str, Any]]:
                 if isinstance(data, list)
                 else (data.get("groups") or data.get("industries") or data.get("result") or [])
             )
-            out: dict[str, dict[str, Any]] = {}
             for it in items:
                 if not isinstance(it, dict):
                     continue
@@ -166,81 +226,19 @@ def _fetch_naver_official_sectors() -> dict[str, dict[str, Any]]:
                     up = int(_to_float(it.get("risingCount") or it.get("upCount")) or 0)
                     flat = int(_to_float(it.get("steadyCount") or it.get("flatCount")) or 0)
                     down = int(_to_float(it.get("fallingCount") or it.get("downCount")) or 0)
-                    out[name] = {
-                        "no": str(it.get("no") or it.get("code") or "").strip(),
-                        "daily_ret": round(rate, 2),
-                        "up": up,
-                        "flat": flat,
-                        "down": down,
-                        "count": up + flat + down,
-                    }
-            if out:
-                return out
+                    if name not in merged:
+                        merged[name] = {
+                            "no": str(it.get("no") or it.get("code") or "").strip(),
+                            "daily_ret": round(rate, 2),
+                            "up": up,
+                            "flat": flat,
+                            "down": down,
+                            "count": up + flat + down,
+                        }
         except Exception:
             continue
 
-    try:
-        url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
-        resp = requests.get(url, headers=HEADERS, timeout=8)
-        resp.raise_for_status()
-        resp.encoding = "euc-kr"
-        tables = pd.read_html(resp.text)
-        out = {}
-        for t in tables:
-            if "업종명" not in t.columns:
-                continue
-            for _, r in t.dropna(subset=["업종명"]).iterrows():
-                name = str(r["업종명"]).strip()
-                rate = _to_float(r.get("전일대비"))
-                if name and name != "업종명" and rate is not None:
-                    up = int(_to_float(r.get("상승")) or 0)
-                    flat = int(_to_float(r.get("보합")) or 0)
-                    down = int(_to_float(r.get("하락")) or 0)
-                    out[name] = {
-                        "no": "",
-                        "daily_ret": round(rate, 2),
-                        "up": up,
-                        "flat": flat,
-                        "down": down,
-                        "count": up + flat + down,
-                    }
-        if out:
-            return out
-    except Exception:
-        pass
-
-    # BeautifulSoup fallback for finance.naver.com/sise/sise_group.naver?type=upjong
-    try:
-        from bs4 import BeautifulSoup
-        url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
-        resp = requests.get(url, headers=HEADERS, timeout=8)
-        resp.raise_for_status()
-        resp.encoding = "euc-kr"
-        soup = BeautifulSoup(resp.text, "html.parser")
-        out = {}
-        for tr in soup.select("table.type_1 tr"):
-            tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
-            if len(tds) >= 5:
-                name = tds[0].strip()
-                rate = _to_float(tds[1])
-                if name and rate is not None:
-                    up = int(_to_float(tds[4]) or 0) if len(tds) > 4 else 0
-                    flat = int(_to_float(tds[5]) or 0) if len(tds) > 5 else 0
-                    down = int(_to_float(tds[6]) or 0) if len(tds) > 6 else 0
-                    out[name] = {
-                        "no": "",
-                        "daily_ret": round(rate, 2),
-                        "up": up,
-                        "flat": flat,
-                        "down": down,
-                        "count": up + flat + down,
-                    }
-        if out:
-            return out
-    except Exception:
-        pass
-
-    return {}
+    return merged
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -597,6 +595,7 @@ def render() -> None:
         df_tree,
         path=["Root", "업종명(F열)"],
         values="Size",
+        maxdepth=2,
         custom_data=["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"],
     )
     red_thresh_ui = ref_idx_daily_ret * 1.2
