@@ -406,29 +406,23 @@ def _build_synthetic_industry_etfs(
         else:
             idx_period_ret = float(((idx_series.iloc[-1] / idx_series.iloc[0]) - 1.0) * 100.0) if len(idx_series) >= 2 else 0.0
 
-        # 기준지수 대비 상대비율 (배율 기준: >= 1.2배 빨강, <= 0.8배 초록, 그 사이 회색)
+        # 사용자 지정 직접 비교 규칙:
+        # 빨간색: 기준지수 * 1.2 <= 해당 업종
+        # 초록색: 기준지수 * 0.8 >= 해당 업종
+        # 나머지: 회색
+        red_thresh = ref_idx_daily_ret * 1.2
+        green_thresh = ref_idx_daily_ret * 0.8
+        if red_thresh <= daily_ret:
+            color_zone = "강세(기준×1.2 이상)"
+        elif green_thresh >= daily_ret:
+            color_zone = "약세(기준×0.8 이하)"
+        else:
+            color_zone = "중립(그 외)"
+
         if abs(ref_idx_daily_ret) > 1e-9:
-            ratio_vs_ref = daily_ret / ref_idx_daily_ret
-            if ref_idx_daily_ret > 0:
-                rel_pct = (ratio_vs_ref - 1.0) * 100.0
-                if ratio_vs_ref >= 1.2:
-                    color_zone = "강세(1.2배 이상)"
-                elif ratio_vs_ref <= 0.8:
-                    color_zone = "약세(0.8배 이하)"
-                else:
-                    color_zone = "중립(0.8~1.2배)"
-            else:
-                # 하락장(-): 더 크게 하락(비율 >= 1.2배)하면 약세(초록), 덜 하락(비율 <= 0.8배)하면 강세(빨강)
-                rel_pct = (1.0 - ratio_vs_ref) * 100.0
-                if ratio_vs_ref >= 1.2:
-                    color_zone = "약세(0.8배 이하)"
-                elif ratio_vs_ref <= 0.8:
-                    color_zone = "강세(1.2배 이상)"
-                else:
-                    color_zone = "중립(0.8~1.2배)"
+            rel_pct = ((daily_ret / ref_idx_daily_ret) - 1.0) * 100.0 if ref_idx_daily_ret > 0 else (1.0 - (daily_ret / ref_idx_daily_ret)) * 100.0
         else:
             rel_pct = daily_ret * 100.0 if daily_ret != 0 else 0.0
-            color_zone = "강세(1.2배 이상)" if daily_ret > 0 else ("약세(0.8배 이하)" if daily_ret < 0 else "중립(0.8~1.2배)")
 
         period_diff = period_ret - idx_period_ret
 
@@ -589,9 +583,9 @@ def render() -> None:
             </div>
             <div style="border-top: 1px solid #334155; padding-top: 10px; display: flex; gap: 20px; font-size: 15px; color: #e2e8f0;">
                 <span>색상 기준 (기준지수 대비):</span>
-                <span style="color: #ef4444; font-weight: bold;">빨강 (1.2배 이상): {red_cnt}개</span>
-                <span style="color: #94a3b8; font-weight: bold;">회색 (0.8~1.2배): {gray_cnt}개</span>
-                <span style="color: #10b981; font-weight: bold;">초록 (0.8배 이하): {green_cnt}개</span>
+                <span style="color: #ef4444; font-weight: bold;">빨강 (기준×1.2 ≤ 업종): {red_cnt}개</span>
+                <span style="color: #94a3b8; font-weight: bold;">회색 (그 외): {gray_cnt}개</span>
+                <span style="color: #10b981; font-weight: bold;">초록 (기준×0.8 ≥ 업종): {green_cnt}개</span>
             </div>
         </div>
         """,
