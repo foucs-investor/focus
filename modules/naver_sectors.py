@@ -1,38 +1,22 @@
-import openpyxl
-import pandas as pd
-import json
-from pathlib import Path
+# modules/market_analysis_industry.py
+from __future__ import annotations
 
-MENU_NAME = '네이버 업종'
-
-# Check what files are in current workspace
-files = sorted([p.name for p in Path(".").iterdir() if p.is_file()])
-print("Workspace files:", files)
-
-# Load v3 xlsx if available to see existing mapping structure
-v3_path = Path("네이버_업종별_소속종목_정리-v3.xlsx")
-if v3_path.exists():
-    xls = pd.ExcelFile(v3_path)
-    print("Sheets:", xls.sheet_names)
-    df_sum = pd.read_excel(xls, sheet_name="대시보드_요약", header=9)
-    print("Summary head:\n", df_sum.head(10))
-    df_stk = pd.read_excel(xls, sheet_name="업종별_전체종목")
-    print("Stocks shape:", df_stk.shape)
-    print("Stocks head:\n", df_stk.head(8))
-
-# Build Python mapping script (업종코드 -> 업종명 -> 소속기업 리스트) + JSON/CSV/XLSX export
-# Note: Sandbox has no live internet access to Naver Finance, so we provide the exact
-# Python crawler + mapping dictionary structure + pre-populated sample mapping from v3.
-mapping_script = '''from __future__ import annotations
-
-import json
+from datetime import datetime, timedelta
+from io import BytesIO
 import re
-import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
+import plotly.express as px
 import requests
-from bs4 import BeautifulSoup
+import streamlit as st
+import yfinance as yf
+
+# 사이드바 라디오 버튼에 표시될 메뉴명
+MENU_NAME = "시장분석(업종별)"
+KST = ZoneInfo("Asia/Seoul")
 
 HEADERS = {
     "User-Agent": (
@@ -40,116 +24,448 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     ),
     "Referer": "https://finance.naver.com/",
+    "Accept": "application/json, text/plain, */*",
 }
 
-
-def get_naver_sectors() -> list[dict[str, Any]]:
-    """네이버 금융 업종 전체 목록 조회 (finance.naver.com/sise/sise_group.naver?type=upjong)"""
-    url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
-    resp = requests.get(url, headers=HEADERS, timeout=10)
-    resp.raise_for_status()
-    resp.encoding = "euc-kr"
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    sectors: list[dict[str, Any]] = []
-    for a in soup.select("table.type_1 a[href*=\\"sise_group_detail.naver?type=upjong\\"]"):
-        m = re.search(r"no=(\\d+)", a.get("href", ""))
-        if not m:
-            continue
-        no = m.group(1)
-        name = a.get_text(strip=True)
-        tr = a.find_parent("tr")
-        tds = [td.get_text(strip=True) for td in tr.find_all("td")] if tr else []
-        sectors.append({
-            "sector_no": no,
-            "sector_name": name,
-            "change_rate": tds[1] if len(tds) > 1 else "",
-            "rising": tds[2] if len(tds) > 2 else "",
-            "steady": tds[3] if len(tds) > 3 else "",
-            "falling": tds[4] if len(tds) > 4 else "",
-        })
-    return sectors
+DEFAULT_MAPPING_ROWS: list[dict[str, str]] = [
+    {"종목코드": "000210", "종목명": "DL", "시장구분": "KOSPI", "섹터": "화학", "WI26": "화학", "네이버증권_업종별": "화학"},
+    {"종목코드": "004840", "종목명": "DRB동일", "시장구분": "KOSPI", "섹터": "화학", "WI26": "화학", "네이버증권_업종별": "화학"},
+    {"종목코드": "298050", "종목명": "HS효성첨단소재", "시장구분": "KOSPI", "섹터": "화학", "WI26": "화학", "네이버증권_업종별": "화학"},
+    {"종목코드": "025000", "종목명": "KPX케미칼", "시장구분": "KOSPI", "섹터": "화학", "WI26": "화학", "네이버증권_업종별": "화학"},
+    {"종목코드": "352820", "종목명": "하이브", "시장구분": "KOSPI", "섹터": "엔터", "WI26": "미디어", "네이버증권_업종별": "방송과엔터테인먼트"},
+    {"종목코드": "035900", "종목명": "JYP Ent.", "시장구분": "KOSDAQ", "섹터": "엔터", "WI26": "미디어", "네이버증권_업종별": "방송과엔터테인먼트"},
+    {"종목코드": "041510", "종목명": "에스엠", "시장구분": "KOSDAQ", "섹터": "엔터", "WI26": "미디어", "네이버증권_업종별": "방송과엔터테인먼트"},
+    {"종목코드": "005930", "종목명": "삼성전자", "시장구분": "KOSPI", "섹터": "IT", "WI26": "반도체", "네이버증권_업종별": "반도체"},
+    {"종목코드": "000660", "종목명": "SK하이닉스", "시장구분": "KOSPI", "섹터": "IT", "WI26": "반도체", "네이버증권_업종별": "반도체"},
+    {"종목코드": "042700", "종목명": "한미반도체", "시장구분": "KOSPI", "섹터": "IT", "WI26": "반도체", "네이버증권_업종별": "반도체"},
+]
 
 
-def get_sector_stocks(sector_no: str) -> list[dict[str, Any]]:
-    """특정 업종(no)에 속한 전체 기업 조회"""
-    url = f"https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no={sector_no}"
-    resp = requests.get(url, headers=HEADERS, timeout=10)
-    resp.raise_for_status()
-    resp.encoding = "euc-kr"
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    stocks: list[dict[str, Any]] = []
-    for tr in soup.select("table.type_5 tbody tr"):
-        a = tr.select_one("td.name a[href*=\\"code=\\"]")
-        if not a:
-            continue
-        m = re.search(r"code=(\\d{6})", a.get("href", ""))
-        code = m.group(1) if m else ""
-        name = a.get_text(strip=True)
-        tds = [td.get_text(strip=True) for td in tr.find_all("td")]
-        stocks.append({
-            "code": code,
-            "name": name,
-            "price": tds[1] if len(tds) > 1 else "",
-            "change_rate": tds[3] if len(tds) > 3 else "",
-            "volume": tds[6] if len(tds) > 6 else "",
-            "trading_value_m": tds[7] if len(tds) > 7 else "",
-        })
-    return stocks
+def _normalize_code(raw: Any) -> str:
+    s = re.sub(r"[^0-9A-Za-z]", "", str(raw or "")).upper()
+    if len(s) == 6:
+        return s
+    return s.zfill(6) if s.isdigit() and len(s) <= 6 else ""
 
 
-def build_sector_company_mapping(delay_sec: float = 0.15) -> dict[str, dict[str, Any]]:
+def _normalize_market(raw: Any) -> str:
+    m = str(raw or "").strip().upper()
+    if "KQ" in m or "코스닥" in m or "KOSDAQ" in m:
+        return "KOSDAQ"
+    return "KOSPI"
+
+
+def _to_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if pd.notna(val) else None
+    cleaned = str(val).replace(",", "").replace("%", "").strip()
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
     """
-    반환 구조:
-    {
-        "285": {
-            "sector_name": "방송과엔터테인먼트",
-            "change_rate": "+6.13%",
-            "stocks": [{"code": "352820", "name": "하이브", ...}, ...]
+    업로드된 엑셀/CSV에서 종목코드, 종목명, 시장구분, 섹터, WI26, 네이버증권_업종별(F열) 파싱.
+    업로드가 없으면 워크스페이스 내 기존 xlsx/폴백 샘플 사용.
+    """
+    if uploaded_file is not None:
+        name = uploaded_file.name.lower()
+        if name.endswith(".csv"):
+            df = pd.read_csv(uploaded_file, dtype=str)
+        else:
+            xls = pd.ExcelFile(uploaded_file)
+            sheet = xls.sheet_names[0]
+            df = pd.read_excel(xls, sheet_name=sheet, dtype=str)
+        src_label = f"업로드 파일: {uploaded_file.name}"
+    else:
+        for cand in ("네이버_업종별_소속종목_정리-v3.xlsx", "네이버_업종별_소속종목_정리.xlsx"):
+            p = Path(cand) if "Path" in globals() else None
+            if p and p.exists():
+                try:
+                    xls = pd.ExcelFile(p)
+                    for sh in xls.sheet_names:
+                        tmp = pd.read_excel(xls, sheet_name=sh, dtype=str)
+                        if "네이버증권_업종별" in tmp.columns or tmp.shape[1] >= 6:
+                            df = tmp
+                            src_label = f"기본 샘플({cand})"
+                            break
+                    else:
+                        continue
+                    break
+                except Exception:
+                    continue
+        else:
+            return pd.DataFrame(DEFAULT_MAPPING_ROWS), "내장 샘플 매핑(파일 미업로드)"
+
+    if df.empty:
+        return pd.DataFrame(DEFAULT_MAPPING_ROWS), "내장 샘플 매핑(빈 파일)"
+
+    df = df.dropna(how="all").copy()
+    cols = list(df.columns)
+
+    def _pick_col(candidates: list[str], fallback_idx: int) -> str | None:
+        for cand in candidates:
+            for c in cols:
+                if cand in str(c).replace(" ", "").lower():
+                    return c
+        return cols[fallback_idx] if len(cols) > fallback_idx else None
+
+    c_code = _pick_col(["종목코드", "code", "ticker"], 0)
+    c_name = _pick_col(["종목명", "name"], 1)
+    c_mkt = _pick_col(["시장구분", "market"], 2)
+    c_sec = _pick_col(["섹터", "sector"], 3)
+    c_wi26 = _pick_col(["wi26"], 4)
+    c_ind = _pick_col(["네이버증권_업종별", "업종별", "업종명", "industry"], 5)
+
+    out = pd.DataFrame({
+        "종목코드": df[c_code].map(_normalize_code) if c_code else "",
+        "종목명": df[c_name].astype(str).str.strip() if c_name else "",
+        "시장구분": df[c_mkt].map(_normalize_market) if c_mkt else "KOSPI",
+        "섹터": df[c_sec].astype(str).str.strip() if c_sec else "",
+        "WI26": df[c_wi26].astype(str).str.strip() if c_wi26 else "",
+        "네이버증권_업종별": df[c_ind].astype(str).str.strip() if c_ind else "",
+    })
+    out = out[
+        (out["종목코드"].str.len() == 6)
+        & (out["네이버증권_업종별"] != "")
+        & (out["네이버증권_업종별"].str.lower() != "nan")
+    ].copy()
+    out = out.drop_duplicates(subset=["종목코드", "네이버증권_업종별"]).reset_index(drop=True)
+    if out.empty:
+        return pd.DataFrame(DEFAULT_MAPPING_ROWS), f"{src_label} (유효 행 없어 내장 샘플 사용)"
+    return out, src_label
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _fetch_index_series(benchmark: str, start_str: str, end_str: str) -> tuple[pd.Series, float, float]:
+    """선택 벤치마크(^KS11 또는 ^KQ11) 기간 종가 시계열 및 최신가/기간수익률 반환"""
+    ticker = "^KQ11" if "코스닥" in benchmark or "KQ11" in benchmark else "^KS11"
+    fdr_sym = "KQ11" if ticker == "^KQ11" else "KS11"
+
+    s = pd.Series(dtype=float)
+    try:
+        import FinanceDataReader as fdr
+        idf = fdr.DataReader(fdr_sym, start_str, end_str)
+        if isinstance(idf, pd.DataFrame) and not idf.empty and "Close" in idf.columns:
+            idf.index = pd.to_datetime(idf.index)
+            s = pd.to_numeric(idf["Close"], errors="coerce").dropna().sort_index()
+    except Exception:
+        pass
+
+    if s.empty:
+        try:
+            ydf = yf.download(ticker, start=start_str, end=end_str, auto_adjust=True, progress=False)
+            if isinstance(ydf, pd.DataFrame) and not ydf.empty:
+                if isinstance(ydf.columns, pd.MultiIndex):
+                    ydf.columns = ydf.columns.get_level_values(0)
+                s = pd.to_numeric(ydf["Close"], errors="coerce").dropna()
+                s.index = pd.to_datetime(s.index)
+                s = s.sort_index()
+        except Exception:
+            pass
+
+    if s.empty:
+        return pd.Series(dtype=float), 0.0, 0.0
+
+    last_val = float(s.iloc[-1])
+    first_val = float(s.iloc[0])
+    period_ret = ((last_val / first_val) - 1.0) * 100.0 if first_val > 0 else 0.0
+    return s, last_val, period_ret
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _fetch_stock_closes(codes_markets: tuple[tuple[str, str], ...], start_str: str, end_str: str) -> pd.DataFrame:
+    """종목코드·시장구분 튜플 목록에 대해 기간 종가 매트릭스 조회"""
+    if not codes_markets:
+        return pd.DataFrame()
+
+    yf_tickers: list[str] = []
+    code_to_yf: dict[str, str] = {}
+    for code, mkt in codes_markets:
+        sfx = ".KQ" if _normalize_market(mkt) == "KOSDAQ" else ".KS"
+        yt = f"{code}{sfx}"
+        yf_tickers.append(yt)
+        code_to_yf[code] = yt
+
+    close_df = pd.DataFrame()
+    # 1) FinanceDataReader 시도 (소량~중량)
+    try:
+        import FinanceDataReader as fdr
+        series_map: dict[str, pd.Series] = {}
+        for code, _ in codes_markets[:120]:
+            try:
+                sdf = fdr.DataReader(code, start_str, end_str)
+                if isinstance(sdf, pd.DataFrame) and not sdf.empty and "Close" in sdf.columns:
+                    idx = pd.to_datetime(sdf.index)
+                    series_map[code] = pd.to_numeric(sdf["Close"], errors="coerce")
+                    series_map[code].index = idx
+            except Exception:
+                continue
+        if series_map:
+            close_df = pd.DataFrame(series_map).sort_index()
+    except Exception:
+        pass
+
+    # 2) yfinance 배치 폴백/보완
+    if close_df.empty:
+        try:
+            dl = yf.download(
+                list(dict.fromkeys(yf_tickers)),
+                start=start_str,
+                end=end_str,
+                auto_adjust=True,
+                progress=False,
+                group_by="ticker",
+                threads=True,
+            )
+            if isinstance(dl, pd.DataFrame) and not dl.empty:
+                series_map = {}
+                if isinstance(dl.columns, pd.MultiIndex):
+                    for code, yt in code_to_yf.items():
+                        if yt in dl.columns.get_level_values(0):
+                            sub = dl[yt]
+                            if "Close" in sub.columns:
+                                s = pd.to_numeric(sub["Close"], errors="coerce")
+                                s.index = pd.to_datetime(s.index)
+                                series_map[code] = s
+                elif "Close" in dl.columns and len(codes_markets) == 1:
+                    code = codes_markets[0][0]
+                    s = pd.to_numeric(dl["Close"], errors="coerce")
+                    s.index = pd.to_datetime(s.index)
+                    series_map[code] = s
+                if series_map:
+                    close_df = pd.DataFrame(series_map).sort_index()
+        except Exception:
+            pass
+
+    if not close_df.empty:
+        close_df = close_df.loc[~close_df.index.duplicated(keep="last")].sort_index().ffill()
+    return close_df
+
+
+def _build_synthetic_industry_etfs(
+    mapping_df: pd.DataFrame,
+    close_df: pd.DataFrame,
+    idx_series: pd.Series,
+    weighting: str = "동일가중(Equal)",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    F열(네이버증권_업종별) 기준으로 업종별 가상 ETF 일별 누적수익률(%) 및 요약 테이블 생성.
+    """
+    ret_matrix = close_df.pct_change().replace([np.inf, -np.inf], np.nan) if not close_df.empty else pd.DataFrame()
+    idx_ret = idx_series.pct_change().replace([np.inf, -np.inf], np.nan) if not idx_series.empty else pd.Series(dtype=float)
+
+    etf_cum_series: dict[str, pd.Series] = {}
+    summary_rows: list[dict[str, Any]] = []
+
+    for ind_name, grp in mapping_df.groupby("네이버증권_업종별"):
+        codes = [c for c in grp["종목코드"].unique().tolist() if not ret_matrix.empty and c in ret_matrix.columns]
+        names_preview = grp["종목명"].dropna().astype(str).unique().tolist()[:5]
+        holdings_txt = ", ".join(names_preview) if names_preview else "-"
+
+        if codes:
+            sub_ret = ret_matrix[codes].dropna(how="all")
+            if weighting == "거래대금/가격가중(근사)" and not close_df.empty:
+                w = close_df[codes].iloc[0].fillna(0.0)
+                w = w / w.sum() if w.sum() > 0 else pd.Series(1.0 / len(codes), index=codes)
+                port_ret = sub_ret.fillna(0.0).mul(w, axis=1).sum(axis=1)
+            else:
+                port_ret = sub_ret.mean(axis=1, skipna=True).fillna(0.0)
+
+            cum_pct = ((1.0 + port_ret).cumprod() - 1.0) * 100.0
+            if not cum_pct.empty:
+                cum_pct.iloc[0] = 0.0
+            etf_cum_series[ind_name] = cum_pct
+            period_ret = float(cum_pct.iloc[-1]) if not cum_pct.empty else 0.0
+        else:
+            period_ret = 0.0
+
+        if not idx_ret.empty and ind_name in etf_cum_series:
+            idx_cum = ((1.0 + idx_ret.reindex(etf_cum_series[ind_name].index).fillna(0.0)).cumprod() - 1.0) * 100.0
+            idx_period_ret = float(idx_cum.iloc[-1]) if not idx_cum.empty else 0.0
+        else:
+            idx_period_ret = float(((idx_series.iloc[-1] / idx_series.iloc[0]) - 1.0) * 100.0) if len(idx_series) >= 2 else 0.0
+
+        rel_strength = period_ret - idx_period_ret
+        summary_rows.append({
+            "업종명(F열)": ind_name,
+            "구성종목수": int(grp["종목코드"].nunique()),
+            "시세매칭수": len(codes),
+            "기간수익률(%)": round(period_ret, 2),
+            "지수대비(%)": round(rel_strength, 2),
+            "상대강도": "강세(Outperform)" if rel_strength >= 0 else "약세(Underperform)",
+            "주요구성종목": holdings_txt,
+        })
+
+    df_etf_cum = pd.DataFrame(etf_cum_series).sort_index() if etf_cum_series else pd.DataFrame()
+    df_summary = pd.DataFrame(summary_rows)
+    if not df_summary.empty:
+        df_summary = df_summary.sort_values("지수대비(%)", ascending=False).reset_index(drop=True)
+    return df_etf_cum, df_summary
+
+
+def _build_excel_bytes(df_mapping: pd.DataFrame, df_summary: pd.DataFrame, df_etf_cum: pd.DataFrame) -> bytes:
+    buf = BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df_summary.to_excel(writer, sheet_name="업종별_ETF_요약", index=False)
+        df_mapping.to_excel(writer, sheet_name="원본_업종매핑", index=False)
+        if not df_etf_cum.empty:
+            df_etf_cum.to_excel(writer, sheet_name="업종별_누적수익률")
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def render() -> None:
+    now = datetime.now(KST)
+    run_date_str = now.strftime("%Y-%m-%d")
+    run_timestamp = now.strftime("%Y-%m-%d %H:%M:%S (KST)")
+
+    col_t, col_r = st.columns([8, 2])
+    with col_t:
+        st.markdown(f"## 📊 {MENU_NAME}")
+        st.caption("F열(네이버증권_업종별) 기준 가상 ETF 구성 · 기간 누적수익률 · 코스피/코스닥 대비 상대강도 트리맵")
+    with col_r:
+        if st.button("🔄 새로고침", key="refresh_market_analysis_industry"):
+            st.cache_data.clear()
+            st.rerun()
+
+    # 컨트롤 바 (업로드 + 기간(기본 3개월, 입력 가능) + 벤치마크(기본 코스피))
+    c1, c2, c3, c4 = st.columns([3, 1.5, 2, 1.5])
+    with c1:
+        uploaded_file = st.file_uploader(
+            "업종 매핑 엑셀 업로드 (A:종목코드 ~ F:네이버증권_업종별)",
+            type=["xlsx", "xls", "csv"],
+            key="industry_mapping_uploader",
+        )
+    with c2:
+        months = st.number_input("조회 기간 (개월)", min_value=1, max_value=36, value=3, step=1, key="industry_months")
+    with c3:
+        benchmark = st.selectbox("비교 지수", ["코스피 (^KS11)", "코스닥 (^KQ11)"], index=0, key="industry_benchmark")
+    with c4:
+        weighting = st.selectbox("ETF 가중방식", ["동일가중(Equal)", "거래대금/가격가중(근사)"], index=0, key="industry_weighting")
+
+    mapping_df, mapping_src = _load_uploaded_mapping(uploaded_file)
+
+    end_dt = now.date()
+    start_dt = end_dt - timedelta(days=int(months) * 31 + 15)
+    start_str = start_dt.strftime("%Y-%m-%d")
+    end_str = (end_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    codes_markets = tuple(
+        sorted(set(zip(mapping_df["종목코드"].tolist(), mapping_df["시장구분"].tolist())))
+    )
+
+    with st.spinner(f"{mapping_src} 기준 시세 및 지수 데이터를 조회 중입니다..."):
+        idx_series, idx_last, idx_period_ret = _fetch_index_series(benchmark, start_str, end_str)
+        close_df = _fetch_stock_closes(codes_markets, start_str, end_str)
+        df_etf_cum, df_summary = _build_synthetic_industry_etfs(mapping_df, close_df, idx_series, weighting=weighting)
+
+    bench_label = "코스닥 (KOSDAQ)" if "코스닥" in benchmark else "코스피 (KOSPI)"
+    bench_color = "#ef4444" if idx_period_ret >= 0 else "#10b981"
+
+    up_cnt = int((df_summary["지수대비(%)"] >= 0).sum()) if not df_summary.empty else 0
+    dn_cnt = int((df_summary["지수대비(%)"] < 0).sum()) if not df_summary.empty else 0
+    tot_cnt = max(len(df_summary), 1)
+
+    # 상단 요약 바 (00_today_market.py 스타일)
+    st.markdown(
+        f"""
+        <div style="background-color: #0f172a; padding: 16px 24px; border-radius: 12px; margin-bottom: 18px; border: 1px solid #334155;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+                <div style="display: flex; gap: 28px;">
+                    <div><span style="color: #94a3b8; font-size: 16px;">📈 기준 지수 ({bench_label})</span><br>
+                    <span style="color: {bench_color}; font-size: 22px;"><b>{idx_last:,.2f} ({idx_period_ret:+.2f}% / {months}개월)</b></span></div>
+                    <div style="border-left: 1px solid #334155; padding-left: 24px;"><span style="color: #94a3b8; font-size: 16px;">📁 매핑 소스</span><br>
+                    <span style="color: #f8fafc; font-size: 15px;"><b>{mapping_src}</b> ({len(mapping_df)}행 · {len(df_summary)}업종)</span></div>
+                </div>
+                <div style="text-align: right; color: #94a3b8; font-size: 14px;">
+                    조회 시각: <b style="color: #f8fafc;">{run_timestamp}</b>
+                </div>
+            </div>
+            <div style="border-top: 1px solid #334155; padding-top: 10px; display: flex; gap: 20px; font-size: 15px; color: #e2e8f0;">
+                <span>지수 대비 상대강도:</span>
+                <span style="color: #ef4444; font-weight: bold;">강세(Outperform): {up_cnt}개 ({up_cnt/tot_cnt*100:.1f}%)</span>
+                <span style="color: #10b981; font-weight: bold;">약세(Underperform): {dn_cnt}개 ({dn_cnt/tot_cnt*100:.1f}%)</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if df_summary.empty:
+        st.warning("표시할 업종 데이터가 없습니다. 엑셀의 F열(네이버증권_업종별)을 확인해 주세요.")
+        return
+
+    # 트리맵 (두번째 이미지 스타일: 빨강=지수대비 강세, 초록=지수대비 약세)
+    df_tree = df_summary.copy()
+    df_tree["Root"] = f"{bench_label} 대비 {months}개월 상대강도"
+    df_tree["Size"] = df_tree["지수대비(%)"].abs() + 2.0
+    df_tree["ColorGroup"] = np.where(df_tree["지수대비(%)"] >= 0, "강세(Outperform)", "약세(Underperform)")
+
+    fig = px.treemap(
+        df_tree,
+        path=["Root", "업종명(F열)"],
+        values="Size",
+        color="ColorGroup",
+        color_discrete_map={
+            "강세(Outperform)": "#ef4444",
+            "약세(Underperform)": "#10b981",
         },
-        ...
-    }
-    """
-    sectors = get_naver_sectors()
-    mapping: dict[str, dict[str, Any]] = {}
-    for sec in sectors:
-        no = sec["sector_no"]
-        stocks = get_sector_stocks(no)
-        mapping[no] = {
-            "sector_name": sec["sector_name"],
-            "change_rate": sec["change_rate"],
-            "stock_count": len(stocks),
-            "stocks": stocks,
-        }
-        time.sleep(delay_sec)
-    return mapping
+        custom_data=["기간수익률(%)", "지수대비(%)", "구성종목수", "주요구성종목"],
+    )
+    fig.update_traces(
+        texttemplate="<b>%{label}</b><br>%{customdata[0]:+.2f}%<br>지수대비 %{customdata[1]:+.2f}%",
+        textfont=dict(size=14, family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
+        hovertemplate=(
+            "<b>업종:</b> %{label}<br>"
+            "<b>기간수익률:</b> %{customdata[0]:+.2f}%<br>"
+            "<b>지수대비:</b> %{customdata[1]:+.2f}%p<br>"
+            "<b>종목수:</b> %{customdata[2]}개<br>"
+            "<b>주요종목:</b> %{customdata[3]}<extra></extra>"
+        ),
+    )
+    fig.update_layout(
+        title=dict(
+            text=f"<b>시장분석(업종별) - {months}개월 가상 ETF 등락률 & 지수대비 트리맵 ({run_date_str} 기준)</b>",
+            font=dict(size=22, color="#f8fafc"),
+            x=0.02,
+        ),
+        paper_bgcolor="#0f172a",
+        plot_bgcolor="#0f172a",
+        height=720,
+        margin=dict(l=16, r=16, t=56, b=16),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    # 누적수익률 비교 라인차트 (업종 ETF vs 벤치마크 지수)
+    if not df_etf_cum.empty and not idx_series.empty:
+        st.markdown("### 📈 업종별 가상 ETF vs 벤치마크 누적수익률 추이")
+        idx_cum = ((idx_series / float(idx_series.iloc[0])) - 1.0) * 100.0
+        top_sectors = df_summary["업종명(F열)"].head(8).tolist()
+        plot_df = df_etf_cum[[c for c in top_sectors if c in df_etf_cum.columns]].copy()
+        plot_df[bench_label] = idx_cum.reindex(plot_df.index).ffill()
+        st.line_chart(plot_df, height=360)
+
+    # 요약 테이블 & 엑셀 다운로드
+    st.markdown("### 📋 업종별 가상 ETF 요약표")
+    st.dataframe(df_summary, use_container_width=True, hide_index=True)
+
+    excel_bytes = _build_excel_bytes(mapping_df, df_summary, df_etf_cum)
+    st.download_button(
+        label="📥 시장분석_업종별_ETF_결과.xlsx 다운로드",
+        data=excel_bytes,
+        file_name=f"시장분석_업종별_ETF_{months}M_{now.strftime('%Y%m%d')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+    )
 
 
 if __name__ == "__main__":
-    sector_map = build_sector_company_mapping()
-    with open("naver_sector_company_mapping.json", "w", encoding="utf-8") as f:
-        json.dump(sector_map, f, ensure_ascii=False, indent=2)
-
-    flat_rows = []
-    for no, info in sector_map.items():
-        for st in info["stocks"]:
-            flat_rows.append({
-                "업종코드": no,
-                "업종명": info["sector_name"],
-                "업종등락률": info["change_rate"],
-                "종목코드": st["code"],
-                "종목명": st["name"],
-                "현재가": st["price"],
-                "등락률": st["change_rate"],
-                "거래량": st["volume"],
-                "거래대금(백만)": st["trading_value_m"],
-            })
-
-    df = pd.DataFrame(flat_rows)
-    df.to_excel("네이버_업종_기업_매핑_전체.xlsx", index=False)
-    print(f"완료: {len(sector_map)}개 업종, {len(df)}개 종목 매핑 저장")
-'''
-
-Path("naver_sector_mapping.py").write_text(mapping_script, encoding="utf-8")
-print("Wrote naver_sector_mapping.py")
+    st.set_page_config(page_title=MENU_NAME, layout="wide")
+    render()
