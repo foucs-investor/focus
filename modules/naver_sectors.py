@@ -410,14 +410,26 @@ def _build_synthetic_industry_etfs(
         # 빨간색: 기준지수 * 1.2 <= 해당 업종
         # 초록색: 기준지수 * 0.8 >= 해당 업종
         # 나머지: 회색
+        # 기준지수(ref_idx_daily_ret) 직접 배율 비교 (예: 기준지수 1.0% -> 빨강 >= 1.2%, 초록 <= 0.8%, 나머지 회색)
         red_thresh = ref_idx_daily_ret * 1.2
         green_thresh = ref_idx_daily_ret * 0.8
-        if red_thresh <= daily_ret:
-            color_zone = "강세(기준×1.2 이상)"
-        elif green_thresh >= daily_ret:
-            color_zone = "약세(기준×0.8 이하)"
+        if ref_idx_daily_ret > 0:
+            if daily_ret >= red_thresh:
+                color_zone = "강세(기준×1.2 이상)"
+            elif daily_ret <= green_thresh:
+                color_zone = "약세(기준×0.8 이하)"
+            else:
+                color_zone = "중립(그 외)"
+        elif ref_idx_daily_ret < 0:
+            # 음수 지수에서도 red_thresh(=ref*1.2, 더 큰 음수) <= daily_ret / green_thresh(=ref*0.8) >= daily_ret
+            if daily_ret >= green_thresh:
+                color_zone = "강세(기준×1.2 이상)"
+            elif daily_ret <= red_thresh:
+                color_zone = "약세(기준×0.8 이하)"
+            else:
+                color_zone = "중립(그 외)"
         else:
-            color_zone = "중립(그 외)"
+            color_zone = "강세(기준×1.2 이상)" if daily_ret > 0 else ("약세(기준×0.8 이하)" if daily_ret < 0 else "중립(그 외)")
 
         if abs(ref_idx_daily_ret) > 1e-9:
             rel_pct = ((daily_ret / ref_idx_daily_ret) - 1.0) * 100.0 if ref_idx_daily_ret > 0 else (1.0 - (daily_ret / ref_idx_daily_ret)) * 100.0
@@ -583,9 +595,9 @@ def render() -> None:
             </div>
             <div style="border-top: 1px solid #334155; padding-top: 10px; display: flex; gap: 20px; font-size: 15px; color: #e2e8f0;">
                 <span>색상 기준 (기준지수 대비):</span>
-                <span style="color: #ef4444; font-weight: bold;">빨강 (기준×1.2 ≤ 업종): {red_cnt}개</span>
+                <span style="color: #ef4444; font-weight: bold;">빨강 (≥ {ref_idx_daily_ret*1.2:+.2f}%): {red_cnt}개</span>
                 <span style="color: #94a3b8; font-weight: bold;">회색 (그 외): {gray_cnt}개</span>
-                <span style="color: #10b981; font-weight: bold;">초록 (기준×0.8 ≥ 업종): {green_cnt}개</span>
+                <span style="color: #10b981; font-weight: bold;">초록 (≤ {ref_idx_daily_ret*0.8:+.2f}%): {green_cnt}개</span>
             </div>
         </div>
         """,
@@ -607,15 +619,27 @@ def render() -> None:
         values="Size",
         custom_data=["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"],
     )
-    def _zone_to_hex(zone: str) -> str:
-        if zone.startswith("강세"):
-            return "#ef4444"
-        if zone.startswith("약세"):
-            return "#10b981"
-        return "#64748b"
+    red_thresh_ui = ref_idx_daily_ret * 1.2
+    green_thresh_ui = ref_idx_daily_ret * 0.8
+
+    def _row_to_hex(row) -> str:
+        d_ret = float(row["당일등락률(%)"])
+        if ref_idx_daily_ret > 0:
+            if d_ret >= red_thresh_ui:
+                return "#ef4444"
+            if d_ret <= green_thresh_ui:
+                return "#10b981"
+            return "#64748b"
+        if ref_idx_daily_ret < 0:
+            if d_ret >= green_thresh_ui:
+                return "#ef4444"
+            if d_ret <= red_thresh_ui:
+                return "#10b981"
+            return "#64748b"
+        return "#ef4444" if d_ret > 0 else ("#10b981" if d_ret < 0 else "#64748b")
 
     sector_color_map = {
-        row["업종명(F열)"]: _zone_to_hex(str(row["색상구간"]))
+        row["업종명(F열)"]: _row_to_hex(row)
         for _, row in df_tree.iterrows()
     }
     # Plotly treemap includes Root at the end of trace.labels; assign explicit per-tile hex colors
