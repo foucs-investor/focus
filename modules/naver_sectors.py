@@ -734,7 +734,7 @@ def _extract_clicked_sector(selection_event: Any, fallback_sector: str) -> str:
             pts = getattr(sel, "points", None) if sel is not None else None
         if pts and isinstance(pts, list):
             for pt in pts:
-                lbl = pt.get("label") if isinstance(pt, dict) else getattr(pt, "label", None)
+                lbl = (pt.get("label") or pt.get("id")) if isinstance(pt, dict) else (getattr(pt, "label", None) or getattr(pt, "id", None))
                 if lbl and not str(lbl).startswith("기준지수") and not str(lbl).startswith("전업종 당일"):
                     return str(lbl)
     except Exception:
@@ -862,18 +862,8 @@ def render() -> None:
         return
 
     df_tree = df_summary.copy()
-    df_tree["Root"] = f"전업종 당일({run_date_str}) 비트맵"
     df_tree["Size"] = np.clip(df_tree["기준지수대비(%)"].abs(), 0.0, 200.0) * 0.15 + 10.0
 
-    fig = px.treemap(
-        df_tree,
-        path=["Root", "업종명(F열)"],
-        values="Size",
-        maxdepth=2,
-        custom_data=["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"],
-    )
-    # 클릭 시 해당 업종 타일만 크게 확대(drilldown)되지 않도록 루트 레벨 고정
-    fig.update_traces(level=f"전업종 당일({run_date_str}) 비트맵", maxdepth=2)
     def _row_to_hex(row) -> str:
         d_ret = float(row["당일등락률(%)"])
         if d_ret > 0:
@@ -882,22 +872,36 @@ def render() -> None:
             return "#10b981"
         return "#64748b"
 
-    sector_color_map = {row["업종명(F열)"]: _row_to_hex(row) for _, row in df_tree.iterrows()}
-    trace_labels = list(fig.data[0].labels) if fig.data and getattr(fig.data[0], "labels", None) is not None else []
-    tile_colors = [sector_color_map.get(lbl, "#1e293b") for lbl in trace_labels]
+    labels_list = df_tree["업종명(F열)"].tolist()
+    parents_list = [""] * len(labels_list)
+    values_list = df_tree["Size"].tolist()
+    tile_colors = [_row_to_hex(row) for _, row in df_tree.iterrows()]
+    custom_data_list = df_tree[
+        ["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"]
+    ].values.tolist()
 
-    fig.update_traces(
-        marker=dict(colors=tile_colors, line=dict(width=1.5, color="#0f172a")),
-        texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>기준대비 %{customdata[1]:+.2f}%p",
-        textfont=dict(size=14, color="#f8fafc", family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
-        hovertemplate=(
-            "<b>업종:</b> %{label} (%{customdata[3]})<br>"
-            "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
-            "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%p<br>"
-            "<b>종목현황:</b> %{customdata[4]}<br>"
-            f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}%<br>"
-            "<b>주요종목:</b> %{customdata[5]}<extra></extra>"
-        ),
+    import plotly.graph_objects as go
+    fig = go.Figure(
+        go.Treemap(
+            ids=labels_list,
+            labels=labels_list,
+            parents=parents_list,
+            values=values_list,
+            branchvalues="total",
+            customdata=custom_data_list,
+            marker=dict(colors=tile_colors, line=dict(width=1.5, color="#0f172a")),
+            texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>기준대비 %{customdata[1]:+.2f}%p",
+            textfont=dict(size=14, color="#f8fafc", family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
+            hovertemplate=(
+                "<b>업종:</b> %{label} (%{customdata[3]})<br>"
+                "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
+                "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%p<br>"
+                "<b>종목현황:</b> %{customdata[4]}<br>"
+                f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}%<br>"
+                "<b>주요종목:</b> %{customdata[5]}<extra></extra>"
+            ),
+            tiling=dict(packing="squarify"),
+        )
     )
     fig.update_layout(
         title=dict(
@@ -909,26 +913,30 @@ def render() -> None:
         plot_bgcolor="#0f172a",
         height=max(760, min(1200, 480 + len(df_summary) * 6)),
         margin=dict(l=16, r=16, t=56, b=16),
+        uirevision="static_bitmap",
+        clickmode="event",
     )
 
-    # 비트맵 클릭 시 차트 영역이 해당 타일로 확대되지 않도록 고정 키 + config 설정
+    # 클릭 시 차트가 확대되지 않도록 고정 키 + config 설정 (선택 업종은 하단 상세/주가내역과 동기화)
     treemap_config = {
         "displayModeBar": False,
         "doubleClick": False,
         "scrollZoom": False,
     }
+    prev_sector = st.session_state.get("selected_industry_sector", labels_list[0] if labels_list else "")
+    chart_key = f"industry_bitmap_treemap_{prev_sector}"
     try:
         event = st.plotly_chart(
             fig,
             use_container_width=True,
-            key="industry_bitmap_treemap",
+            key=chart_key,
             config=treemap_config,
             on_select="rerun",
             selection_mode=("points",),
         )
     except TypeError:
         event = None
-        st.plotly_chart(fig, use_container_width=True, key="industry_bitmap_treemap", config=treemap_config)
+        st.plotly_chart(fig, use_container_width=True, key=chart_key, config=treemap_config)
 
     sector_list = df_summary["업종명(F열)"].tolist()
     default_sector = st.session_state.get("selected_industry_sector", sector_list[0])
