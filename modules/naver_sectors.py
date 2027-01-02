@@ -68,37 +68,18 @@ def _to_float(val: Any) -> float | None:
     except ValueError:
         return None
 
-def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
-    if uploaded_file is not None:
-        name = uploaded_file.name.lower()
-        if name.endswith(".csv"):
-            df = pd.read_csv(uploaded_file, dtype=str)
-        else:
-            xls = pd.ExcelFile(uploaded_file)
-            df = pd.read_excel(xls, sheet_name=xls.sheet_names[0], dtype=str)
-        src_label = f"업로드 파일: {uploaded_file.name}"
-    else:
-        for cand in ("전종목_네이버증권_업종별.xlsx", "네이버_업종별_소속종목_정리-v3.xlsx", "네이버_업종별_소속종목_정리.xlsx"):
-            p = Path(cand)
-            if p.exists():
-                try:
-                    xls = pd.ExcelFile(p)
-                    for sh in xls.sheet_names:
-                        tmp = pd.read_excel(xls, sheet_name=sh, dtype=str)
-                        if "네이버증권_업종별" in tmp.columns or tmp.shape[1] >= 6:
-                            df = tmp
-                            src_label = f"기본 샘플({cand})"
-                            break
-                    else:
-                        continue
-                    break
-                except Exception:
-                    continue
-        else:
-            return pd.DataFrame(DEFAULT_MAPPING_ROWS), "내장 샘플 매핑(파일 미업로드)"
+# 프로젝트 내 고정 JSON 매핑 파일 탐색 경로 (루트/assets/data 폴더 지원)
+MAPPING_JSON_CANDIDATES: tuple[Path, ...] = (
+    Path("assets/all_stocks.json"),
+    Path("data/all_stocks.json"),
+    Path("all_stocks.json"),
+    Path(__file__).resolve().parent / "assets" / "all_stocks.json",
+    Path(__file__).resolve().parent.parent / "assets" / "all_stocks.json",
+)
 
+def _clean_mapping_df(df: pd.DataFrame, src_label: str) -> tuple[pd.DataFrame, str]:
     if df.empty:
-        return pd.DataFrame(DEFAULT_MAPPING_ROWS), "내장 샘플 매핑(빈 파일)"
+        return pd.DataFrame(DEFAULT_MAPPING_ROWS), f"{src_label} (빈 데이터 → 내장 샘플)"
 
     df = df.dropna(how="all").copy()
     cols = list(df.columns)
@@ -134,6 +115,39 @@ def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
     if out.empty:
         return pd.DataFrame(DEFAULT_MAPPING_ROWS), f"{src_label} (유효 행 없어 내장 샘플 사용)"
     return out, src_label
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _load_local_mapping() -> tuple[pd.DataFrame, str]:
+    """저장된 JSON(assets/all_stocks.json 등)을 우선 로드하고, 없으면 로컬 엑셀/CSV를 탐색."""
+    for p in MAPPING_JSON_CANDIDATES:
+        if p.exists():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                rows = raw.get("rows", raw) if isinstance(raw, dict) else raw
+                if isinstance(rows, list) and rows:
+                    df = pd.DataFrame(rows)
+                    return _clean_mapping_df(df, f"로컬 JSON: {p}")
+            except Exception:
+                continue
+
+    for cand in (
+        "assets/전종목_네이버증권_업종별.xlsx",
+        "전종목_네이버증권_업종별.xlsx",
+        "네이버_업종별_소속종목_정리-v3.xlsx",
+        "네이버_업종별_소속종목_정리.xlsx",
+    ):
+        p = Path(cand)
+        if p.exists():
+            try:
+                xls = pd.ExcelFile(p)
+                for sh in xls.sheet_names:
+                    tmp = pd.read_excel(xls, sheet_name=sh, dtype=str)
+                    if "네이버증권_업종별" in tmp.columns or tmp.shape[1] >= 6:
+                        return _clean_mapping_df(tmp, f"로컬 엑셀: {cand}")
+            except Exception:
+                continue
+
+    return pd.DataFrame(DEFAULT_MAPPING_ROWS), "내장 샘플 매핑(assets/all_stocks.json 없음)"
 
 @st.cache_data(ttl=600, show_spinner=False)
 def _fetch_naver_official_sectors() -> dict[str, dict[str, Any]]:
@@ -755,13 +769,11 @@ def render() -> None:
             st.cache_data.clear()
             st.rerun()
 
+    mapping_df, mapping_src = _load_local_mapping()
+
     c1, c2, c3, c4, c5, c6 = st.columns([2.3, 1.0, 1.5, 1.6, 1.5, 1.3])
     with c1:
-        uploaded_file = st.file_uploader(
-            "업종 매핑 엑셀 업로드 (A:종목코드 ~ F:네이버증권_업종별)",
-            type=["xlsx", "xls", "csv"],
-            key="industry_mapping_uploader",
-        )
+        st.caption(f"📁 매핑 데이터 소스: **{mapping_src}** ({len(mapping_df):,}건)")
     with c2:
         months = st.number_input("상세 기간(월)", min_value=1, max_value=36, value=3, step=1, key="industry_months")
     with c3:
@@ -782,8 +794,6 @@ def render() -> None:
         )
     with c6:
         weighting = st.selectbox("ETF 가중방식", ["동일가중(Equal)", "거래대금/가격가중(근사)"], index=0, key="industry_weighting")
-
-    mapping_df, mapping_src = _load_uploaded_mapping(uploaded_file)
 
     end_dt = now.date()
     start_dt = end_dt - timedelta(days=int(months) * 31 + 15)
@@ -915,119 +925,66 @@ def render() -> None:
         st.warning("표시할 업종 데이터가 없습니다.")
         return
 
-    def _color_metric_val(row) -> float:
-        return float(row["기준지수대비(%)"]) if use_bench_color else float(row["당일등락률(%)"])
+    df_tree = df_summary.copy()
+    df_tree["Size"] = np.clip(df_tree["기준지수대비(%)"].abs(), 0.0, 200.0) * 0.15 + 10.0
 
     def _row_to_hex(row) -> str:
-        val = _color_metric_val(row)
         if use_bench_color:
-            if val >= 0.5:
+            rel_ret = float(row["기준지수대비(%)"])
+            if rel_ret >= 0.5:
                 return "#ef4444"
-            if val <= -0.5:
+            if rel_ret <= -0.5:
                 return "#10b981"
             return "#64748b"
-        if val > 0.0:
+        day_ret = float(row["당일등락률(%)"])
+        if day_ret > 0.0:
             return "#ef4444"
-        if val < 0.0:
+        if day_ret < 0.0:
             return "#10b981"
         return "#64748b"
 
-    def _zone_order(val: float) -> int:
-        if use_bench_color:
-            if val >= 0.5:
-                return 0  # 왼쪽: 빨간색(강세)
-            if val > -0.5:
-                return 1  # 중간: 회색(중립)
-            return 2      # 오른쪽: 초록색(약세)
-        if val > 0.0:
-            return 0  # 왼쪽: 빨간색(상승)
-        if val < 0.0:
-            return 2  # 오른쪽: 초록색(하락)
-        return 1      # 중간: 회색(보합 0.00%)
-
-    df_tree = df_summary.copy()
-    df_tree["Size"] = np.clip(df_tree["기준지수대비(%)"].abs(), 0.0, 200.0) * 0.15 + 10.0
-    df_tree["_color_val"] = df_tree.apply(_color_metric_val, axis=1)
-    df_tree["_zone"] = df_tree["_color_val"].map(lambda x: _zone_order(float(x)))
-    df_tree = df_tree.sort_values(
-        by=["_zone", "_color_val", "업종명(F열)"],
-        ascending=[True, False, True],
-    ).reset_index(drop=True)
+    labels_list = df_tree["업종명(F열)"].tolist()
+    parents_list = [""] * len(labels_list)
+    values_list = df_tree["Size"].tolist()
+    tile_colors = [_row_to_hex(row) for _, row in df_tree.iterrows()]
+    custom_data_list = df_tree[
+        ["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"]
+    ].values.tolist()
 
     import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
-
-    if use_bench_color:
-        zone_specs = [
-            (0, "강세 (≥ +0.5%p)", "#ef4444", 0.36),
-            (1, "중립 (-0.5 ~ +0.5%p)", "#64748b", 0.28),
-            (2, "약세 (≤ -0.5%p)", "#10b981", 0.36),
-        ]
-    else:
-        zone_specs = [
-            (0, "상승 (> 0%)", "#ef4444", 0.36),
-            (1, "보합 (0.00%)", "#64748b", 0.28),
-            (2, "하락 (< 0%)", "#10b981", 0.36),
-        ]
-    active_zones = [(z, title, col, w) for z, title, col, w in zone_specs if (df_tree["_zone"] == z).any()]
-    total_w = sum(w for _, _, _, w in active_zones) or 1.0
-    col_widths = [w / total_w for _, _, _, w in active_zones]
-
-    fig = make_subplots(
-        rows=1,
-        cols=len(active_zones),
-        column_widths=col_widths,
-        horizontal_spacing=0.015,
-        specs=[[{"type": "treemap"} for _ in active_zones]],
-        subplot_titles=[f"<b>{title}</b>" for _, title, _, _ in active_zones],
-    )
-
-    for col_idx, (z_id, _z_title, _z_col, _z_w) in enumerate(active_zones, start=1):
-        sub_df = df_tree[df_tree["_zone"] == z_id].copy()
-        labels_list = sub_df["업종명(F열)"].tolist()
-        parents_list = [""] * len(labels_list)
-        values_list = sub_df["Size"].tolist()
-        tile_colors = [_row_to_hex(row) for _, row in sub_df.iterrows()]
-        custom_data_list = sub_df[
-            ["당일등락률(%)", "기준지수대비(%)", "기간수익률(%)", "당일기준", "종목현황", "주요구성종목"]
-        ].values.tolist()
-
-        fig.add_trace(
-            go.Treemap(
-                ids=labels_list,
-                labels=labels_list,
-                parents=parents_list,
-                values=values_list,
-                branchvalues="total",
-                customdata=custom_data_list,
-                marker=dict(colors=tile_colors, line=dict(width=1.5, color="#0f172a")),
-                texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>기준대비 %{customdata[1]:+.2f}%p",
-                textfont=dict(size=13, color="#f8fafc", family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
-                hovertemplate=(
-                    "<b>업종:</b> %{label} (%{customdata[3]})<br>"
-                    "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
-                    "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%p<br>"
-                    "<b>종목현황:</b> %{customdata[4]}<br>"
-                    f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}%<br>"
-                    "<b>주요종목:</b> %{customdata[5]}<extra></extra>"
-                ),
-                tiling=dict(packing="squarify"),
+    fig = go.Figure(
+        go.Treemap(
+            ids=labels_list,
+            labels=labels_list,
+            parents=parents_list,
+            values=values_list,
+            branchvalues="total",
+            customdata=custom_data_list,
+            marker=dict(colors=tile_colors, line=dict(width=1.5, color="#0f172a")),
+            texttemplate="<b>%{label}</b><br>당일 %{customdata[0]:+.2f}%<br>기준대비 %{customdata[1]:+.2f}%p",
+            textfont=dict(size=14, color="#f8fafc", family="Malgun Gothic, Apple SD Gothic Neo, sans-serif"),
+            hovertemplate=(
+                "<b>업종:</b> %{label} (%{customdata[3]})<br>"
+                "<b>당일 등락률:</b> %{customdata[0]:+.2f}%<br>"
+                "<b>기준지수 대비:</b> %{customdata[1]:+.2f}%p<br>"
+                "<b>종목현황:</b> %{customdata[4]}<br>"
+                f"<b>{months}개월 누적:</b> %{{customdata[2]:+.2f}}%<br>"
+                "<b>주요종목:</b> %{customdata[5]}<extra></extra>"
             ),
-            row=1,
-            col=col_idx,
+            tiling=dict(packing="squarify"),
         )
-
+    )
     fig.update_layout(
         title=dict(
-            text=f"<b>시장분석(업종별) - 전업종 비트맵 좌·중·우 배치 ({run_date_str})</b>",
+            text=f"<b>시장분석(업종별) - 전업종 비트맵 ({run_date_str})</b>",
             font=dict(size=22, color="#f8fafc"),
             x=0.02,
         ),
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
         height=max(760, min(1200, 480 + len(df_summary) * 6)),
-        margin=dict(l=16, r=16, t=72, b=16),
-        uirevision="keep_full_bitmap",
+        margin=dict(l=16, r=16, t=56, b=16),
+        uirevision="static_bitmap",
         clickmode="event",
     )
 
@@ -1320,128 +1277,91 @@ def render() -> None:
             "</div>"
         )
 
-    state_key = f"selected_stock_{clicked_sector}"
+    hdr_l, hdr_r = st.columns([4.2, 5.8])
+    with hdr_l:
+        st.markdown(f"### 🏢 `{clicked_sector}` 소속 기업 주가내역")
+    with hdr_r:
+        if stat_html:
+            st.markdown(
+                f"<div style=\"display:flex;justify-content:flex-end;align-items:center;height:100%;padding-top:14px;\">{stat_html}</div>",
+                unsafe_allow_html=True,
+            )
+
     if not df_stocks.empty:
-        default_row = df_stocks.iloc[0]
-        default_name = str(default_row.get("종목명", "")).strip()
-        default_code = str(default_row.get("종목코드", "")).strip()
-        default_mkt = str(default_row.get("시장구분", "KOSPI")).strip()
-        if state_key not in st.session_state:
-            st.session_state[state_key] = {
-                "종목명": default_name,
-                "종목코드": default_code,
-                "시장구분": default_mkt,
-            }
-
-    split_left, split_right = st.columns([1.0, 1.0], gap="medium")
-
-    with split_left:
-        hdr_l, hdr_r = st.columns([5.2, 4.8])
-        with hdr_l:
-            st.markdown(f"### 🏢 `{clicked_sector}` 소속 기업 주가내역")
-        with hdr_r:
-            if stat_html:
-                st.markdown(
-                    f"<div style=\"display:flex;justify-content:flex-end;align-items:center;height:100%;padding-top:14px;\">{stat_html}</div>",
-                    unsafe_allow_html=True,
-                )
-
-        if not df_stocks.empty:
-            selected_info = st.session_state.get(state_key, {})
-            selected_name = str(selected_info.get("종목명", "")).strip()
-
-            h_cols = st.columns([0.55, 2.0, 1.05, 1.45, 1.0, 1.1, 1.1])
-            headers = ["#", "종목명", "현재가", "전일대비", "거래량", "거래대금", "시가총액"]
-            for hc, htxt in zip(h_cols, headers):
-                hc.markdown(f"<div style='color:#a1a1aa;font-size:12px;font-weight:600;border-bottom:1px solid #27272a;padding-bottom:6px;'>{htxt}</div>", unsafe_allow_html=True)
-
-            for idx, r in df_stocks.head(50).iterrows():
-                rank = int(r.get("순위", 0) or 0)
-                raw_nm = str(r.get("종목명", "")).strip()
-                raw_code = str(r.get("종목코드", "")).strip()
-                raw_mkt = str(r.get("시장구분", "KOSPI")).strip()
-                price_v = r.get("현재가")
-                diff_v = r.get("전일대비")
-                rate_v = r.get("등락률(%)")
-                vol_v = r.get("거래량")
-                amt_v = r.get("거래대금(억원)")
-                mcap_v = r.get("시가총액(억원)")
-
-                price_str = f"{float(price_v):,.0f}" if pd.notna(price_v) else "-"
-                if pd.notna(rate_v):
-                    rf = float(rate_v)
-                    df_str = f"{abs(float(diff_v)):,.0f}" if pd.notna(diff_v) else ""
-                    if rf > 0:
-                        diff_color = "#f87171"
-                        diff_str = f"▲ {df_str} (+{rf:.2f}%)"
-                    elif rf < 0:
-                        diff_color = "#60a5fa"
-                        diff_str = f"▼ {df_str} ({rf:.2f}%)"
-                    else:
-                        diff_color = "#a1a1aa"
-                        diff_str = "0 (0.00%)"
+        rows_html: list[str] = []
+        for _, r in df_stocks.head(50).iterrows():
+            rank = int(r.get("순위", 0) or 0)
+            nm = html.escape(str(r.get("종목명", "")))
+            price_v = r.get("현재가")
+            diff_v = r.get("전일대비")
+            rate_v = r.get("등락률(%)")
+            vol_v = r.get("거래량")
+            amt_v = r.get("거래대금(억원)")
+            mcap_v = r.get("시가총액(억원)")
+            price_str = f"{float(price_v):,.0f}" if pd.notna(price_v) else "-"
+            if pd.notna(rate_v):
+                rf = float(rate_v)
+                df_str = f"{abs(float(diff_v)):,.0f}" if pd.notna(diff_v) else ""
+                if rf > 0:
+                    diff_color = "#f87171"
+                    diff_str = f"▲ {df_str} (+{rf:.2f}%)"
+                elif rf < 0:
+                    diff_color = "#60a5fa"
+                    diff_str = f"▼ {df_str} ({rf:.2f}%)"
                 else:
                     diff_color = "#a1a1aa"
-                    diff_str = "-"
-                vol_str = f"{float(vol_v):,.0f}" if pd.notna(vol_v) else "-"
-                amt_str = _format_krw_eok(amt_v)
-                mcap_str = _format_krw_eok(mcap_v)
-
-                rc = st.columns([0.55, 2.0, 1.05, 1.45, 1.0, 1.1, 1.1])
-                rc[0].markdown(f"<div style='color:#a1a1aa;font-size:13px;padding-top:6px;'>{rank}</div>", unsafe_allow_html=True)
-                btn_label = f"▶ {raw_nm}" if raw_nm == selected_name else raw_nm
-                if rc[1].button(
-                    btn_label,
-                    key=f"pick_stock_{clicked_sector}_{idx}_{raw_code}_{raw_nm}",
-                    use_container_width=True,
-                ):
-                    st.session_state[state_key] = {
-                        "종목명": raw_nm,
-                        "종목코드": raw_code,
-                        "시장구분": raw_mkt,
-                    }
-                    st.rerun()
-                rc[2].markdown(f"<div style='text-align:right;font-size:13px;padding-top:6px;font-variant-numeric:tabular-nums;'>{price_str}</div>", unsafe_allow_html=True)
-                rc[3].markdown(f"<div style='text-align:right;color:{diff_color};font-size:12.5px;font-weight:600;padding-top:6px;font-variant-numeric:tabular-nums;'>{diff_str}</div>", unsafe_allow_html=True)
-                rc[4].markdown(f"<div style='text-align:right;color:#d4d4d8;font-size:12.5px;padding-top:6px;font-variant-numeric:tabular-nums;'>{vol_str}</div>", unsafe_allow_html=True)
-                rc[5].markdown(f"<div style='text-align:right;color:#d4d4d8;font-size:12.5px;padding-top:6px;font-variant-numeric:tabular-nums;'>{amt_str}</div>", unsafe_allow_html=True)
-                rc[6].markdown(f"<div style='text-align:right;color:#e4e4e7;font-size:12.5px;padding-top:6px;font-variant-numeric:tabular-nums;'>{mcap_str}</div>", unsafe_allow_html=True)
-
-            dl_c1, dl_c2 = st.columns(2)
-            with dl_c1:
-                stock_csv = df_stocks.to_csv(index=False).encode("utf-8-sig")
-                st.download_button(
-                    label=f"📥 {clicked_sector}_종목_주가내역.csv 다운로드",
-                    data=stock_csv,
-                    file_name=f"{clicked_sector}_주가내역_{run_date_str.replace('-', '')}.csv",
-                    mime="text/csv",
-                    key=f"dl_sector_stocks_csv_{clicked_sector}",
-                )
-            with dl_c2:
-                buf_s = BytesIO()
-                with pd.ExcelWriter(buf_s, engine="openpyxl") as writer:
-                    df_stocks.to_excel(writer, sheet_name="종목_주가내역", index=False)
-                st.download_button(
-                    label=f"📊 {clicked_sector}_종목_주가내역.xlsx 다운로드",
-                    data=buf_s.getvalue(),
-                    file_name=f"{clicked_sector}_주가내역_{run_date_str.replace('-', '')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key=f"dl_sector_stocks_xlsx_{clicked_sector}",
-                )
-        else:
-            st.info(f"`{clicked_sector}` 업종의 소속 기업 주가내역을 불러올 수 없습니다.")
-
-    with split_right:
-        if not df_stocks.empty:
-            sel = st.session_state.get(state_key, {})
-            _render_stock_right_chart_panel(
-                clicked_sector=clicked_sector,
-                stock_name=str(sel.get("종목명") or df_stocks.iloc[0].get("종목명", "")),
-                stock_code=str(sel.get("종목코드") or df_stocks.iloc[0].get("종목코드", "")),
-                market_label=str(sel.get("시장구분") or df_stocks.iloc[0].get("시장구분", "KOSPI")),
+                    diff_str = "0 (0.00%)"
+            else:
+                diff_color = "#a1a1aa"
+                diff_str = "-"
+            vol_str = f"{float(vol_v):,.0f}" if pd.notna(vol_v) else "-"
+            amt_str = _format_krw_eok(amt_v)
+            mcap_str = _format_krw_eok(mcap_v)
+            rows_html.append(
+                f"<div style=\"display:grid;grid-template-columns:44px 1.8fr 1fr 1.4fr 1fr 1.2fr 1.3fr;align-items:center;padding:10px 0;border-bottom:1px solid #27272a;font-size:15px;color:#f4f4f5;\">"
+                f"<div style=\"color:#a1a1aa;font-weight:600;\">{rank}</div>"
+                f"<div style=\"font-weight:700;\">{nm}</div>"
+                f"<div style=\"text-align:right;font-variant-numeric:tabular-nums;\">{price_str}</div>"
+                f"<div style=\"text-align:right;color:{diff_color};font-weight:600;font-variant-numeric:tabular-nums;\">{diff_str}</div>"
+                f"<div style=\"text-align:right;color:#d4d4d8;font-variant-numeric:tabular-nums;\">{vol_str}</div>"
+                f"<div style=\"text-align:right;color:#d4d4d8;font-variant-numeric:tabular-nums;\">{amt_str}</div>"
+                f"<div style=\"text-align:right;color:#e4e4e7;font-variant-numeric:tabular-nums;\">{mcap_str}</div>"
+                f"</div>"
             )
-        else:
-            st.info("종목을 선택하면 주가 차트 · 거래량 · Mansfield RS · 블로그 검색량이 표시됩니다.")
+        card_html = (
+            "<div style=\"background:#18181b;border:1px solid #27272a;border-radius:12px;padding:12px 18px;margin-bottom:12px;\">"
+            "<div style=\"display:grid;grid-template-columns:44px 1.8fr 1fr 1.4fr 1fr 1.2fr 1.3fr;color:#a1a1aa;font-size:13px;padding-bottom:8px;border-bottom:1px solid #27272a;\">"
+            "<div>#</div><div>종목명</div><div style=\"text-align:right;\">현재가</div>"
+            "<div style=\"text-align:right;\">전일대비</div><div style=\"text-align:right;\">거래량</div>"
+            "<div style=\"text-align:right;\">거래대금</div><div style=\"text-align:right;\">시가총액</div>"
+            "</div>"
+            + "".join(rows_html)
+            + "</div>"
+        )
+        st.markdown(card_html, unsafe_allow_html=True)
+        dl_c1, dl_c2 = st.columns(2)
+        with dl_c1:
+            stock_csv = df_stocks.to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                label=f"📥 {clicked_sector}_종목_주가내역.csv 다운로드",
+                data=stock_csv,
+                file_name=f"{clicked_sector}_주가내역_{run_date_str.replace('-', '')}.csv",
+                mime="text/csv",
+                key=f"dl_sector_stocks_csv_{clicked_sector}",
+            )
+        with dl_c2:
+            buf_s = BytesIO()
+            with pd.ExcelWriter(buf_s, engine="openpyxl") as writer:
+                df_stocks.to_excel(writer, sheet_name="종목_주가내역", index=False)
+            st.download_button(
+                label=f"📊 {clicked_sector}_종목_주가내역.xlsx 다운로드",
+                data=buf_s.getvalue(),
+                file_name=f"{clicked_sector}_주가내역_{run_date_str.replace('-', '')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"dl_sector_stocks_xlsx_{clicked_sector}",
+            )
+    else:
+        st.info(f"`{clicked_sector}` 업종의 소속 기업 주가내역을 불러올 수 없습니다.")
 
     st.markdown("---")
     st.markdown("### 📋 전체 업종 요약표")
@@ -1459,129 +1379,3 @@ def render() -> None:
 if __name__ == "__main__":
     st.set_page_config(page_title=MENU_NAME, layout="wide")
     render()
-
-
-# ==============================================================================
-# 03_search_naver.py 연동: 종목 클릭 시 우측 2등분 차트(주가·거래량·Mansfield RS·블로그 검색량)
-# ==============================================================================
-@st.cache_resource
-def _load_search_naver_module():
-    import importlib.util
-    candidates = [
-        Path(__file__).resolve().parent / "03_search_naver.py",
-        Path(__file__).resolve().parent / "pages" / "03_search_naver.py",
-        Path(__file__).resolve().parent.parent / "03_search_naver.py",
-        Path("03_search_naver.py"),
-    ]
-    for p in candidates:
-        if p.exists():
-            spec = importlib.util.spec_from_file_location("search_naver_mod", str(p))
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-    return None
-
-
-@st.cache_data(ttl=900, show_spinner=False)
-def _cached_naver_blog_df(company_name: str, months_filter: int = 6) -> pd.DataFrame:
-    mod = _load_search_naver_module()
-    if mod is None:
-        return pd.DataFrame(columns=["날짜", "제목", "블로그링크"])
-    client_id, client_secret = mod._get_naver_credentials()
-    if not client_id or not client_secret:
-        return pd.DataFrame(columns=["날짜", "제목", "블로그링크"])
-    now_kst = datetime.now(mod.KST).replace(tzinfo=None)
-    cutoff_ts = pd.Timestamp(now_kst) - pd.DateOffset(months=months_filter)
-    items = mod.search_naver_blog(company_name, client_id, client_secret, display=100, start=1)
-    if not items:
-        return pd.DataFrame(columns=["날짜", "제목", "블로그링크"])
-    df = pd.DataFrame(items)
-    if "link" in df.columns:
-        df = df.drop_duplicates(subset=["link"], keep="first")
-    df["postDate"] = pd.to_datetime(df.get("postdate", ""), format="%Y%m%d", errors="coerce")
-    df = df.dropna(subset=["postDate"])
-    df = df[(df["postDate"] >= cutoff_ts) & (df["postDate"] <= pd.Timestamp(now_kst.strftime("%Y-%m-%d")))]
-    if df.empty:
-        return pd.DataFrame(columns=["날짜", "제목", "블로그링크"])
-    df["clean_title"] = df["title"].apply(mod._clean_html_text)
-    df = df[df["clean_title"].apply(lambda t: mod._title_contains_keyword(t, company_name))]
-    if df.empty:
-        return pd.DataFrame(columns=["날짜", "제목", "블로그링크"])
-    out = pd.DataFrame({
-        "날짜": df["postDate"].dt.strftime("%Y-%m-%d"),
-        "제목": df["clean_title"],
-        "블로그링크": df["link"],
-    })
-    return out.sort_values("날짜", ascending=False).reset_index(drop=True)
-
-
-def _render_stock_right_chart_panel(
-    clicked_sector: str,
-    stock_name: str,
-    stock_code: str,
-    market_label: str,
-) -> None:
-    mod = _load_search_naver_module()
-    now_kst = datetime.now(ZoneInfo("Asia/Seoul")).replace(tzinfo=None)
-    cutoff_dt = (pd.Timestamp(now_kst) - pd.DateOffset(months=6)).to_pydatetime()
-    end_str = now_kst.strftime("%Y-%m-%d")
-    one_yr_start_str = (now_kst - timedelta(days=365)).strftime("%Y-%m-%d")
-
-    st.markdown("### 📊 주가 차트 · 거래량 · Mansfield RS · 블로그 검색량")
-
-    if mod is None:
-        st.warning("`03_search_naver.py` 모듈을 찾을 수 없어 차트를 생성할 수 없습니다.")
-        return
-
-    mkt_u = str(market_label).upper()
-    manual_ticker = (
-        f"{stock_code}.KQ" if ("KQ" in mkt_u or "DAQ" in mkt_u) and stock_code
-        else (f"{stock_code}.KS" if stock_code else "")
-    )
-    df_stock, ticker, resolved_name, code_6, resolved_mkt = mod.fetch_stock_history(
-        stock_name, cutoff_dt, now_kst, manual_ticker=manual_ticker
-    )
-    if df_stock.empty and stock_code:
-        df_stock, ticker, resolved_name, code_6, resolved_mkt = mod.fetch_stock_history(
-            stock_name, cutoff_dt, now_kst, manual_ticker=stock_code
-        )
-
-    bench_ticker = "^KQ11" if "DAQ" in str(resolved_mkt).upper() else "^KS11"
-    bench_label = "KOSDAQ" if "DAQ" in str(resolved_mkt).upper() else "KOSPI"
-    bench_series = (
-        mod._fetch_benchmark_close(bench_ticker, cutoff_dt, now_kst)
-        if not df_stock.empty
-        else pd.Series(dtype=float)
-    )
-
-    blog_df = _cached_naver_blog_df(stock_name, months_filter=6)
-
-    fig, brk_info = mod.build_price_and_blog_chart(
-        result_df=blog_df,
-        df_stock=df_stock,
-        bench_series=bench_series,
-        bench_label=bench_label,
-        keyword=stock_name,
-        ticker=ticker or stock_code,
-        start_date=cutoff_dt,
-        end_date=now_kst,
-    )
-
-    code_badge = f" · 코드 `{code_6 or stock_code}`" if (code_6 or stock_code) else ""
-    vol_4w_str = f"4주평균비 {brk_info.get('curr_vol_ratio_4w', 0.0):.2f}배"
-    rs_now_str = f"RS {brk_info.get('curr_rs', 0.0):+.2f}%"
-    brk_summary = (
-        f" | {brk_info['breakout_summary_text']}"
-        if brk_info.get("has_recent_breakout") and brk_info.get("breakout_summary_text")
-        else " | 최근돌파: -"
-    )
-    st.caption(
-        f"{resolved_name or stock_name} ({ticker or stock_code}){code_badge} · "
-        f"{one_yr_start_str}~{end_str} | {vol_4w_str} · {rs_now_str}{brk_summary}"
-    )
-
-    if df_stock.empty:
-        st.warning(f"'{stock_name}' 주가 시세를 가져오지 못해 블로그 검색량만 표시합니다.")
-
-    st.plotly_chart(fig, use_container_width=True, key=f"split_chart_{clicked_sector}_{stock_code}_{stock_name}")
