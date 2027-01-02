@@ -427,10 +427,15 @@ def _fetch_index_ohlcv(market: str, days: int = 420) -> pd.Series:
     return pd.Series(dtype=float)
 
 
-def _select_target_date(df: pd.DataFrame, user_date) -> tuple[pd.Timestamp, bool]:
+def _select_target_date(
+    df: pd.DataFrame,
+    user_date,
+    show_surge: bool = True,
+    show_drop: bool = False,
+) -> tuple[pd.Timestamp, bool]:
     """
     날짜를 입력한 경우: 가장 가까운 거래일 반환
-    날짜를 입력하지 않은 경우: 가장 최근 ATR(14) * 1.5 이상 급등/급락일 반환
+    날짜를 입력하지 않은 경우: 체크박스 선택(급등/급락)에 맞는 가장 최근 ATR(14) * 배수 이상 변곡점 반환
     """
     if user_date is not None:
         target_ts = pd.Timestamp(user_date)
@@ -440,9 +445,25 @@ def _select_target_date(df: pd.DataFrame, user_date) -> tuple[pd.Timestamp, bool
         idx_pos = max(0, min(len(df) - 1, idx_pos))
         return df.index[idx_pos], False
 
-    spike_df = df[df["Is_Spike"].fillna(False)]
+    allowed_dirs = []
+    if show_surge:
+        allowed_dirs.append("급등")
+    if show_drop:
+        allowed_dirs.append("급락")
+
+    if allowed_dirs:
+        spike_df = df[df["Is_Spike"].fillna(False) & df["Spike_Dir"].isin(allowed_dirs)]
+    else:
+        spike_df = df.iloc[0:0]
+
     if not spike_df.empty:
         return spike_df.index[-1], True
+
+    if allowed_dirs:
+        cand = df[df["Chg_Abs"] >= 0] if allowed_dirs == ["급등"] else (df[df["Chg_Abs"] < 0] if allowed_dirs == ["급락"] else df)
+        valid_atr = cand["ATR_Mult"].dropna()
+        if not valid_atr.empty:
+            return valid_atr.idxmax(), True
 
     valid_atr = df["ATR_Mult"].dropna()
     if not valid_atr.empty:
@@ -890,6 +911,8 @@ def render() -> None:
         with c2:
             use_custom_date = st.checkbox("기준 날짜 직접 선택", value=False, key="five_steps_use_date")
             selected_date = None
+            show_surge = True
+            show_drop = False
             if use_custom_date:
                 selected_date = st.date_input(
                     "분석 기준일",
@@ -897,7 +920,12 @@ def render() -> None:
                     key="five_steps_date_input",
                 )
             else:
-                st.caption("미입력 시 **ATR(14) × 1.5 이상** 가장 최근 급등/급락일 자동 탐색")
+                chk_c1, chk_c2 = st.columns(2)
+                with chk_c1:
+                    show_surge = st.checkbox("급등", value=True, key="five_steps_show_surge")
+                with chk_c2:
+                    show_drop = st.checkbox("급락", value=False, key="five_steps_show_drop")
+                st.caption("미입력 시 선택한 방향의 **ATR(14) × 배수 이상** 최근일 탐색")
         with c3:
             atr_mult_threshold = st.number_input(
                 "급등/급락 ATR 배수",
@@ -935,7 +963,7 @@ def render() -> None:
             np.where(df["Is_Spike"] & (df["Chg_Abs"] < 0), "급락", ""),
         )
 
-        target_ts, is_auto = _select_target_date(df, selected_date)
+        target_ts, is_auto = _select_target_date(df, selected_date, show_surge=show_surge, show_drop=show_drop)
         pykrx_start_ymd = (target_ts - pd.Timedelta(days=25)).strftime("%Y%m%d")
         pykrx_end_ymd = min(datetime.now(KST).date(), (target_ts + pd.Timedelta(days=15)).date()).strftime("%Y%m%d")
         if pykrx_end_ymd < pykrx_start_ymd:
@@ -978,7 +1006,11 @@ def render() -> None:
     fig = _build_price_atr_chart(df, target_ts, name, code, idx_series=idx_series)
     st.plotly_chart(fig, use_container_width=True)
 
-    recent_spikes = df[df["Is_Spike"].fillna(False)].tail(8).sort_index(ascending=False)
+    allowed_dirs = (["급등"] if show_surge else []) + (["급락"] if show_drop else [])
+    if allowed_dirs:
+        recent_spikes = df[df["Is_Spike"].fillna(False) & df["Spike_Dir"].isin(allowed_dirs)].tail(8).sort_index(ascending=False)
+    else:
+        recent_spikes = df[df["Is_Spike"].fillna(False)].tail(8).sort_index(ascending=False)
     if not recent_spikes.empty:
         with st.expander(f"⚡ 최근 ATR×{atr_mult_threshold:.1f} 이상 급등/급락일 목록 (최대 8일)", expanded=False):
             sp_tbl = pd.DataFrame(
