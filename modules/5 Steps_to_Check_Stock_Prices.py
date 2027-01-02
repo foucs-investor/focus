@@ -229,13 +229,96 @@ def _fetch_ohlcv(code: str, market: str, days: int = 420) -> pd.DataFrame:
         np.where(df["Is_Spike"] & (df["Chg_Abs"] < 0), "급락", ""),
     )
     df["MA20"] = df["Close"].rolling(20, min_periods=5).mean()
+    df["MA50"] = df["Close"].rolling(50, min_periods=10).mean()
     df["MA60"] = df["Close"].rolling(60, min_periods=15).mean()
     df["MA120"] = df["Close"].rolling(120, min_periods=30).mean()
-    df["Prev_High_20"] = df["High"].shift(1).rolling(20, min_periods=10).max()
-    df["Is_Breakout_20"] = df["Close"] > df["Prev_High_20"]
-    df["Prev_High_60"] = df["High"].shift(1).rolling(60, min_periods=20).max()
-    df["Is_Breakout_60"] = df["Close"] > df["Prev_High_60"]
+    df["MA150"] = df["Close"].rolling(150, min_periods=30).mean()
+    df["MA200"] = df["Close"].rolling(200, min_periods=40).mean()
     return df
+
+
+def _compute_vol_ratio_4w(vol_s: pd.Series) -> pd.Series:
+    """각 봉 거래량의 직전 4주(20거래일 기준, 없으면 직전 4봉) 평균 거래량 대비 배수를 계산합니다."""
+    v_clean = pd.to_numeric(vol_s, errors="coerce").fillna(0.0)
+    win_20 = v_clean.shift(1).rolling(window=20, min_periods=5).mean()
+    win_4 = v_clean.shift(1).rolling(window=4, min_periods=1).mean()
+    avg_prior = win_20.combine_first(win_4)
+    ratio = np.where(avg_prior > 0, v_clean / avg_prior, 0.0)
+    return pd.Series(ratio, index=v_clean.index, dtype=float)
+
+
+def _find_most_recent_breakout(
+    price_s: pd.Series,
+    ma_s: pd.Series,
+    vol_ratio_s: pd.Series,
+    mrs_s: pd.Series,
+    vol_mult: float = 2.0,
+) -> dict:
+    """02_search_naver.py 기준: 이평선 상향 돌파(prev<=ma, curr>=ma) + 4주 평균 거래량 대비 vol_mult배 이상"""
+    n = len(price_s)
+    curr_ratio_last = (
+        float(vol_ratio_s.iloc[-1]) if n > 0 and not vol_ratio_s.empty else 0.0
+    )
+    curr_mrs_last = float(mrs_s.iloc[-1]) if n > 0 and not mrs_s.empty else 0.0
+
+    if n < 2:
+        return {
+            "has_recent_breakout": False,
+            "latest_breakout_dt": None,
+            "latest_breakout_date_str": None,
+            "latest_breakout_price": None,
+            "breakout_vol_ratio": float(curr_ratio_last),
+            "breakout_rs": float(curr_mrs_last),
+            "breakout_summary_text": "",
+            "curr_vol_ratio_4w": float(curr_ratio_last),
+            "curr_rs": float(curr_mrs_last),
+        }
+
+    for pos in range(n - 1, 0, -1):
+        curr_close = float(price_s.iloc[pos])
+        prev_close = float(price_s.iloc[pos - 1])
+        curr_ma = float(ma_s.iloc[pos]) if pd.notna(ma_s.iloc[pos]) else np.nan
+        prev_ma = float(ma_s.iloc[pos - 1]) if pd.notna(ma_s.iloc[pos - 1]) else np.nan
+
+        crossed = bool(
+            np.isfinite(curr_ma)
+            and np.isfinite(prev_ma)
+            and prev_close <= prev_ma
+            and curr_close >= curr_ma
+        )
+        if not crossed:
+            continue
+
+        ratio_val = float(vol_ratio_s.iloc[pos]) if pos < len(vol_ratio_s) else 0.0
+        mrs_val = float(mrs_s.iloc[pos]) if pos < len(mrs_s) else 0.0
+
+        if ratio_val >= vol_mult:
+            dt_obj = pd.Timestamp(price_s.index[pos])
+            date_str = dt_obj.strftime("%Y-%m-%d")
+            summary_label = f"최근돌파: {date_str}, {ratio_val:.2f}배, RS {mrs_val:+.2f}%"
+            return {
+                "has_recent_breakout": True,
+                "latest_breakout_dt": dt_obj,
+                "latest_breakout_date_str": date_str,
+                "latest_breakout_price": curr_close,
+                "breakout_vol_ratio": float(ratio_val),
+                "breakout_rs": float(mrs_val),
+                "breakout_summary_text": summary_label,
+                "curr_vol_ratio_4w": float(curr_ratio_last),
+                "curr_rs": float(curr_mrs_last),
+            }
+
+    return {
+        "has_recent_breakout": False,
+        "latest_breakout_dt": None,
+        "latest_breakout_date_str": None,
+        "latest_breakout_price": None,
+        "breakout_vol_ratio": float(curr_ratio_last),
+        "breakout_rs": float(curr_mrs_last),
+        "breakout_summary_text": "",
+        "curr_vol_ratio_4w": float(curr_ratio_last),
+        "curr_rs": float(curr_mrs_last),
+    }
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -534,50 +617,68 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
             col=1,
         )
 
-    # 최근 돌파 (20일 전고점 돌파) 마커 및 최신 돌파 지점 강조
-    if "Is_Breakout_20" in sub.columns:
-        bo_df = sub[sub["Is_Breakout_20"].fillna(False)]
-        if not bo_df.empty:
-            fig.add_trace(
-                go.Scatter(
-                    x=bo_df.index,
-                    y=bo_df["Low"] * 0.985,
-                    mode="markers",
-                    name="20일 고점 돌파",
-                    marker=dict(symbol="triangle-up", size=8, color="#22d3ee", line=dict(color="#0f172a", width=1)),
-                    hovertemplate="돌파 날짜: %{x|%Y-%m-%d}<br>종가: %{customdata[0]:,.0f}원<br>등락: %{customdata[1]:+.2f}%<extra></extra>",
-                    customdata=np.column_stack([bo_df["Close"].fillna(0.0), bo_df["Chg_Pct"].fillna(0.0)]),
-                ),
-                row=1,
-                col=1,
+    # 최근 돌파 (02_search_naver.py 기준: MA150 -> MA50 -> MA200 상향 돌파 + 4주 평균 거래량 2.0배 이상)
+    s_close = sub["Close"].astype(float)
+    s_vol_ratio_4w = _compute_vol_ratio_4w(sub["Volume"])
+    s_mrs = sub["Mansfield_RS"].fillna(0.0).astype(float)
+    brk_info: dict = {"has_recent_breakout": False}
+
+    for ma_col, ma_lbl in [("MA150", "150일선"), ("MA50", "50일선"), ("MA200", "200일선")]:
+        if ma_col in sub.columns and sub[ma_col].notna().any():
+            found = _find_most_recent_breakout(s_close, sub[ma_col].astype(float), s_vol_ratio_4w, s_mrs, vol_mult=2.0)
+            if found["has_recent_breakout"]:
+                brk_info = {**found, "ref_ma_label": ma_lbl}
+                break
+
+    if brk_info.get("has_recent_breakout") and brk_info.get("latest_breakout_dt") is not None:
+        brk_dt_val = pd.Timestamp(brk_info["latest_breakout_dt"])
+        brk_px_val = float(brk_info["latest_breakout_price"])
+        brk_d_str = str(brk_info["latest_breakout_date_str"])
+        brk_mult_val = float(brk_info["breakout_vol_ratio"])
+        brk_rs_val = float(brk_info["breakout_rs"])
+        brk_ma_lbl = str(brk_info.get("ref_ma_label", "150일선"))
+        brk_badge_text = f"최근돌파({brk_ma_lbl}): {brk_d_str}, {brk_mult_val:.2f}배, RS {brk_rs_val:+.2f}%"
+
+        fig.add_trace(
+            go.Scatter(
+                x=[brk_dt_val],
+                y=[brk_px_val],
+                mode="markers",
+                name=brk_badge_text,
+                marker=dict(symbol="triangle-up", size=13, color="#facc15", line=dict(color="#0f172a", width=1.3)),
+                hovertemplate=f"{brk_badge_text}<br>돌파 주가: %{{y:,.0f}}원<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+        for xref_name, yref_name in [("x", "y domain"), ("x2", "y2 domain"), ("x3", "y3 domain")]:
+            fig.add_shape(
+                type="line",
+                x0=brk_dt_val,
+                x1=brk_dt_val,
+                y0=0,
+                y1=1,
+                xref=xref_name,
+                yref=yref_name,
+                line=dict(color="#facc15", width=1.2, dash="dot"),
+                opacity=0.82,
+                layer="above",
             )
-            last_bo_ts = bo_df.index[-1]
-            last_bo_row = bo_df.iloc[-1]
-            bo_level = float(last_bo_row["Prev_High_20"]) if pd.notna(last_bo_row["Prev_High_20"]) else float(last_bo_row["Close"])
-            fig.add_annotation(
-                x=last_bo_ts,
-                y=float(last_bo_row["Low"]) * 0.96,
-                text=f"최근돌파 ({last_bo_ts.strftime('%m/%d')})",
-                showarrow=True,
-                arrowhead=2,
-                arrowsize=1,
-                arrowwidth=1.2,
-                arrowcolor="#22d3ee",
-                font=dict(color="#22d3ee", size=10),
-                bgcolor="rgba(15, 23, 42, 0.75)",
-                bordercolor="#22d3ee",
-                borderwidth=1,
-                row=1,
-                col=1,
-            )
-            fig.add_hline(
-                y=bo_level,
-                line_width=1.0,
-                line_dash="dot",
-                line_color="rgba(34, 211, 238, 0.55)",
-                row=1,
-                col=1,
-            )
+        fig.add_annotation(
+            x=0.015,
+            y=0.96,
+            xref="x domain",
+            yref="y domain",
+            text=f"<b>{brk_badge_text}</b>",
+            showarrow=False,
+            xanchor="left",
+            yanchor="top",
+            bgcolor="#f59e0b",
+            bordercolor="#fef08a",
+            borderwidth=1,
+            borderpad=3,
+            font=dict(size=10, color="#0f172a"),
+        )
 
     if target_ts in sub.index:
         fig.add_shape(
