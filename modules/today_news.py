@@ -139,14 +139,21 @@ def _parse_naver_press_office_headlines(oid: str, target_date: date, limit: int)
     return articles[:limit]
 
 
-def _parse_naver_search_headlines(paper_name: str, target_date: date, limit: int) -> list[dict[str, str]]:
+def _parse_naver_search_headlines(paper_name: str, target_date: date, limit: int, keyword: str = "") -> list[dict[str, str]]:
     """날짜별 검색 폴백: 네이버 뉴스 검색 결과에서 해당 일자 기준 헤드라인을 추출합니다."""
     ds_de = target_date.strftime("%Y.%m.%d")
     ds_from = target_date.strftime("%Y%m%d")
-    queries = [
-        f"{paper_name} 경제",
-        f"{paper_name}",
-    ]
+    kw = (keyword or "").strip()
+    if kw:
+        queries = [
+            f"{paper_name} {kw}",
+            f"{kw}",
+        ]
+    else:
+        queries = [
+            f"{paper_name} 경제",
+            f"{paper_name}",
+        ]
     articles: list[dict[str, str]] = []
     seen_links: set[str] = set()
 
@@ -280,6 +287,7 @@ def _load_single_paper_headlines(
     target_date_iso: str,
     limit_per_paper: int,
     use_date_search: bool,
+    keyword: str = "",
 ) -> list[dict[str, str]]:
     target_date = date.fromisoformat(target_date_iso)
     today_kst = datetime.now(KST).date()
@@ -289,7 +297,7 @@ def _load_single_paper_headlines(
 
     try:
         if use_date_search or target_date != today_kst:
-            items = _parse_naver_search_headlines(paper_name, target_date, limit_per_paper)
+            items = _parse_naver_search_headlines(paper_name, target_date, limit_per_paper, keyword=keyword)
             fetch_mode = "날짜별 검색"
         if not items:
             items = _parse_naver_press_office_headlines(oid, target_date, limit_per_paper)
@@ -339,6 +347,7 @@ def load_economic_headlines(
     selected_papers: tuple[str, ...],
     limit_per_paper: int,
     use_date_search: bool,
+    keyword: str = "",
     progress_callback=None,
 ) -> pd.DataFrame:
     paper_map = {p["name"]: p for p in ECONOMIC_PAPERS}
@@ -357,6 +366,7 @@ def load_economic_headlines(
             target_date_iso,
             limit_per_paper,
             use_date_search,
+            keyword=keyword,
         )
         rows.extend(paper_rows)
         if progress_callback is not None:
@@ -418,8 +428,15 @@ def render() -> None:
     with col_btn:
         st.markdown("<div style=\"height: 28px;\"></div>", unsafe_allow_html=True)
         if st.button("🔄 새로고침", use_container_width=True, key="today_news_refresh"):
-            _load_single_paper_headlines.clear()
-            load_economic_headlines.clear()
+            try:
+                _load_single_paper_headlines.clear()
+            except Exception:
+                pass
+            try:
+                st.cache_data.clear()
+            except Exception:
+                pass
+            st.session_state["today_news_query_nonce"] = st.session_state.get("today_news_query_nonce", 0) + 1
             st.rerun()
 
     all_paper_names = [p["name"] for p in ECONOMIC_PAPERS]
@@ -429,11 +446,19 @@ def render() -> None:
         default=all_paper_names,
         key="today_news_papers",
     )
-    keyword_filter = st.text_input(
-        "헤드라인 키워드 필터 (선택)",
-        placeholder="예: 금리, 반도체, 환율, 코스피",
-        key="today_news_keyword",
-    )
+    col_kw, col_search_btn = st.columns([8, 2])
+    with col_kw:
+        keyword_filter = st.text_input(
+            "헤드라인 키워드 필터 (선택)",
+            placeholder="예: 금리, 반도체, 환율, 코스피",
+            key="today_news_keyword",
+        )
+    with col_search_btn:
+        st.markdown("<div style=\"height: 28px;\"></div>", unsafe_allow_html=True)
+        search_clicked = st.button("🔍 조회", type="primary", use_container_width=True, key="today_news_search_btn")
+
+    if search_clicked:
+        st.session_state["today_news_query_nonce"] = st.session_state.get("today_news_query_nonce", 0) + 1
 
     if not selected_papers:
         st.warning("최소 1개 이상의 경제신문사를 선택해 주세요.")
@@ -448,19 +473,23 @@ def render() -> None:
         progress_bar.progress(ratio, text=msg)
         status_box.caption(f"진행 상황: {msg}")
 
+    kw_clean = keyword_filter.strip()
     df = load_economic_headlines(
         target_iso,
         tuple(selected_papers),
         int(limit_per_paper),
         bool(use_date_search),
+        keyword=kw_clean,
         progress_callback=_on_progress,
     )
     progress_bar.progress(1.0, text=f"수집 완료 ({len(selected_papers)}/{len(selected_papers)}개 신문사)")
     status_box.empty()
 
-    if keyword_filter.strip():
-        kw = keyword_filter.strip().lower()
-        df = df[df["헤드라인"].str.lower().str.contains(kw, na=False)].reset_index(drop=True)
+    if kw_clean:
+        kw = kw_clean.lower()
+        df = df[
+            (df["순위"] > 0) & (df["헤드라인"].str.lower().str.contains(kw, na=False))
+        ].reset_index(drop=True)
 
     valid_cnt = int((df["순위"] > 0).sum()) if not df.empty else 0
     st.info(f"기준일: **{target_iso}** | 선택 신문사: **{len(selected_papers)}곳** | 수집 헤드라인: **{valid_cnt}건**")
