@@ -231,6 +231,10 @@ def _fetch_ohlcv(code: str, market: str, days: int = 420) -> pd.DataFrame:
     df["MA20"] = df["Close"].rolling(20, min_periods=5).mean()
     df["MA60"] = df["Close"].rolling(60, min_periods=15).mean()
     df["MA120"] = df["Close"].rolling(120, min_periods=30).mean()
+    df["Prev_High_20"] = df["High"].shift(1).rolling(20, min_periods=10).max()
+    df["Is_Breakout_20"] = df["Close"] > df["Prev_High_20"]
+    df["Prev_High_60"] = df["High"].shift(1).rolling(60, min_periods=20).max()
+    df["Is_Breakout_60"] = df["Close"] > df["Prev_High_60"]
     return df
 
 
@@ -529,6 +533,51 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
             row=1,
             col=1,
         )
+
+    # 최근 돌파 (20일 전고점 돌파) 마커 및 최신 돌파 지점 강조
+    if "Is_Breakout_20" in sub.columns:
+        bo_df = sub[sub["Is_Breakout_20"].fillna(False)]
+        if not bo_df.empty:
+            fig.add_trace(
+                go.Scatter(
+                    x=bo_df.index,
+                    y=bo_df["Low"] * 0.985,
+                    mode="markers",
+                    name="20일 고점 돌파",
+                    marker=dict(symbol="triangle-up", size=8, color="#22d3ee", line=dict(color="#0f172a", width=1)),
+                    hovertemplate="돌파 날짜: %{x|%Y-%m-%d}<br>종가: %{customdata[0]:,.0f}원<br>등락: %{customdata[1]:+.2f}%<extra></extra>",
+                    customdata=np.column_stack([bo_df["Close"].fillna(0.0), bo_df["Chg_Pct"].fillna(0.0)]),
+                ),
+                row=1,
+                col=1,
+            )
+            last_bo_ts = bo_df.index[-1]
+            last_bo_row = bo_df.iloc[-1]
+            bo_level = float(last_bo_row["Prev_High_20"]) if pd.notna(last_bo_row["Prev_High_20"]) else float(last_bo_row["Close"])
+            fig.add_annotation(
+                x=last_bo_ts,
+                y=float(last_bo_row["Low"]) * 0.96,
+                text=f"최근돌파 ({last_bo_ts.strftime('%m/%d')})",
+                showarrow=True,
+                arrowhead=2,
+                arrowsize=1,
+                arrowwidth=1.2,
+                arrowcolor="#22d3ee",
+                font=dict(color="#22d3ee", size=10),
+                bgcolor="rgba(15, 23, 42, 0.75)",
+                bordercolor="#22d3ee",
+                borderwidth=1,
+                row=1,
+                col=1,
+            )
+            fig.add_hline(
+                y=bo_level,
+                line_width=1.0,
+                line_dash="dot",
+                line_color="rgba(34, 211, 238, 0.55)",
+                row=1,
+                col=1,
+            )
 
     if target_ts in sub.index:
         fig.add_shape(
