@@ -1,0 +1,346 @@
+# modules/today_news.py
+from __future__ import annotations
+
+from datetime import date, datetime
+import html
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import streamlit as st
+
+MENU_NAME = "오늘의 뉴스"
+KST = ZoneInfo("Asia/Seoul")
+
+# 주요 경제신문사 목록 (네이버 언론사 코드 및 검색 키워드 병행 활용)
+ECONOMIC_PAPERS: list[dict[str, str]] = [
+    {"name": "한국경제", "oid": "015", "query": "한국경제 경제"},
+    {"name": "매일경제", "oid": "009", "query": "매일경제 경제"},
+    {"name": "서울경제", "oid": "011", "query": "서울경제 경제"},
+    {"name": "머니투데이", "oid": "008", "query": "머니투데이 경제"},
+    {"name": "파이낸셜뉴스", "oid": "014", "query": "파이낸셜뉴스 경제"},
+    {"name": "이데일리", "oid": "018", "query": "이데일리 경제"},
+    {"name": "헤럴드경제", "oid": "016", "query": "헤럴드경제 경제"},
+    {"name": "아시아경제", "oid": "277", "query": "아시아경제 경제"},
+]
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _clean_html(text: str) -> str:
+    txt = re.sub(r"<[^>]+>", "", text or "")
+    txt = html.unescape(txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt
+
+
+def _fetch_html(url: str, timeout: int = 10) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
+            "Referer": "https://news.naver.com/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    for enc in ("utf-8", "euc-kr", "cp949"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _parse_naver_press_office_headlines(oid: str, target_date: date, limit: int) -> list[dict[str, str]]:
+    """네이버 언론사 홈(press/{oid})에서 헤드라인을 추출합니다."""
+    url = f"https://media.naver.com/press/{oid}"
+    html_text = _fetch_html(url)
+    target_str = target_date.strftime("%Y%m%d")
+
+    articles: list[dict[str, str]] = []
+    seen_links: set[str] = set()
+
+    # 기사 링크 + 제목 패턴 추출
+    pattern = re.compile(
+        r'<a[^>]+href="(https?://n\.news\.naver\.com/mnews/article/\d+/\d+[^"]*)"[^>]*>(.*?)</a>',
+        re.DOTALL,
+    )
+    for m in pattern.finditer(html_text):
+        href = html.unescape(m.group(1)).strip()
+        title = _clean_html(m.group(2))
+        if not title or len(title) < 8:
+            continue
+        if href in seen_links:
+            continue
+        seen_links.add(href)
+        articles.append(
+            {
+                "title": title,
+                "url": href,
+                "date_match": "Y" if target_str in href else "",
+                "source": "press",
+            }
+        )
+        if len(articles) >= limit * 2:
+            break
+
+    # 날짜 일치 항목 우선 정렬
+    articles.sort(key=lambda x: (0 if x["date_match"] == "Y" else 1))
+    return articles[:limit]
+
+
+def _parse_naver_search_headlines(paper_name: str, target_date: date, limit: int) -> list[dict[str, str]]:
+    """날짜별 검색 폴백: 네이버 뉴스 검색 결과에서 해당 일자 기준 헤드라인을 추출합니다."""
+    ds_de = target_date.strftime("%Y.%m.%d")
+    query = urllib.parse.quote(f"{paper_name} 경제")
+    url = (
+        f"https://search.naver.com/search.naver?where=news&query={query}"
+        f"&sort=1&ds={ds_de}&de={ds_de}"
+    )
+    html_text = _fetch_html(url)
+
+    articles: list[dict[str, str]] = []
+    seen_links: set[str] = set()
+
+    pattern = re.compile(
+        r'<a[^>]+class="[^"]*news_tit[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+        re.DOTALL,
+    )
+    for m in pattern.finditer(html_text):
+        href = html.unescape(m.group(1)).strip()
+        title = _clean_html(m.group(2))
+        if not title or href in seen_links:
+            continue
+        seen_links.add(href)
+        articles.append(
+            {
+                "title": title,
+                "url": href,
+                "date_match": ds_de,
+                "source": "search",
+            }
+        )
+        if len(articles) >= limit:
+            break
+    return articles
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_economic_headlines(
+    target_date_iso: str,
+    selected_papers: tuple[str, ...],
+    limit_per_paper: int,
+    use_date_search: bool,
+) -> pd.DataFrame:
+    target_date = date.fromisoformat(target_date_iso)
+    today_kst = datetime.now(KST).date()
+    paper_map = {p["name"]: p for p in ECONOMIC_PAPERS}
+
+    rows: list[dict[str, str]] = []
+    for name in selected_papers:
+        info = paper_map.get(name)
+        if not info:
+            continue
+
+        items: list[dict[str, str]] = []
+        fetch_mode = "언론사 홈"
+        err_msg = ""
+
+        try:
+            if use_date_search or target_date != today_kst:
+                items = _parse_naver_search_headlines(name, target_date, limit_per_paper)
+                fetch_mode = "날짜별 검색"
+            if not items:
+                items = _parse_naver_press_office_headlines(info["oid"], target_date, limit_per_paper)
+                fetch_mode = "언론사 홈"
+        except urllib.error.URLError as e:
+            err_msg = f"네트워크 오류: {e.reason}"
+        except Exception as e:
+            err_msg = f"수집 오류: {e}"
+
+        if not items:
+            rows.append(
+                {
+                    "기준일": target_date_iso,
+                    "신문사": name,
+                    "순위": 0,
+                    "헤드라인": err_msg or "해당 조건의 기사를 찾지 못했습니다.",
+                    "수집방식": fetch_mode,
+                    "링크": "",
+                }
+            )
+            continue
+
+        for idx, item in enumerate(items[:limit_per_paper], start=1):
+            rows.append(
+                {
+                    "기준일": target_date_iso,
+                    "신문사": name,
+                    "순위": idx,
+                    "헤드라인": item["title"],
+                    "수집방식": fetch_mode,
+                    "링크": item["url"],
+                }
+            )
+
+    return pd.DataFrame(rows)
+
+
+def _build_markdown_digest(df: pd.DataFrame, target_date_iso: str) -> str:
+    lines = [f"# {MENU_NAME} ({target_date_iso})", ""]
+    if df.empty:
+        lines.append("수집된 뉴스가 없습니다.")
+        return "\n".join(lines)
+
+    for paper, grp in df.groupby("신문사", sort=False):
+        lines.append(f"## {paper}")
+        for _, r in grp.iterrows():
+            rank = int(r.get("순위", 0))
+            title = str(r.get("헤드라인", "")).strip()
+            url = str(r.get("링크", "")).strip()
+            prefix = f"{rank}. " if rank > 0 else "- "
+            if url:
+                lines.append(f"{prefix}[{title}]({url})")
+            else:
+                lines.append(f"{prefix}{title}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def render() -> None:
+    st.markdown(f"## 📰 {MENU_NAME}")
+    st.caption("경제신문사별 네이버 뉴스 헤드라인을 날짜별로 조회하고 요약·다운로드할 수 있습니다.")
+
+    today_kst = datetime.now(KST).date()
+
+    col_date, col_cnt, col_mode, col_btn = st.columns([2.2, 1.5, 2.3, 1.5])
+    with col_date:
+        selected_date = st.date_input(
+            "조회 날짜 (기본: 당일)",
+            value=today_kst,
+            max_value=today_kst,
+            key="today_news_date",
+        )
+    with col_cnt:
+        limit_per_paper = st.selectbox(
+            "신문사별 건수",
+            options=[3, 5, 8, 10],
+            index=1,
+            key="today_news_limit",
+        )
+    with col_mode:
+        use_date_search = st.checkbox(
+            "선택 날짜 기준 검색 모드 강제",
+            value=(selected_date != today_kst),
+            help="과거 날짜를 선택하면 자동으로 날짜별 검색 모드를 사용합니다.",
+            key="today_news_date_search",
+        )
+    with col_btn:
+        st.markdown("<div style=\"height: 28px;\"></div>", unsafe_allow_html=True)
+        if st.button("🔄 새로고침", use_container_width=True, key="today_news_refresh"):
+            load_economic_headlines.clear()
+            st.rerun()
+
+    all_paper_names = [p["name"] for p in ECONOMIC_PAPERS]
+    selected_papers = st.multiselect(
+        "경제신문사 선택",
+        options=all_paper_names,
+        default=all_paper_names,
+        key="today_news_papers",
+    )
+    keyword_filter = st.text_input(
+        "헤드라인 키워드 필터 (선택)",
+        placeholder="예: 금리, 반도체, 환율, 코스피",
+        key="today_news_keyword",
+    )
+
+    if not selected_papers:
+        st.warning("최소 1개 이상의 경제신문사를 선택해 주세요.")
+        return
+
+    target_iso = selected_date.isoformat()
+    with st.spinner(f"{target_iso} 경제신문사별 네이버 뉴스 헤드라인을 수집 중입니다..."):
+        df = load_economic_headlines(
+            target_iso,
+            tuple(selected_papers),
+            int(limit_per_paper),
+            bool(use_date_search),
+        )
+
+    if keyword_filter.strip():
+        kw = keyword_filter.strip().lower()
+        df = df[df["헤드라인"].str.lower().str.contains(kw, na=False)].reset_index(drop=True)
+
+    valid_cnt = int((df["순위"] > 0).sum()) if not df.empty else 0
+    st.info(f"기준일: **{target_iso}** | 선택 신문사: **{len(selected_papers)}곳** | 수집 헤드라인: **{valid_cnt}건**")
+
+    view_mode = st.radio(
+        "보기 방식",
+        options=["신문사별 카드", "표 보기"],
+        horizontal=True,
+        key="today_news_view_mode",
+    )
+
+    if view_mode == "신문사별 카드":
+        cols = st.columns(2)
+        for idx, paper in enumerate(selected_papers):
+            grp = df[df["신문사"] == paper]
+            with cols[idx % 2]:
+                with st.container(border=True):
+                    st.markdown(f"### {paper}")
+                    if grp.empty:
+                        st.caption("조건에 맞는 헤드라인이 없습니다.")
+                        continue
+                    for _, r in grp.iterrows():
+                        rank = int(r.get("순위", 0))
+                        title = str(r.get("헤드라인", "")).strip()
+                        url = str(r.get("링크", "")).strip()
+                        if rank > 0 and url:
+                            st.markdown(f"{rank}. [{title}]({url})")
+                        else:
+                            st.caption(title)
+    else:
+        st.dataframe(
+            df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "링크": st.column_config.LinkColumn("원문 링크", display_text="열기"),
+            },
+        )
+
+    md_text = _build_markdown_digest(df, target_iso)
+    csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
+
+    col_dl_md, col_dl_csv = st.columns(2)
+    with col_dl_md:
+        st.download_button(
+            label="📥 마크다운 요약 다운로드 (.md)",
+            data=md_text.encode("utf-8"),
+            file_name=f"today_news_{target_iso}.md",
+            mime="text/markdown",
+            use_container_width=True,
+            key="today_news_dl_md",
+        )
+    with col_dl_csv:
+        st.download_button(
+            label="📥 CSV 다운로드 (.csv)",
+            data=csv_bytes,
+            file_name=f"today_news_{target_iso}.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key="today_news_dl_csv",
+        )
+
+
+if __name__ == "__main__":
+    st.set_page_config(page_title=MENU_NAME, layout="wide")
+    render()
