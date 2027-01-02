@@ -32,7 +32,7 @@ try:
 except Exception:
     HAS_YFINANCE = False
 
-MENU_NAME = "시장분석(중장기)"
+MENU_NAME = "시장분석"
 KST = ZoneInfo("Asia/Seoul")
 
 # ==============================================================================
