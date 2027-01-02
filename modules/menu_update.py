@@ -2,6 +2,7 @@
 import ast
 from datetime import datetime
 import json
+import os
 import re
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -242,10 +243,77 @@ def _build_config_payload(df: pd.DataFrame) -> dict:
         "items": items,
     }
 
+
+def _sync_menu_config_to_github(payload: dict) -> tuple[bool, str]:
+    """
+    Streamlit Secrets 또는 환경변수에 GitHub 설정이 있으면
+    assets/menu_config.json을 GitHub 저장소에 직접 커밋/업데이트합니다.
+    설정이 없으면 로컬 저장만 수행하고 안내 메시지를 반환합니다.
+    """
+    gh_cfg = {}
+    try:
+        if "github" in st.secrets:
+            gh_cfg = dict(st.secrets["github"])
+    except Exception:
+        gh_cfg = {}
+
+    token = str(gh_cfg.get("token") or os.getenv("GITHUB_TOKEN") or "").strip()
+    repo = str(gh_cfg.get("repo") or os.getenv("GITHUB_REPO") or "").strip()
+    branch = str(gh_cfg.get("branch") or os.getenv("GITHUB_BRANCH") or "main").strip()
+    path = str(gh_cfg.get("menu_config_path") or os.getenv("GITHUB_MENU_CONFIG_PATH") or "assets/menu_config.json").strip()
+
+    if not token or not repo:
+        return False, "GitHub 자동 동기화 미설정(로컬 assets/menu_config.json 저장 완료)"
+
+    try:
+        import base64
+        import urllib.request
+        import urllib.error
+
+        api_url = f"https://api.github.com/repos/{repo}/contents/{path}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "focus-menu-update",
+        }
+
+        sha = None
+        req_get = urllib.request.Request(f"{api_url}?ref={branch}", headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req_get, timeout=10) as resp:
+                existing = json.loads(resp.read().decode("utf-8"))
+                sha = existing.get("sha")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                return False, f"GitHub 조회 실패 (HTTP {e.code})"
+
+        content_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        body = {
+            "message": f"chore: update menu_config.json ({payload.get('updated_at', '')})",
+            "content": base64.b64encode(content_bytes).decode("ascii"),
+            "branch": branch,
+        }
+        if sha:
+            body["sha"] = sha
+
+        req_put = urllib.request.Request(
+            api_url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={**headers, "Content-Type": "application/json"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(req_put, timeout=15) as resp:
+            if resp.status in (200, 201):
+                return True, f"GitHub({repo}/{path}) 동기화 완료"
+            return False, f"GitHub 응답 코드: {resp.status}"
+    except Exception as exc:
+        return False, f"GitHub 동기화 오류: {exc}"
+
 def _save_menu_config(df: pd.DataFrame) -> dict:
     """메뉴 설정 DataFrame을 assets/menu_config.json에 저장하고 payload를 반환합니다."""
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     payload = _build_config_payload(df)
+    payload["updated_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
     menus_rows = [
         {
             "순서": it.get("순서", it.get("order", "1")),
@@ -258,7 +326,12 @@ def _save_menu_config(df: pd.DataFrame) -> dict:
     ]
     payload["count"] = len(menus_rows)
     payload["menus"] = menus_rows
-    CONFIG_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+    CONFIG_PATH.write_text(serialized, encoding="utf-8")
+    st.session_state["menu_update_last_config_json"] = serialized
+    ok_gh, msg_gh = _sync_menu_config_to_github(payload)
+    st.session_state["menu_update_last_sync_msg"] = msg_gh
+    st.session_state["menu_update_last_sync_ok"] = ok_gh
     st.session_state.pop("menu_update_editor", None)
     return payload
 
@@ -453,7 +526,8 @@ def render():
                 axis=1,
             )
             _save_menu_config(sync_df)
-            st.success("메뉴 순서·구분선·표시 설정이 저장되었습니다. 사이드바에 즉시 반영합니다.")
+            sync_msg = st.session_state.get("menu_update_last_sync_msg", "")
+            st.success(f"메뉴 순서·구분선·표시 설정이 저장되었습니다. ({sync_msg})")
             st.rerun()
     with col_all_on:
         if st.button("✅ 전체 ON", use_container_width=True, key="menu_update_all_on"):
@@ -471,8 +545,13 @@ def render():
     st.markdown("### 설정 및 반영된 `app.py` 다운로드")
     col_dl_cfg, col_dl_app = st.columns(2)
 
-    config_payload = _build_config_payload(edited_df)
-    config_json_bytes = json.dumps(config_payload, ensure_ascii=False, indent=2).encode("utf-8")
+    if CONFIG_PATH.exists():
+        config_json_bytes = CONFIG_PATH.read_text(encoding="utf-8").encode("utf-8")
+    elif "menu_update_last_config_json" in st.session_state:
+        config_json_bytes = st.session_state["menu_update_last_config_json"].encode("utf-8")
+    else:
+        config_payload = _build_config_payload(edited_df)
+        config_json_bytes = json.dumps(config_payload, ensure_ascii=False, indent=2).encode("utf-8")
 
     with col_dl_cfg:
         st.download_button(
