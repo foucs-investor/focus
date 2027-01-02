@@ -1,7 +1,7 @@
 # modules/today_news.py
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import html
 import re
 import urllib.error
@@ -100,35 +100,59 @@ def _parse_naver_press_office_headlines(oid: str, target_date: date, limit: int)
 def _parse_naver_search_headlines(paper_name: str, target_date: date, limit: int) -> list[dict[str, str]]:
     """날짜별 검색 폴백: 네이버 뉴스 검색 결과에서 해당 일자 기준 헤드라인을 추출합니다."""
     ds_de = target_date.strftime("%Y.%m.%d")
-    query = urllib.parse.quote(f"{paper_name} 경제")
-    url = (
-        f"https://search.naver.com/search.naver?where=news&query={query}"
-        f"&sort=1&ds={ds_de}&de={ds_de}"
-    )
-    html_text = _fetch_html(url)
-
+    ds_from = target_date.strftime("%Y%m%d")
+    queries = [
+        f"{paper_name} 경제",
+        f"{paper_name}",
+    ]
     articles: list[dict[str, str]] = []
     seen_links: set[str] = set()
 
-    pattern = re.compile(
-        r'<a[^>]+class="[^"]*news_tit[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
-        re.DOTALL,
-    )
-    for m in pattern.finditer(html_text):
-        href = html.unescape(m.group(1)).strip()
-        title = _clean_html(m.group(2))
-        if not title or href in seen_links:
-            continue
-        seen_links.add(href)
-        articles.append(
-            {
-                "title": title,
-                "url": href,
-                "date_match": ds_de,
-                "source": "search",
-            }
-        )
-        if len(articles) >= limit:
+    patterns = [
+        re.compile(r'<a[^>]+class="[^"]*news_tit[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL),
+        re.compile(r'<a[^>]+href="(https?://n\.news\.naver\.com/mnews/article/\d+/\d+[^"]*)"[^>]*>(.*?)</a>', re.DOTALL),
+        re.compile(r'<a[^>]+data-testid="[^"]*news[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL),
+    ]
+
+    for q in queries:
+        encoded_q = urllib.parse.quote(q)
+        urls = [
+            (
+                f"https://search.naver.com/search.naver?where=news&query={encoded_q}"
+                f"&sort=1&ds={ds_de}&de={ds_de}&nso=so%3Add%2Cp%3Afrom{ds_from}to{ds_from}"
+            ),
+            (
+                f"https://m.search.naver.com/search.naver?where=news&query={encoded_q}"
+                f"&sort=1&ds={ds_de}&de={ds_de}"
+            ),
+        ]
+        for url in urls:
+            try:
+                html_text = _fetch_html(url)
+            except Exception:
+                continue
+            for pat in patterns:
+                for m in pat.finditer(html_text):
+                    href = html.unescape(m.group(1)).strip()
+                    title = _clean_html(m.group(2))
+                    if not title or len(title) < 6:
+                        continue
+                    if not href.startswith("http"):
+                        continue
+                    if href in seen_links:
+                        continue
+                    seen_links.add(href)
+                    articles.append(
+                        {
+                            "title": title,
+                            "url": href,
+                            "date_match": ds_de,
+                            "source": "search",
+                        }
+                    )
+                    if len(articles) >= limit:
+                        return articles
+        if articles:
             break
     return articles
 
@@ -217,15 +241,17 @@ def _build_markdown_digest(df: pd.DataFrame, target_date_iso: str) -> str:
 
 def render() -> None:
     st.markdown(f"## 📰 {MENU_NAME}")
-    st.caption("경제신문사별 네이버 뉴스 헤드라인을 날짜별로 조회하고 요약·다운로드할 수 있습니다.")
+    st.caption("경제신문사별 네이버 뉴스 헤드라인을 최근 1달 범위에서 날짜별로 조회하고 요약·다운로드할 수 있습니다.")
 
     today_kst = datetime.now(KST).date()
 
     col_date, col_cnt, col_mode, col_btn = st.columns([2.2, 1.5, 2.3, 1.5])
+    min_date_kst = today_kst - timedelta(days=30)
     with col_date:
         selected_date = st.date_input(
-            "조회 날짜 (기본: 당일)",
+            "조회 날짜 (최근 1달 · 기본: 당일)",
             value=today_kst,
+            min_value=min_date_kst,
             max_value=today_kst,
             key="today_news_date",
         )
