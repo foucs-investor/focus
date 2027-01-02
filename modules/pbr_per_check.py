@@ -158,7 +158,119 @@ def resolve_ticker(query: str, ticker_map: dict[str, str]) -> tuple[str, str, st
     raise ValueError(f"'{q}'에 해당하는 종목을 찾을 수 없습니다.")
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+import urllib.request
+
+try:
+    from bs4 import BeautifulSoup as _BeautifulSoup
+except Exception:
+    _BeautifulSoup = None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_naver_consensus(ticker: str) -> dict:
+    """네이버증권 종목 메인 페이지에서 컨센서스(목표주가, 투자의견, 추정 EPS/BPS/PER/PBR)를 수집합니다."""
+    default_res = {
+        "목표주가": None,
+        "투자의견": "-",
+        "추정EPS": None,
+        "추정BPS": None,
+        "추정PER": None,
+        "추정PBR": None,
+        "출처": "네이버증권",
+    }
+    if _BeautifulSoup is None:
+        return default_res
+
+    url = f"https://finance.naver.com/item/main.naver?code={ticker}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://finance.naver.com/",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw = resp.read()
+        html = raw.decode("euc-kr", errors="ignore")
+    except Exception:
+        return default_res
+
+    soup = _BeautifulSoup(html, "html.parser")
+
+    def _to_float(txt: str) -> float | None:
+        cleaned = re.sub(r"[^0-9.-]", "", (txt or "").strip())
+        if not cleaned or cleaned in ("-", "."):
+            return None
+        try:
+            return float(cleaned)
+        except Exception:
+            return None
+
+    # 목표주가 & 투자의견
+    target_price = None
+    opinion = "-"
+    try:
+        em_target = soup.select_one("div.tab_con1 em#target_stock_price") or soup.select_one("table.rwidth em")
+        if em_target:
+            target_price = _to_float(em_target.get_text())
+    except Exception:
+        pass
+
+    try:
+        opinion_el = soup.select_one("div.invest_opinion em") or soup.select_one("span.f_up em")
+        if opinion_el:
+            t = opinion_el.get_text(" ", strip=True)
+            if t:
+                opinion = t
+    except Exception:
+        pass
+
+    # cop_analysis(최근 연간/추정 실적 테이블)에서 추정치(E) 컬럼 추출
+    est_eps = est_bps = est_per = est_pbr = None
+    try:
+        table = soup.select_one("div.cop_analysis table")
+        if table:
+            rows = table.select("tr")
+            est_cols: list[int] = []
+            headers = rows[1].select("th") if len(rows) > 1 else []
+            for idx, th in enumerate(headers):
+                if "(E)" in th.get_text():
+                    est_cols.append(idx)
+            target_col = est_cols[0] if est_cols else -1
+
+            for tr in rows[2:]:
+                th = tr.select_one("th")
+                if not th:
+                    continue
+                row_name = th.get_text(" ", strip=True)
+                tds = tr.select("td")
+                if not tds:
+                    continue
+                col_idx = target_col if 0 <= target_col < len(tds) else len(tds) - 1
+                val = _to_float(tds[col_idx].get_text())
+                if "EPS" in row_name and est_eps is None:
+                    est_eps = val
+                elif "BPS" in row_name and est_bps is None:
+                    est_bps = val
+                elif "PER" in row_name and est_per is None:
+                    est_per = val
+                elif "PBR" in row_name and est_pbr is None:
+                    est_pbr = val
+    except Exception:
+        pass
+
+    return {
+        "목표주가": target_price,
+        "투자의견": opinion,
+        "추정EPS": est_eps,
+        "추정BPS": est_bps,
+        "추정PER": est_per,
+        "추정PBR": est_pbr,
+        "출처": "네이버증권",
+    }
+
+
 def fetch_fundamental_data(ticker: str, start_str: str, end_str: str) -> pd.DataFrame | None:
     """pykrx 기반으로 OHLCV, PER, PBR, ROE 데이터를 수집합니다."""
     if _pykrx_stock is None:
@@ -314,21 +426,32 @@ def analyze_price_drivers(df_period: pd.DataFrame, metric_col: str, fund_col: st
     }
 
 
-def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str, period_label: str) -> go.Figure:
-    """Plotly 기반 PBR/PER 차트: 상단은 PBR/PER + MA20/50/200, 하단은 멀티플(PER/PBR) vs 펀더멘털(EPS/BPS) 정규화 비교 및 스프레드 Area Chart."""
+def build_metrics_plotly_chart(
+    df: pd.DataFrame,
+    ticker: str,
+    company_name: str,
+    period_label: str,
+    consensus: dict | None = None,
+) -> go.Figure:
+    """Plotly 기반 PBR/PER 차트: 상단은 PBR/PER + MA20/50/200, 하단은 스프레드 Area Chart(EPS/BPS 제거, 네이버 컨센서스 반영)."""
     df_plot = df.sort_index().copy()
+    consensus = consensus or {}
+    est_pbr = consensus.get("추정PBR")
+    est_per = consensus.get("추정PER")
+    target_price = consensus.get("목표주가")
+
     fig = make_subplots(
         rows=2,
         cols=2,
         shared_xaxes=True,
-        row_heights=[0.66, 0.34],
+        row_heights=[0.68, 0.32],
         vertical_spacing=0.11,
         horizontal_spacing=0.10,
         subplot_titles=(
             f"PBR 추이 ({company_name})",
             f"PER 추이 ({company_name})",
-            "PBR vs BPS 정규화(기준=100) & 스프레드",
-            "PER vs EPS 정규화(기준=100) & 스프레드",
+            "PBR 스프레드 Area (vs 평균 & 네이버 추정PBR)",
+            "PER 스프레드 Area (vs 평균 & 네이버 추정PER)",
         ),
     )
 
@@ -341,9 +464,9 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
     pbr_summary = ""
     per_summary = ""
 
-    # 상단 좌측: PBR + MA
+    # 상단 좌측: PBR + MA + 네이버 추정PBR
     if "PBR" in df_plot.columns and df_plot["PBR"].notna().any():
-        pbr_s = df_plot["PBR"].dropna()
+        pbr_s = pd.to_numeric(df_plot["PBR"], errors="coerce").dropna()
         last_pbr = float(pbr_s.iloc[-1])
         max_pbr, min_pbr, mean_pbr = float(pbr_s.max()), float(pbr_s.min()), float(pbr_s.mean())
         denom = last_pbr - min_pbr
@@ -370,6 +493,12 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
                 row=1, col=1,
             )
         fig.add_hline(y=last_pbr, line_dash="dot", line_color="blue", opacity=0.65, row=1, col=1)
+        if est_pbr is not None:
+            fig.add_hline(
+                y=float(est_pbr), line_dash="dashdot", line_color="#008080", opacity=0.85,
+                annotation_text=f"컨센서스PBR {float(est_pbr):.2f}", annotation_position="top left",
+                row=1, col=1,
+            )
         fig.add_trace(
             go.Scatter(
                 x=[pbr_s.index[-1]], y=[last_pbr], name="최종 PBR", mode="markers",
@@ -379,45 +508,29 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
             row=1, col=1,
         )
 
-        # 하단 좌측: PBR 정규화 vs BPS 정규화 + 스프레드 Area
-        bps_s = pd.to_numeric(df_plot.get("BPS"), errors="coerce")
-        pbr_valid = pd.to_numeric(df_plot["PBR"], errors="coerce")
-        if bps_s.notna().any():
-            p_base = float(pbr_valid.dropna().iloc[0])
-            b_base = float(bps_s.dropna().iloc[0])
-            if p_base > 0 and b_base > 0:
-                p_idx = (pbr_valid / p_base) * 100.0
-                b_idx = (bps_s / b_base) * 100.0
-                spread_pb = p_idx - b_idx
-                fig.add_trace(
-                    go.Scatter(
-                        x=df_plot.index, y=p_idx, name="PBR지수(시작=100)", mode="lines",
-                        line=dict(color="#2ca02c", width=1.8),
-                        hovertemplate="%{x|%Y-%m-%d}<br>PBR지수: %{y:.1f}<extra></extra>",
-                    ),
-                    row=2, col=1,
-                )
-                fig.add_trace(
-                    go.Scatter(
-                        x=df_plot.index, y=b_idx, name="BPS지수(시작=100)", mode="lines",
-                        line=dict(color="#1f77b4", width=1.8, dash="dash"),
-                        hovertemplate="%{x|%Y-%m-%d}<br>BPS지수: %{y:.1f}<extra></extra>",
-                    ),
-                    row=2, col=1,
-                )
-                fig.add_trace(
-                    go.Scatter(
-                        x=df_plot.index, y=spread_pb, name="PBR-BPS 스프레드", mode="lines",
-                        fill="tozeroy", line=dict(color="#2ca02c", width=1.2),
-                        fillcolor="rgba(44, 160, 44, 0.20)",
-                        hovertemplate="%{x|%Y-%m-%d}<br>PBR-BPS 스프레드: %{y:+.1f}pt<extra></extra>",
-                    ),
-                    row=2, col=1,
-                )
+        # 하단 좌측: PBR 스프레드 Area (EPS/BPS 제거, 평균 대비 및 네이버 추정PBR 스프레드)
+        pbr_spread_mean = df_plot["PBR"] - mean_pbr
+        fig.add_trace(
+            go.Scatter(
+                x=df_plot.index, y=pbr_spread_mean, name="PBR-평균 스프레드", mode="lines",
+                fill="tozeroy", line=dict(color="#2ca02c", width=1.8),
+                fillcolor="rgba(44, 160, 44, 0.24)",
+                hovertemplate="%{x|%Y-%m-%d}<br>PBR-평균 스프레드: %{y:+.2f}배<extra></extra>",
+            ),
+            row=2, col=1,
+        )
+        fig.add_hline(y=0, line_dash="solid", line_color="#666666", line_width=1, opacity=0.6, row=2, col=1)
+        if est_pbr is not None:
+            cons_spread_pbr = float(est_pbr) - mean_pbr
+            fig.add_hline(
+                y=cons_spread_pbr, line_dash="dash", line_color="#008080", opacity=0.85,
+                annotation_text=f"컨센서스 스프레드 {cons_spread_pbr:+.2f}", annotation_position="bottom right",
+                row=2, col=1,
+            )
 
-    # 상단 우측: PER + MA
+    # 상단 우측: PER + MA + 네이버 추정PER
     if "PER" in df_plot.columns and df_plot["PER"].notna().any():
-        per_s = df_plot["PER"].dropna()
+        per_s = pd.to_numeric(df_plot["PER"], errors="coerce").dropna()
         last_per = float(per_s.iloc[-1])
         max_per, min_per, mean_per = float(per_s.max()), float(per_s.min()), float(per_s.mean())
         denom = last_per - min_per
@@ -444,6 +557,12 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
                 row=1, col=2,
             )
         fig.add_hline(y=last_per, line_dash="dot", line_color="red", opacity=0.65, row=1, col=2)
+        if est_per is not None:
+            fig.add_hline(
+                y=float(est_per), line_dash="dashdot", line_color="#b8860b", opacity=0.85,
+                annotation_text=f"컨센서스PER {float(est_per):.2f}", annotation_position="top left",
+                row=1, col=2,
+            )
         fig.add_trace(
             go.Scatter(
                 x=[per_s.index[-1]], y=[last_per], name="최종 PER", mode="markers",
@@ -453,60 +572,54 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
             row=1, col=2,
         )
 
-        # 하단 우측: PER 정규화 vs EPS 정규화 + 스프레드 Area
-        eps_s = pd.to_numeric(df_plot.get("EPS"), errors="coerce")
-        per_valid = pd.to_numeric(df_plot["PER"], errors="coerce")
-        if eps_s.notna().any():
-            e_base = float(per_valid.dropna().iloc[0])
-            eps_base = float(eps_s.dropna().iloc[0])
-            if e_base > 0 and eps_base > 0:
-                e_idx = (per_valid / e_base) * 100.0
-                eps_idx = (eps_s / eps_base) * 100.0
-                spread_pe = e_idx - eps_idx
-                fig.add_trace(
-                    go.Scatter(
-                        x=df_plot.index, y=e_idx, name="PER지수(시작=100)", mode="lines",
-                        line=dict(color="#d62728", width=1.8), showlegend=False,
-                        hovertemplate="%{x|%Y-%m-%d}<br>PER지수: %{y:.1f}<extra></extra>",
-                    ),
-                    row=2, col=2,
-                )
-                fig.add_trace(
-                    go.Scatter(
-                        x=df_plot.index, y=eps_idx, name="EPS지수(시작=100)", mode="lines",
-                        line=dict(color="#9467bd", width=1.8, dash="dash"), showlegend=False,
-                        hovertemplate="%{x|%Y-%m-%d}<br>EPS지수: %{y:.1f}<extra></extra>",
-                    ),
-                    row=2, col=2,
-                )
-                fig.add_trace(
-                    go.Scatter(
-                        x=df_plot.index, y=spread_pe, name="PER-EPS 스프레드", mode="lines",
-                        fill="tozeroy", line=dict(color="#d62728", width=1.2),
-                        fillcolor="rgba(214, 39, 40, 0.20)", showlegend=False,
-                        hovertemplate="%{x|%Y-%m-%d}<br>PER-EPS 스프레드: %{y:+.1f}pt<extra></extra>",
-                    ),
-                    row=2, col=2,
-                )
+        # 하단 우측: PER 스프레드 Area (EPS/BPS 제거, 평균 대비 및 네이버 추정PER 스프레드)
+        per_spread_mean = df_plot["PER"] - mean_per
+        fig.add_trace(
+            go.Scatter(
+                x=df_plot.index, y=per_spread_mean, name="PER-평균 스프레드", mode="lines",
+                fill="tozeroy", line=dict(color="#d62728", width=1.8),
+                fillcolor="rgba(214, 39, 40, 0.24)", showlegend=False,
+                hovertemplate="%{x|%Y-%m-%d}<br>PER-평균 스프레드: %{y:+.2f}배<extra></extra>",
+            ),
+            row=2, col=2,
+        )
+        fig.add_hline(y=0, line_dash="solid", line_color="#666666", line_width=1, opacity=0.6, row=2, col=2)
+        if est_per is not None:
+            cons_spread_per = float(est_per) - mean_per
+            fig.add_hline(
+                y=cons_spread_per, line_dash="dash", line_color="#b8860b", opacity=0.85,
+                annotation_text=f"컨센서스 스프레드 {cons_spread_per:+.2f}", annotation_position="bottom right",
+                row=2, col=2,
+            )
 
-    subtitle_parts = [f"{company_name} ({ticker}) ─ 최근 {period_label} PBR·PER 추이 & 멀티플/펀더멘털 분해"]
+    cons_txt = []
+    if target_price is not None:
+        cons_txt.append(f"목표주가 {target_price:,.0f}원")
+    if est_pbr is not None:
+        cons_txt.append(f"추정PBR {est_pbr:.2f}")
+    if est_per is not None:
+        cons_txt.append(f"추정PER {est_per:.2f}")
+    cons_line = "네이버 컨센서스: " + " | ".join(cons_txt) if cons_txt else "네이버 컨센서스: 조회값 없음"
+
+    subtitle_parts = [f"{company_name} ({ticker}) ─ 최근 {period_label} PBR·PER 추이 & 스프레드 (MA 20/50/200)"]
     if pbr_summary:
         subtitle_parts.append(f"PBR: {pbr_summary}")
     if per_summary:
         subtitle_parts.append(f"PER: {per_summary}")
+    subtitle_parts.append(cons_line)
 
     fig.update_layout(
-        title=dict(text="<br>".join(subtitle_parts), font=dict(size=14)),
+        title=dict(text="<br>".join(subtitle_parts), font=dict(size=13.5)),
         template="plotly_white",
-        height=690,
+        height=700,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        margin=dict(t=115, b=50, l=60, r=40),
+        margin=dict(t=130, b=50, l=60, r=40),
         hovermode="x unified",
     )
     fig.update_yaxes(title_text="PBR (배)", row=1, col=1)
     fig.update_yaxes(title_text="PER (배)", row=1, col=2)
-    fig.update_yaxes(title_text="지수 / 스프레드", row=2, col=1)
-    fig.update_yaxes(title_text="지수 / 스프레드", row=2, col=2)
+    fig.update_yaxes(title_text="스프레드 (배)", row=2, col=1)
+    fig.update_yaxes(title_text="스프레드 (배)", row=2, col=2)
     return fig
 
 def _build_html_report(figs: list[tuple[str, str, go.Figure]], summary_df: pd.DataFrame, period_label: str, end_str: str) -> bytes:
@@ -654,7 +767,8 @@ def render() -> None:
         if df.empty:
             df = df_full.copy()
 
-        fig = build_metrics_plotly_chart(df_full, ticker, full_name, period_label)
+        consensus = fetch_naver_consensus(ticker)
+        fig = build_metrics_plotly_chart(df_full, ticker, full_name, period_label, consensus=consensus)
         # Slice x-axis range to requested period while keeping 200MA warm-up
         fig.update_xaxes(range=[start_str, end_str])
         chart_figs.append((full_name, ticker, fig))
@@ -678,6 +792,9 @@ def render() -> None:
             "평균PBR": round(mean_pbr, 2) if mean_pbr is not None else None,
             "최종PER": round(last_per, 2) if last_per is not None else None,
             "평균PER": round(mean_per, 2) if mean_per is not None else None,
+            "목표주가": consensus.get("목표주가"),
+            "추정PBR": consensus.get("추정PBR"),
+            "추정PER": consensus.get("추정PER"),
             "PBR×BPS판정": drv_pbr["판정"],
             "PER×EPS판정": drv_per["판정"],
         })
@@ -700,6 +817,7 @@ def render() -> None:
             "decomp_df": decomp_df,
             "drv_pbr": drv_pbr,
             "drv_per": drv_per,
+            "consensus": consensus,
         })
 
     progress.progress(1.0, text=f"분석 완료 ({len(results)}/{total}개 종목)")
@@ -717,10 +835,22 @@ def render() -> None:
             st.plotly_chart(item["fig"], use_container_width=True, key=f"pbr_per_chart_{item['ticker']}")
             drv_p = item.get("drv_pbr", {})
             drv_e = item.get("drv_per", {})
+            cons = item.get("consensus", {})
+            cons_parts = []
+            if cons.get("목표주가") is not None:
+                cons_parts.append(f"목표주가 {cons['목표주가']:,.0f}원")
+            if cons.get("투자의견") and cons.get("투자의견") != "-":
+                cons_parts.append(f"의견 {cons['투자의견']}")
+            if cons.get("추정PBR") is not None:
+                cons_parts.append(f"추정PBR {cons['추정PBR']:.2f}")
+            if cons.get("추정PER") is not None:
+                cons_parts.append(f"추정PER {cons['추정PER']:.2f}")
+            cons_summary = " / ".join(cons_parts) if cons_parts else "수집된 컨센서스 없음"
             st.info(
                 f"**동인 요약 (최근 ~3개월 기준)**\n"
                 f"- **PBR × BPS 관점:** {drv_p.get('설명', '')}\n"
-                f"- **PER × EPS 관점:** {drv_e.get('설명', '')}"
+                f"- **PER × EPS 관점:** {drv_e.get('설명', '')}\n"
+                f"- **네이버증권 컨센서스:** {cons_summary}"
             )
             if "decomp_df" in item and not item["decomp_df"].empty:
                 st.dataframe(item["decomp_df"], use_container_width=True, hide_index=True)
