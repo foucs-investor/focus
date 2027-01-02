@@ -214,6 +214,7 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
         cols=2,
         shared_xaxes=True,
         horizontal_spacing=0.12,
+        specs=[[{"secondary_y": True}, {"secondary_y": True}]],
         subplot_titles=(
             f"PBR & ROE 추이 ({company_name})",
             f"PER & ROE 추이 ({company_name})",
