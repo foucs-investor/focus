@@ -90,7 +90,7 @@ st.markdown(
 
 
 def load_modules(modules_dir: str = "modules") -> tuple[dict, list[dict]]:
-    """modules 폴더 내 모든 .py 파일을 자동 감지하여 메뉴 모듈로 로드합니다."""
+    """modules 폴더 내 모든 .py 파일을 파일명 순으로 자동 감지하여 메뉴 모듈로 로드합니다."""
     loaded_modules = {}
     load_errors = []
 
@@ -98,8 +98,10 @@ def load_modules(modules_dir: str = "modules") -> tuple[dict, list[dict]]:
         os.makedirs(modules_dir)
         return loaded_modules, load_errors
 
+    # 프로그램 파일명 기준(대소문자 구분 없이) 정렬
     file_list = sorted(
-        [f for f in os.listdir(modules_dir) if f.endswith(".py") and not f.startswith("__")]
+        [f for f in os.listdir(modules_dir) if f.endswith(".py") and not f.startswith("__")],
+        key=lambda x: x.casefold(),
     )
 
     for file_name in file_list:
@@ -131,17 +133,17 @@ def load_modules(modules_dir: str = "modules") -> tuple[dict, list[dict]]:
 
 modules_dict, module_load_errors = load_modules()
 
-# 프로그램명(MENU_NAME) 순으로 정렬
-sorted_menu_names = sorted(modules_dict.keys(), key=lambda x: x.casefold())
+# load_modules()에서 파일명 순으로 로드된 순서 그대로 유지
+menu_names = list(modules_dict.keys())
 
 if "selected_menu_name" not in st.session_state or st.session_state["selected_menu_name"] not in modules_dict:
-    st.session_state["selected_menu_name"] = sorted_menu_names[0] if sorted_menu_names else None
+    st.session_state["selected_menu_name"] = menu_names[0] if menu_names else None
 
 with st.sidebar:
     st.markdown('<div class="sidebar-header">📊 시장 지표</div>', unsafe_allow_html=True)
 
-    if sorted_menu_names:
-        for idx, menu_name in enumerate(sorted_menu_names):
+    if menu_names:
+        for idx, menu_name in enumerate(menu_names):
             is_selected = st.session_state.get("selected_menu_name") == menu_name
             prefix = "● " if is_selected else "▪ "
             if st.button(
