@@ -595,10 +595,23 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
         row=1,
         col=1,
     )
-    for col, color, label in [("MA20", "#f59e0b", "20일선"), ("MA60", "#10b981", "60일선"), ("MA120", "#a855f7", "120일선")]:
+    ma_configs = [
+        ("MA20", "#f59e0b", "20일선", "legendonly"),
+        ("MA60", "#10b981", "60일선", "legendonly"),
+        ("MA120", "#a855f7", "120일선", "legendonly"),
+        ("MA200", "#38bdf8", "200일선", True),
+    ]
+    for col, color, label, vis_mode in ma_configs:
         if col in sub.columns:
             fig.add_trace(
-                go.Scatter(x=sub.index, y=sub[col], mode="lines", name=label, line=dict(color=color, width=1.4)),
+                go.Scatter(
+                    x=sub.index,
+                    y=sub[col],
+                    mode="lines",
+                    name=label,
+                    visible=vis_mode,
+                    line=dict(color=color, width=1.6 if col == "MA200" else 1.4),
+                ),
                 row=1,
                 col=1,
             )
