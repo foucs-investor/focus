@@ -570,7 +570,9 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
         rs_series = ((rp / rp_ma.replace(0, np.nan)) - 1.0) * 100.0
     work_df["Mansfield_RS"] = rs_series
 
-    sub = work_df.tail(120).copy()
+    # 최근 1년 (약 252거래일)
+    one_year_cutoff = work_df.index.max() - pd.Timedelta(days=365)
+    sub = work_df[work_df.index >= one_year_cutoff].copy()
     fig = make_subplots(
         rows=3,
         cols=1,
@@ -758,10 +760,11 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
     fig.update_yaxes(title_text="맨스필드 RS", row=3, col=1)
 
     fig.update_layout(
-        title=f"{name} ({code}) 일봉 & ATR×1.5 변곡점 · 맨스필드 RS 차트 (기준일: {target_ts.strftime('%Y-%m-%d')})",
+        title=f"{name} ({code}) 일봉 & ATR×1.5 변곡점 · 맨스필드 RS 차트 (최근 1년, 기준일: {target_ts.strftime('%Y-%m-%d')})",
         template="plotly_dark",
         height=640,
         margin=dict(l=50, r=20, t=58, b=35),
+        dragmode="pan",
         xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=10)),
     )
@@ -1168,7 +1171,7 @@ def render() -> None:
     m5.metric("20일 평균 대비 거래량", f"{vol_ratio:.2f}배", f"{int(row['Volume']):,}주")
 
     fig = _build_price_atr_chart(df, target_ts, name, code, idx_series=idx_series)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True, "displayModeBar": True})
 
     allowed_dirs = (["급등"] if show_surge else []) + (["급락"] if show_drop else [])
     if allowed_dirs:
