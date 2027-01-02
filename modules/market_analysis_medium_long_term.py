@@ -1210,20 +1210,17 @@ def _fetch_json_breadth_long(
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
-def _fetch_pykrx_breadth_fallback_long(start_str: str, end_str: str, market: str, base_value: int, progress_cb=None) -> pd.DataFrame:
-    """pykrx 전종목 등락률 기준으로 일별 상승/하락/보합 종목수를 집계합니다."""
+def _fetch_pykrx_breadth_rows_cached_long(start_str: str, end_str: str, market: str) -> list[dict]:
+    """pykrx 전종목 등락률 기준으로 일별 상승/하락/보합 원시 행을 캐싱합니다."""
     if not HAS_PYKRX:
-        return pd.DataFrame()
+        return []
     idx_s = _fetch_index_series_krx_long(start_str, end_str, market)
     if idx_s.empty:
-        return pd.DataFrame()
+        return []
 
     rows: list[dict] = []
-    total_days = len(idx_s.index)
-    for i, dt in enumerate(idx_s.index, start=1):
+    for dt in idx_s.index:
         d_str = dt.strftime("%Y%m%d")
-        if callable(progress_cb):
-            progress_cb(i, total_days, d_str)
         try:
             df_day = krx_stock.get_market_ohlcv_by_ticker(d_str, market=market)
             if df_day is None or df_day.empty or "등락률" not in df_day.columns:
@@ -1235,7 +1232,7 @@ def _fetch_pykrx_breadth_fallback_long(start_str: str, end_str: str, market: str
             dec = int((chg < 0).sum())
             unch = int((chg == 0).sum())
             rows.append({
-                "Date": dt,
+                "Date": dt.strftime("%Y-%m-%d"),
                 "ADV": adv,
                 "DEC": dec,
                 "UNCH": unch,
@@ -1243,6 +1240,24 @@ def _fetch_pykrx_breadth_fallback_long(start_str: str, end_str: str, market: str
             })
         except Exception:
             continue
+    return rows
+
+
+def _fetch_pykrx_breadth_fallback_long(start_str: str, end_str: str, market: str, base_value: int, progress_cb=None) -> pd.DataFrame:
+    """pykrx 전종목 등락률 기준으로 일별 상승/하락/보합 종목수를 집계합니다."""
+    if not HAS_PYKRX:
+        return pd.DataFrame()
+    idx_s = _fetch_index_series_krx_long(start_str, end_str, market)
+    if idx_s.empty:
+        return pd.DataFrame()
+
+    total_days = len(idx_s.index)
+    if callable(progress_cb):
+        progress_cb(0, total_days, f"{market} pykrx 조회/캐시 확인")
+
+    rows = _fetch_pykrx_breadth_rows_cached_long(start_str, end_str, market)
+    if callable(progress_cb):
+        progress_cb(total_days, total_days, idx_s.index[-1].strftime("%Y%m%d"))
 
     if not rows:
         return pd.DataFrame()
