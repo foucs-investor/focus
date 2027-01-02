@@ -59,6 +59,47 @@ def _fetch_html(url: str, timeout: int = 10) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
+_NOISE_TITLES = {
+    "네이버뉴스새 창 열림",
+    "네이버뉴스 새 창 열림",
+    "새 창 열림",
+    "기사보기",
+    "원문보기",
+    "자세히보기",
+}
+
+
+def _extract_title_from_anchor(tag_html: str, inner_html: str) -> str:
+    """앵커 태그의 aria-label/title/data-title 또는 내부 텍스트에서 실제 헤드라인을 추출합니다."""
+    candidates: list[str] = []
+    for attr in ("aria-label", "title", "data-title"):
+        m_attr = re.search(rf'\b{attr}="([^"]+)"', tag_html, re.IGNORECASE)
+        if m_attr:
+            candidates.append(_clean_html(m_attr.group(1)))
+
+    # 내부에 숨김 텍스트(blind/sr-only 등)가 섞인 경우 제거 후 후보 추가
+    cleaned_inner = re.sub(
+        r'<(?:span|em|i|blind)[^>]*class="[^"]*(?:blind|sr-only|hidden|ico|icon)[^"]*"[^>]*>.*?</(?:span|em|i|blind)>',
+        " ",
+        inner_html or "",
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    inner_txt = _clean_html(cleaned_inner)
+    if inner_txt:
+        candidates.append(inner_txt)
+
+    raw_txt = _clean_html(inner_html or "")
+    if raw_txt:
+        candidates.append(raw_txt)
+
+    for cand in candidates:
+        c = re.sub(r"네이버뉴스\s*새\s*창\s*열림", "", cand).strip()
+        c = re.sub(r"\s+", " ", c).strip()
+        if not c or c in _NOISE_TITLES or len(c) < 8:
+            continue
+        return c
+    return ""
+
 def _parse_naver_press_office_headlines(oid: str, target_date: date, limit: int) -> list[dict[str, str]]:
     """네이버 언론사 홈(press/{oid})에서 헤드라인을 추출합니다."""
     url = f"https://media.naver.com/press/{oid}"
@@ -68,15 +109,16 @@ def _parse_naver_press_office_headlines(oid: str, target_date: date, limit: int)
     articles: list[dict[str, str]] = []
     seen_links: set[str] = set()
 
-    # 기사 링크 + 제목 패턴 추출
+    # 기사 링크 + 제목 패턴 추출 (aria-label/title 우선, 노이즈 문구 제외)
     pattern = re.compile(
-        r'<a[^>]+href="(https?://n\.news\.naver\.com/mnews/article/\d+/\d+[^"]*)"[^>]*>(.*?)</a>',
+        r'(<a[^>]+href="(https?://n\.news\.naver\.com/mnews/article/\d+/\d+[^"]*)"[^>]*>)(.*?)</a>',
         re.DOTALL,
     )
     for m in pattern.finditer(html_text):
-        href = html.unescape(m.group(1)).strip()
-        title = _clean_html(m.group(2))
-        if not title or len(title) < 8:
+        tag_html = m.group(1)
+        href = html.unescape(m.group(2)).strip()
+        title = _extract_title_from_anchor(tag_html, m.group(3))
+        if not title:
             continue
         if href in seen_links:
             continue
@@ -109,9 +151,9 @@ def _parse_naver_search_headlines(paper_name: str, target_date: date, limit: int
     seen_links: set[str] = set()
 
     patterns = [
-        re.compile(r'<a[^>]+class="[^"]*news_tit[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL),
-        re.compile(r'<a[^>]+href="(https?://n\.news\.naver\.com/mnews/article/\d+/\d+[^"]*)"[^>]*>(.*?)</a>', re.DOTALL),
-        re.compile(r'<a[^>]+data-testid="[^"]*news[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL),
+        re.compile(r'(<a[^>]+class="[^"]*news_tit[^"]*"[^>]+href="([^"]+)"[^>]*>)(.*?)</a>', re.DOTALL),
+        re.compile(r'(<a[^>]+href="(https?://n\.news\.naver\.com/mnews/article/\d+/\d+[^"]*)"[^>]*>)(.*?)</a>', re.DOTALL),
+        re.compile(r'(<a[^>]+data-testid="[^"]*news[^"]*"[^>]+href="([^"]+)"[^>]*>)(.*?)</a>', re.DOTALL),
     ]
 
     for q in queries:
@@ -133,8 +175,9 @@ def _parse_naver_search_headlines(paper_name: str, target_date: date, limit: int
                 continue
             for pat in patterns:
                 for m in pat.finditer(html_text):
-                    href = html.unescape(m.group(1)).strip()
-                    title = _clean_html(m.group(2))
+                    tag_html = m.group(1)
+                    href = html.unescape(m.group(2)).strip()
+                    title = _extract_title_from_anchor(tag_html, m.group(3))
                     if not title or len(title) < 6:
                         continue
                     if not href.startswith("http"):
