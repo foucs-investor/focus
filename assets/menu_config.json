@@ -1,6 +1,15 @@
 {
-  "updated_at": "2027-01-02 05:38:25",
+  "updated_at": "2027-01-02 14:50:01",
   "items": [
+    {
+      "순서": "1-0",
+      "order": "1-0",
+      "type": "구분선",
+      "module": "---:시장 관찰",
+      "menu_name": "[구분선] 시장 관찰",
+      "메뉴이름": "[구분선] 시장 관찰",
+      "enabled": true
+    },
     {
       "순서": "1-1",
       "order": "1-1",
@@ -23,32 +32,14 @@
       "순서": "1-3",
       "order": "1-3",
       "type": "프로그램",
-      "module": "02_search_naver.py",
-      "menu_name": "자료찾기_FROM_NAVER",
-      "메뉴이름": "자료찾기_FROM_NAVER",
-      "enabled": true
-    },
-    {
-      "순서": "1-4",
-      "order": "1-4",
-      "type": "프로그램",
-      "module": "03_company_blogs.py",
-      "menu_name": "즐겨찾기(블로그/사이트 등)",
-      "메뉴이름": "즐겨찾기(블로그/사이트 등)",
-      "enabled": true
-    },
-    {
-      "순서": "1-5",
-      "order": "1-5",
-      "type": "프로그램",
       "module": "04_Top_Buys_Today.py",
       "menu_name": "투자자별 (순)매수상위",
       "메뉴이름": "투자자별 (순)매수상위",
       "enabled": true
     },
     {
-      "순서": "1-6",
-      "order": "1-6",
+      "순서": "1-4",
+      "order": "1-4",
       "type": "프로그램",
       "module": "05_evening_routine.py",
       "menu_name": "10분 저녁 루틴",
@@ -56,116 +47,8 @@
       "enabled": true
     },
     {
-      "순서": "1-7",
-      "order": "1-7",
-      "type": "프로그램",
-      "module": "5 Steps_to_Check_Stock_Prices.py",
-      "menu_name": "주가 확인 5단계",
-      "메뉴이름": "주가 확인 5단계",
-      "enabled": true
-    },
-    {
-      "순서": "1-8",
-      "order": "1-8",
-      "type": "프로그램",
-      "module": "99_Disparity_Ratio.py",
-      "menu_name": "기업별 이격도",
-      "메뉴이름": "기업별 이격도",
-      "enabled": true
-    },
-    {
-      "순서": "1-9",
-      "order": "1-9",
-      "type": "프로그램",
-      "module": "99_FTD_check.py",
-      "menu_name": "FTD 체크",
-      "메뉴이름": "FTD 체크",
-      "enabled": true
-    },
-    {
-      "순서": "1-10",
-      "order": "1-10",
-      "type": "프로그램",
-      "module": "99_RS.py",
-      "menu_name": "기업별 RS",
-      "메뉴이름": "기업별 RS",
-      "enabled": true
-    },
-    {
-      "순서": "1-11",
-      "order": "1-11",
-      "type": "프로그램",
-      "module": "99_all_stock_stage_check.py",
-      "menu_name": "📈 전종목 사이클 분석 (PDF 출력)",
-      "메뉴이름": "📈 전종목 사이클 분석 (PDF 출력)",
-      "enabled": true
-    },
-    {
-      "순서": "1-12",
-      "order": "1-12",
-      "type": "프로그램",
-      "module": "99_company_features.py",
-      "menu_name": "기업별 특징",
-      "메뉴이름": "기업별 특징",
-      "enabled": true
-    },
-    {
-      "순서": "1-13",
-      "order": "1-13",
-      "type": "프로그램",
-      "module": "99_cup_with_handle.py",
-      "menu_name": "cup_with_handle",
-      "메뉴이름": "cup_with_handle",
-      "enabled": true
-    },
-    {
-      "순서": "1-14",
-      "order": "1-14",
-      "type": "프로그램",
-      "module": "99_excel_to_stocks_json.py",
-      "menu_name": "엑셀->stocks.json변환",
-      "메뉴이름": "엑셀->stocks.json변환",
-      "enabled": true
-    },
-    {
-      "순서": "1-15",
-      "order": "1-15",
-      "type": "프로그램",
-      "module": "99_price_analysis.py",
-      "menu_name": "가격분석",
-      "메뉴이름": "가격분석",
-      "enabled": true
-    },
-    {
-      "순서": "1-16",
-      "order": "1-16",
-      "type": "프로그램",
-      "module": "99_psr_analysis.py",
-      "menu_name": "📈 전종목 PSR 분석",
-      "메뉴이름": "📈 전종목 PSR 분석",
-      "enabled": true
-    },
-    {
-      "순서": "1-17",
-      "order": "1-17",
-      "type": "프로그램",
-      "module": "99_relative_price.py",
-      "menu_name": "주가 상대 비교",
-      "메뉴이름": "주가 상대 비교",
-      "enabled": true
-    },
-    {
-      "순서": "1-18",
-      "order": "1-18",
-      "type": "프로그램",
-      "module": "99_schedule.py",
-      "menu_name": "주요 일정",
-      "메뉴이름": "주요 일정",
-      "enabled": true
-    },
-    {
-      "순서": "1-19",
-      "order": "1-19",
+      "순서": "1-5",
+      "order": "1-5",
       "type": "프로그램",
       "module": "99_sector_price_stage.py",
       "menu_name": "섹터별 주식단계",
@@ -173,44 +56,8 @@
       "enabled": true
     },
     {
-      "순서": "1-20",
-      "order": "1-20",
-      "type": "프로그램",
-      "module": "99_weinstein_stock_analyzer.py",
-      "menu_name": "와인스타인 4단계 분석",
-      "메뉴이름": "와인스타인 4단계 분석",
-      "enabled": true
-    },
-    {
-      "순서": "1-21",
-      "order": "1-21",
-      "type": "프로그램",
-      "module": "Ask_the_Disclosures.py",
-      "menu_name": "공시에서 물어보기",
-      "메뉴이름": "공시에서 물어보기",
-      "enabled": true
-    },
-    {
-      "순서": "1-22",
-      "order": "1-22",
-      "type": "프로그램",
-      "module": "Sector_Returns_by_Period.py",
-      "menu_name": "기간별(월별) 섹터별 수익률",
-      "메뉴이름": "기간별(월별) 섹터별 수익률",
-      "enabled": true
-    },
-    {
-      "순서": "1-23",
-      "order": "1-23",
-      "type": "프로그램",
-      "module": "convert_excel_to_json.py",
-      "menu_name": "전종목 엑셀 json 변환",
-      "메뉴이름": "전종목 엑셀 json 변환",
-      "enabled": true
-    },
-    {
-      "순서": "1-24",
-      "order": "1-24",
+      "순서": "1-6",
+      "order": "1-6",
       "type": "프로그램",
       "module": "market_analysis.py",
       "menu_name": "시장분석",
@@ -218,58 +65,488 @@
       "enabled": true
     },
     {
-      "순서": "1-25",
-      "order": "1-25",
+      "순서": "1-7",
+      "order": "1-7",
+      "type": "프로그램",
+      "module": "99_RS.py",
+      "menu_name": "기업별 RS",
+      "메뉴이름": "기업별 RS",
+      "enabled": false
+    },
+    {
+      "순서": "1-8",
+      "order": "1-8",
+      "type": "프로그램",
+      "module": "99_excel_to_stocks_json.py",
+      "menu_name": "엑셀->stocks.json변환",
+      "메뉴이름": "엑셀->stocks.json변환",
+      "enabled": false
+    },
+    {
+      "순서": "1-9",
+      "order": "1-9",
+      "type": "프로그램",
+      "module": "99_psr_analysis.py",
+      "menu_name": "📈 전종목 PSR 분석",
+      "메뉴이름": "📈 전종목 PSR 분석",
+      "enabled": false
+    },
+    {
+      "순서": "1-10",
+      "order": "1-10",
+      "type": "프로그램",
+      "module": "99_schedule.py",
+      "menu_name": "주요 일정",
+      "메뉴이름": "주요 일정",
+      "enabled": false
+    },
+    {
+      "순서": "1-11",
+      "order": "1-11",
+      "type": "프로그램",
+      "module": "Ask_the_Disclosures.py",
+      "menu_name": "공시에서 물어보기",
+      "메뉴이름": "공시에서 물어보기",
+      "enabled": false
+    },
+    {
+      "순서": "1-12",
+      "order": "1-12",
+      "type": "프로그램",
+      "module": "Sector_Returns_by_Period.py",
+      "menu_name": "기간별(월별) 섹터별 수익률",
+      "메뉴이름": "기간별(월별) 섹터별 수익률",
+      "enabled": false
+    },
+    {
+      "순서": "1-13",
+      "order": "1-13",
+      "type": "프로그램",
+      "module": "convert_excel_to_json.py",
+      "menu_name": "전종목 엑셀 json 변환",
+      "메뉴이름": "전종목 엑셀 json 변환",
+      "enabled": false
+    },
+    {
+      "순서": "1-14",
+      "order": "1-14",
       "type": "프로그램",
       "module": "market_analysis_long_term.py",
       "menu_name": "시장분석(장기)",
       "메뉴이름": "시장분석(장기)",
-      "enabled": true
+      "enabled": false
     },
     {
-      "순서": "1-26",
-      "order": "1-26",
+      "순서": "1-15",
+      "order": "1-15",
       "type": "프로그램",
       "module": "market_analysis_medium_long_term.py",
       "menu_name": "시장분석(중장기)",
       "메뉴이름": "시장분석(중장기)",
-      "enabled": true
+      "enabled": false
     },
     {
-      "순서": "1-27",
-      "order": "1-27",
+      "순서": "1-16",
+      "order": "1-16",
       "type": "프로그램",
       "module": "medium_market_analysis.py",
       "menu_name": "시장분석(중장기)",
       "메뉴이름": "시장분석(중장기)",
-      "enabled": true
+      "enabled": false
     },
     {
-      "순서": "1-28",
-      "order": "1-28",
+      "순서": "1-17",
+      "order": "1-17",
       "type": "프로그램",
       "module": "navigator.py",
       "menu_name": "자료 정리",
       "메뉴이름": "자료 정리",
+      "enabled": false
+    },
+    {
+      "순서": "1-18",
+      "order": "1-18",
+      "type": "프로그램",
+      "module": "tape_reader.py",
+      "menu_name": "테이프 읽기",
+      "메뉴이름": "테이프 읽기",
+      "enabled": false
+    },
+    {
+      "순서": "2-0",
+      "order": "2-0",
+      "type": "구분선",
+      "module": "---:자료 찾기/정리",
+      "menu_name": "[구분선] 자료 찾기/정리",
+      "메뉴이름": "[구분선] 자료 찾기/정리",
       "enabled": true
     },
     {
-      "순서": "1-29",
-      "order": "1-29",
+      "순서": "2-1",
+      "order": "2-1",
+      "type": "프로그램",
+      "module": "02_search_naver.py",
+      "menu_name": "자료찾기_FROM_NAVER",
+      "메뉴이름": "자료찾기_FROM_NAVER",
+      "enabled": true
+    },
+    {
+      "순서": "2-2",
+      "order": "2-2",
+      "type": "프로그램",
+      "module": "03_company_blogs.py",
+      "menu_name": "즐겨찾기(블로그/사이트 등)",
+      "메뉴이름": "즐겨찾기(블로그/사이트 등)",
+      "enabled": true
+    },
+    {
+      "순서": "3-0",
+      "order": "3-0",
+      "type": "구분선",
+      "module": "---:주가 특징",
+      "menu_name": "[구분선] 주가 특징",
+      "메뉴이름": "[구분선] 주가 특징",
+      "enabled": true
+    },
+    {
+      "순서": "3-1",
+      "order": "3-1",
+      "type": "프로그램",
+      "module": "5 Steps_to_Check_Stock_Prices.py",
+      "menu_name": "주가 확인 5단계",
+      "메뉴이름": "주가 확인 5단계",
+      "enabled": true
+    },
+    {
+      "순서": "3-2",
+      "order": "3-2",
+      "type": "프로그램",
+      "module": "99_Disparity_Ratio.py",
+      "menu_name": "기업별 이격도",
+      "메뉴이름": "기업별 이격도",
+      "enabled": false
+    },
+    {
+      "순서": "3-3",
+      "order": "3-3",
+      "type": "프로그램",
+      "module": "99_company_features.py",
+      "menu_name": "기업별 특징",
+      "메뉴이름": "기업별 특징",
+      "enabled": false
+    },
+    {
+      "순서": "4-0",
+      "order": "4-0",
+      "type": "구분선",
+      "module": "---:종목 발굴",
+      "menu_name": "[구분선] 종목 발굴",
+      "메뉴이름": "[구분선] 종목 발굴",
+      "enabled": true
+    },
+    {
+      "순서": "4-1",
+      "order": "4-1",
+      "type": "프로그램",
+      "module": "99_weinstein_stock_analyzer.py",
+      "menu_name": "와인스타인 4단계 분석",
+      "메뉴이름": "와인스타인 4단계 분석",
+      "enabled": true
+    },
+    {
+      "순서": "4-2",
+      "order": "4-2",
+      "type": "프로그램",
+      "module": "99_all_stock_stage_check.py",
+      "menu_name": "📈 전종목 사이클 분석 (PDF 출력)",
+      "메뉴이름": "📈 전종목 사이클 분석 (PDF 출력)",
+      "enabled": true
+    },
+    {
+      "순서": "4-3",
+      "order": "4-3",
+      "type": "프로그램",
+      "module": "99_FTD_check.py",
+      "menu_name": "FTD 체크",
+      "메뉴이름": "FTD 체크",
+      "enabled": true
+    },
+    {
+      "순서": "4-4",
+      "order": "4-4",
+      "type": "프로그램",
+      "module": "99_cup_with_handle.py",
+      "menu_name": "cup_with_handle",
+      "메뉴이름": "cup_with_handle",
+      "enabled": true
+    },
+    {
+      "순서": "4-5",
+      "order": "4-5",
+      "type": "프로그램",
+      "module": "99_relative_price.py",
+      "menu_name": "주가 상대 비교",
+      "메뉴이름": "주가 상대 비교",
+      "enabled": true
+    },
+    {
+      "순서": "4-6",
+      "order": "4-6",
+      "type": "프로그램",
+      "module": "99_price_analysis.py",
+      "menu_name": "가격분석",
+      "메뉴이름": "가격분석",
+      "enabled": true
+    },
+    {
+      "순서": "4-7",
+      "order": "4-7",
       "type": "프로그램",
       "module": "research_hub.py",
       "menu_name": "리서치·우선순위 허브",
       "메뉴이름": "리서치·우선순위 허브",
       "enabled": true
+    }
+  ],
+  "count": 34,
+  "menus": [
+    {
+      "순서": "1-0",
+      "구분": "구분선",
+      "프로그램명": "---:시장 관찰",
+      "메뉴이름": "[구분선] 시장 관찰",
+      "on/off": true
     },
     {
-      "순서": "1-30",
-      "order": "1-30",
-      "type": "프로그램",
-      "module": "tape_reader.py",
-      "menu_name": "테이프 읽기",
+      "순서": "1-1",
+      "구분": "프로그램",
+      "프로그램명": "00_today_market.py",
+      "메뉴이름": "오늘시장(ETF별)",
+      "on/off": true
+    },
+    {
+      "순서": "1-2",
+      "구분": "프로그램",
+      "프로그램명": "01_today_market_naver_sectors.py",
+      "메뉴이름": "오늘시장(네이버증권 업종별)",
+      "on/off": true
+    },
+    {
+      "순서": "1-3",
+      "구분": "프로그램",
+      "프로그램명": "04_Top_Buys_Today.py",
+      "메뉴이름": "투자자별 (순)매수상위",
+      "on/off": true
+    },
+    {
+      "순서": "1-4",
+      "구분": "프로그램",
+      "프로그램명": "05_evening_routine.py",
+      "메뉴이름": "10분 저녁 루틴",
+      "on/off": true
+    },
+    {
+      "순서": "1-5",
+      "구분": "프로그램",
+      "프로그램명": "99_sector_price_stage.py",
+      "메뉴이름": "섹터별 주식단계",
+      "on/off": true
+    },
+    {
+      "순서": "1-6",
+      "구분": "프로그램",
+      "프로그램명": "market_analysis.py",
+      "메뉴이름": "시장분석",
+      "on/off": true
+    },
+    {
+      "순서": "1-7",
+      "구분": "프로그램",
+      "프로그램명": "99_RS.py",
+      "메뉴이름": "기업별 RS",
+      "on/off": false
+    },
+    {
+      "순서": "1-8",
+      "구분": "프로그램",
+      "프로그램명": "99_excel_to_stocks_json.py",
+      "메뉴이름": "엑셀->stocks.json변환",
+      "on/off": false
+    },
+    {
+      "순서": "1-9",
+      "구분": "프로그램",
+      "프로그램명": "99_psr_analysis.py",
+      "메뉴이름": "📈 전종목 PSR 분석",
+      "on/off": false
+    },
+    {
+      "순서": "1-10",
+      "구분": "프로그램",
+      "프로그램명": "99_schedule.py",
+      "메뉴이름": "주요 일정",
+      "on/off": false
+    },
+    {
+      "순서": "1-11",
+      "구분": "프로그램",
+      "프로그램명": "Ask_the_Disclosures.py",
+      "메뉴이름": "공시에서 물어보기",
+      "on/off": false
+    },
+    {
+      "순서": "1-12",
+      "구분": "프로그램",
+      "프로그램명": "Sector_Returns_by_Period.py",
+      "메뉴이름": "기간별(월별) 섹터별 수익률",
+      "on/off": false
+    },
+    {
+      "순서": "1-13",
+      "구분": "프로그램",
+      "프로그램명": "convert_excel_to_json.py",
+      "메뉴이름": "전종목 엑셀 json 변환",
+      "on/off": false
+    },
+    {
+      "순서": "1-14",
+      "구분": "프로그램",
+      "프로그램명": "market_analysis_long_term.py",
+      "메뉴이름": "시장분석(장기)",
+      "on/off": false
+    },
+    {
+      "순서": "1-15",
+      "구분": "프로그램",
+      "프로그램명": "market_analysis_medium_long_term.py",
+      "메뉴이름": "시장분석(중장기)",
+      "on/off": false
+    },
+    {
+      "순서": "1-16",
+      "구분": "프로그램",
+      "프로그램명": "medium_market_analysis.py",
+      "메뉴이름": "시장분석(중장기)",
+      "on/off": false
+    },
+    {
+      "순서": "1-17",
+      "구분": "프로그램",
+      "프로그램명": "navigator.py",
+      "메뉴이름": "자료 정리",
+      "on/off": false
+    },
+    {
+      "순서": "1-18",
+      "구분": "프로그램",
+      "프로그램명": "tape_reader.py",
       "메뉴이름": "테이프 읽기",
-      "enabled": true
+      "on/off": false
+    },
+    {
+      "순서": "2-0",
+      "구분": "구분선",
+      "프로그램명": "---:자료 찾기/정리",
+      "메뉴이름": "[구분선] 자료 찾기/정리",
+      "on/off": true
+    },
+    {
+      "순서": "2-1",
+      "구분": "프로그램",
+      "프로그램명": "02_search_naver.py",
+      "메뉴이름": "자료찾기_FROM_NAVER",
+      "on/off": true
+    },
+    {
+      "순서": "2-2",
+      "구분": "프로그램",
+      "프로그램명": "03_company_blogs.py",
+      "메뉴이름": "즐겨찾기(블로그/사이트 등)",
+      "on/off": true
+    },
+    {
+      "순서": "3-0",
+      "구분": "구분선",
+      "프로그램명": "---:주가 특징",
+      "메뉴이름": "[구분선] 주가 특징",
+      "on/off": true
+    },
+    {
+      "순서": "3-1",
+      "구분": "프로그램",
+      "프로그램명": "5 Steps_to_Check_Stock_Prices.py",
+      "메뉴이름": "주가 확인 5단계",
+      "on/off": true
+    },
+    {
+      "순서": "3-2",
+      "구분": "프로그램",
+      "프로그램명": "99_Disparity_Ratio.py",
+      "메뉴이름": "기업별 이격도",
+      "on/off": false
+    },
+    {
+      "순서": "3-3",
+      "구분": "프로그램",
+      "프로그램명": "99_company_features.py",
+      "메뉴이름": "기업별 특징",
+      "on/off": false
+    },
+    {
+      "순서": "4-0",
+      "구분": "구분선",
+      "프로그램명": "---:종목 발굴",
+      "메뉴이름": "[구분선] 종목 발굴",
+      "on/off": true
+    },
+    {
+      "순서": "4-1",
+      "구분": "프로그램",
+      "프로그램명": "99_weinstein_stock_analyzer.py",
+      "메뉴이름": "와인스타인 4단계 분석",
+      "on/off": true
+    },
+    {
+      "순서": "4-2",
+      "구분": "프로그램",
+      "프로그램명": "99_all_stock_stage_check.py",
+      "메뉴이름": "📈 전종목 사이클 분석 (PDF 출력)",
+      "on/off": true
+    },
+    {
+      "순서": "4-3",
+      "구분": "프로그램",
+      "프로그램명": "99_FTD_check.py",
+      "메뉴이름": "FTD 체크",
+      "on/off": true
+    },
+    {
+      "순서": "4-4",
+      "구분": "프로그램",
+      "프로그램명": "99_cup_with_handle.py",
+      "메뉴이름": "cup_with_handle",
+      "on/off": true
+    },
+    {
+      "순서": "4-5",
+      "구분": "프로그램",
+      "프로그램명": "99_relative_price.py",
+      "메뉴이름": "주가 상대 비교",
+      "on/off": true
+    },
+    {
+      "순서": "4-6",
+      "구분": "프로그램",
+      "프로그램명": "99_price_analysis.py",
+      "메뉴이름": "가격분석",
+      "on/off": true
+    },
+    {
+      "순서": "4-7",
+      "구분": "프로그램",
+      "프로그램명": "research_hub.py",
+      "메뉴이름": "리서치·우선순위 허브",
+      "on/off": true
     }
   ]
 }
