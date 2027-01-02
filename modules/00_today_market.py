@@ -10,7 +10,7 @@ import yfinance as yf
 from utils import clean_theme_name, download_etf_data, etf_tickers
 
 # 사이드바 라디오 버튼에 표시될 메뉴명
-MENU_NAME = "오늘 시장"
+MENU_NAME = "오늘시장(ETF별)"
 KST = ZoneInfo("Asia/Seoul")
 
 HEADERS = {
