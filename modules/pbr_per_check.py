@@ -167,8 +167,20 @@ APIFY_MCP_CONSENSUS_URL = (
 )
 
 
+def _get_apify_api_key() -> str:
+    """Streamlit Secrets에 저장된 apify_api 값을 우선 조회합니다."""
+    try:
+        if hasattr(st, "secrets") and "apify_api" in st.secrets:
+            val = str(st.secrets["apify_api"] or "").strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return (os.getenv("apify_api") or os.getenv("APIFY_TOKEN") or os.getenv("APIFY_API_TOKEN") or "").strip()
+
+
 def _extract_consensus_from_payload(payload: object) -> dict:
-    """Apify MCP 응답(JSON/텍스트)에서 목표주가, 투자의견, 추정 PER/PBR/EPS/BPS 및 요약 텍스트를 추출합니다."""
+    """Apify API/MCP 응답(JSON/텍스트)에서 목표주가, 투자의견, 추정 PER/PBR/EPS/BPS 및 요약 텍스트를 추출합니다."""
     out = {
         "목표주가": None,
         "투자의견": "-",
@@ -177,7 +189,7 @@ def _extract_consensus_from_payload(payload: object) -> dict:
         "추정PER": None,
         "추정PBR": None,
         "요약": "",
-        "출처": "Apify MCP (Korea Stock Data API)",
+        "출처": "Apify API (apify_api)",
     }
     text_blobs: list[str] = []
 
@@ -243,7 +255,7 @@ def _extract_consensus_from_payload(payload: object) -> dict:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_apify_consensus(ticker: str, company_name: str = "") -> dict:
-    """Apify MCP(Korea Stock Data API)에서 애널리스트 컨센서스 요약을 조회합니다."""
+    """Secrets의 apify_api 키를 사용해 Apify API(Actor Dataset/Run & MCP)로 컨센서스를 조회합니다."""
     default_res = {
         "목표주가": None,
         "투자의견": "-",
@@ -252,24 +264,40 @@ def fetch_apify_consensus(ticker: str, company_name: str = "") -> dict:
         "추정PER": None,
         "추정PBR": None,
         "요약": "",
-        "출처": "Apify MCP (Korea Stock Data API)",
+        "출처": "Apify API (apify_api)",
     }
 
-    token = (
-        os.getenv("APIFY_TOKEN")
-        or os.getenv("APIFY_API_TOKEN")
-        or (st.secrets.get("APIFY_TOKEN", "") if hasattr(st, "secrets") else "")
-    )
+    api_key = _get_apify_api_key()
+    if not api_key:
+        return default_res
+
+    # 1) Apify Actor REST API (run-sync-get-dataset-items) 호출
+    actor_id = "rosybloomstudio~korea-stock-disclosure-digest"
+    actor_url = f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items?token={api_key}"
+    actor_payload = {
+        "ticker": ticker,
+        "symbol": ticker,
+        "company": company_name or ticker,
+        "includeConsensus": True,
+    }
+    try:
+        req = urllib.request.Request(
+            actor_url,
+            data=json.dumps(actor_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_txt = resp.read().decode("utf-8", errors="ignore")
+        if raw_txt.strip():
+            parsed = _extract_consensus_from_payload(json.loads(raw_txt))
+            if any(parsed.get(k) is not None for k in ("목표주가", "추정PER", "추정PBR", "추정EPS", "추정BPS")) or parsed.get("요약"):
+                return parsed
+    except Exception:
+        pass
+
+    # 2) 폴백: Apify MCP 엔드포인트(Bearer apify_api)
     mcp_url = os.getenv("APIFY_MCP_CONSENSUS_URL") or APIFY_MCP_CONSENSUS_URL
-
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        "User-Agent": "Mozilla/5.0",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-
     rpc_payload = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -284,35 +312,37 @@ def fetch_apify_consensus(ticker: str, company_name: str = "") -> dict:
             },
         },
     }
-
     try:
         req = urllib.request.Request(
             mcp_url,
             data=json.dumps(rpc_payload).encode("utf-8"),
-            headers=headers,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": "Mozilla/5.0",
+            },
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=12) as resp:
             raw_txt = resp.read().decode("utf-8", errors="ignore")
+        parsed_items = []
+        for line in raw_txt.splitlines():
+            if line.startswith("data:"):
+                chunk = line[5:].strip()
+                if chunk and chunk != "[DONE]":
+                    try:
+                        parsed_items.append(json.loads(chunk))
+                    except Exception:
+                        parsed_items.append(chunk)
+        if not parsed_items and raw_txt.strip():
+            try:
+                parsed_items.append(json.loads(raw_txt.strip()))
+            except Exception:
+                parsed_items.append(raw_txt.strip())
+        return _extract_consensus_from_payload(parsed_items)
     except Exception:
         return default_res
-
-    parsed_items: list[object] = []
-    for line in raw_txt.splitlines():
-        if line.startswith("data:"):
-            chunk = line[5:].strip()
-            if chunk and chunk != "[DONE]":
-                try:
-                    parsed_items.append(json.loads(chunk))
-                except Exception:
-                    parsed_items.append(chunk)
-    if not parsed_items and raw_txt.strip():
-        try:
-            parsed_items.append(json.loads(raw_txt.strip()))
-        except Exception:
-            parsed_items.append(raw_txt.strip())
-
-    return _extract_consensus_from_payload(parsed_items)
 
 
 def fetch_fundamental_data(ticker: str, start_str: str, end_str: str) -> pd.DataFrame | None:
@@ -894,7 +924,7 @@ def render() -> None:
                 f"**동인 요약 (최근 ~3개월 기준)**\n"
                 f"- **PBR × BPS 관점:** {drv_p.get('설명', '')}\n"
                 f"- **PER × EPS 관점:** {drv_e.get('설명', '')}\n"
-                f"- **Apify MCP 컨센서스:** {cons_summary}"
+                f"- **Apify API 컨센서스:** {cons_summary}"
             )
             if "decomp_df" in item and not item["decomp_df"].empty:
                 st.dataframe(item["decomp_df"], use_container_width=True, hide_index=True)
