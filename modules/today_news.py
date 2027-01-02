@@ -200,66 +200,169 @@ def _parse_naver_search_headlines(paper_name: str, target_date: date, limit: int
     return articles
 
 
+def _parse_naver_office_mobile_headlines(oid: str, target_date: date, limit: int) -> list[dict[str, str]]:
+    """모바일 언론사 홈(m.media.naver.com/press/{oid}) 및 섹션에서 헤드라인을 추출합니다."""
+    urls = [
+        f"https://m.media.naver.com/press/{oid}",
+        f"https://m.media.naver.com/press/{oid}/economy",
+        f"https://media.naver.com/press/{oid}",
+    ]
+    target_str = target_date.strftime("%Y%m%d")
+    articles: list[dict[str, str]] = []
+    seen_links: set[str] = set()
+
+    patterns = [
+        re.compile(
+            r'(<a[^>]+href="(https?://(?:n\.news\.naver\.com|m\.entertain\.naver\.com|m\.sports\.naver\.com)/[^"]+)"[^>]*>)(.*?)</a>',
+            re.DOTALL,
+        ),
+        re.compile(
+            r'(<a[^>]+href="(/mnews/article/\d+/\d+[^"]*)"[^>]*>)(.*?)</a>',
+            re.DOTALL,
+        ),
+    ]
+
+    for url in urls:
+        try:
+            html_text = _fetch_html(url)
+        except Exception:
+            continue
+
+        for m_json in re.finditer(
+            r'"title"\s*:\s*"([^"]{8,120})"[^}]*?"url"\s*:\s*"(https?://n\.news\.naver\.com/[^"]+)"',
+            html_text,
+        ):
+            title = _clean_html(m_json.group(1))
+            href = html.unescape(m_json.group(2)).replace("\/", "/").strip()
+            if title and href not in seen_links and not any(n in title for n in _NOISE_TITLES):
+                seen_links.add(href)
+                articles.append(
+                    {
+                        "title": title,
+                        "url": href,
+                        "date_match": "Y" if target_str in href else "",
+                        "source": "press_json",
+                    }
+                )
+                if len(articles) >= limit * 2:
+                    break
+
+        for pat in patterns:
+            for m in pat.finditer(html_text):
+                tag_html = m.group(1)
+                raw_href = html.unescape(m.group(2)).strip()
+                href = f"https://n.news.naver.com{raw_href}" if raw_href.startswith("/") else raw_href
+                title = _extract_title_from_anchor(tag_html, m.group(3))
+                if not title or href in seen_links:
+                    continue
+                seen_links.add(href)
+                articles.append(
+                    {
+                        "title": title,
+                        "url": href,
+                        "date_match": "Y" if target_str in href else "",
+                        "source": "press_html",
+                    }
+                )
+                if len(articles) >= limit * 2:
+                    break
+
+        if len(articles) >= limit:
+            break
+
+    articles.sort(key=lambda x: (0 if x["date_match"] == "Y" else 1))
+    return articles[:limit]
+
 @st.cache_data(ttl=600, show_spinner=False)
+def _load_single_paper_headlines(
+    paper_name: str,
+    oid: str,
+    target_date_iso: str,
+    limit_per_paper: int,
+    use_date_search: bool,
+) -> list[dict[str, str]]:
+    target_date = date.fromisoformat(target_date_iso)
+    today_kst = datetime.now(KST).date()
+    items: list[dict[str, str]] = []
+    fetch_mode = "언론사 홈"
+    err_msg = ""
+
+    try:
+        if use_date_search or target_date != today_kst:
+            items = _parse_naver_search_headlines(paper_name, target_date, limit_per_paper)
+            fetch_mode = "날짜별 검색"
+        if not items:
+            items = _parse_naver_press_office_headlines(oid, target_date, limit_per_paper)
+            fetch_mode = "언론사 홈"
+        if not items:
+            items = _parse_naver_office_mobile_headlines(oid, target_date, limit_per_paper)
+            fetch_mode = "모바일 언론사 홈"
+        if not items and target_date != today_kst:
+            fallback = _parse_naver_press_office_headlines(oid, target_date, limit_per_paper)
+            if fallback:
+                items = fallback
+                fetch_mode = "최신 홈 폴백"
+    except urllib.error.URLError as e:
+        err_msg = f"네트워크 오류: {e.reason}"
+    except Exception as e:
+        err_msg = f"수집 오류: {e}"
+
+    if not items:
+        return [
+            {
+                "기준일": target_date_iso,
+                "신문사": paper_name,
+                "순위": 0,
+                "헤드라인": err_msg or "해당 조건의 기사를 찾지 못했습니다.",
+                "수집방식": fetch_mode,
+                "링크": "",
+            }
+        ]
+
+    out: list[dict[str, str]] = []
+    for idx, item in enumerate(items[:limit_per_paper], start=1):
+        out.append(
+            {
+                "기준일": target_date_iso,
+                "신문사": paper_name,
+                "순위": idx,
+                "헤드라인": item["title"],
+                "수집방식": fetch_mode,
+                "링크": item["url"],
+            }
+        )
+    return out
+
+
 def load_economic_headlines(
     target_date_iso: str,
     selected_papers: tuple[str, ...],
     limit_per_paper: int,
     use_date_search: bool,
+    progress_callback=None,
 ) -> pd.DataFrame:
-    target_date = date.fromisoformat(target_date_iso)
-    today_kst = datetime.now(KST).date()
     paper_map = {p["name"]: p for p in ECONOMIC_PAPERS}
-
     rows: list[dict[str, str]] = []
-    for name in selected_papers:
+    total = max(len(selected_papers), 1)
+
+    for idx, name in enumerate(selected_papers, start=1):
         info = paper_map.get(name)
         if not info:
             continue
-
-        items: list[dict[str, str]] = []
-        fetch_mode = "언론사 홈"
-        err_msg = ""
-
-        try:
-            if use_date_search or target_date != today_kst:
-                items = _parse_naver_search_headlines(name, target_date, limit_per_paper)
-                fetch_mode = "날짜별 검색"
-            if not items:
-                items = _parse_naver_press_office_headlines(info["oid"], target_date, limit_per_paper)
-                fetch_mode = "언론사 홈"
-        except urllib.error.URLError as e:
-            err_msg = f"네트워크 오류: {e.reason}"
-        except Exception as e:
-            err_msg = f"수집 오류: {e}"
-
-        if not items:
-            rows.append(
-                {
-                    "기준일": target_date_iso,
-                    "신문사": name,
-                    "순위": 0,
-                    "헤드라인": err_msg or "해당 조건의 기사를 찾지 못했습니다.",
-                    "수집방식": fetch_mode,
-                    "링크": "",
-                }
-            )
-            continue
-
-        for idx, item in enumerate(items[:limit_per_paper], start=1):
-            rows.append(
-                {
-                    "기준일": target_date_iso,
-                    "신문사": name,
-                    "순위": idx,
-                    "헤드라인": item["title"],
-                    "수집방식": fetch_mode,
-                    "링크": item["url"],
-                }
-            )
+        if progress_callback is not None:
+            progress_callback(idx - 1, total, f"{name} 수집 중... ({idx}/{total})")
+        paper_rows = _load_single_paper_headlines(
+            name,
+            info["oid"],
+            target_date_iso,
+            limit_per_paper,
+            use_date_search,
+        )
+        rows.extend(paper_rows)
+        if progress_callback is not None:
+            progress_callback(idx, total, f"{name} 완료 ({idx}/{total})")
 
     return pd.DataFrame(rows)
-
 
 def _build_markdown_digest(df: pd.DataFrame, target_date_iso: str) -> str:
     lines = [f"# {MENU_NAME} ({target_date_iso})", ""]
@@ -315,6 +418,7 @@ def render() -> None:
     with col_btn:
         st.markdown("<div style=\"height: 28px;\"></div>", unsafe_allow_html=True)
         if st.button("🔄 새로고침", use_container_width=True, key="today_news_refresh"):
+            _load_single_paper_headlines.clear()
             load_economic_headlines.clear()
             st.rerun()
 
@@ -336,13 +440,23 @@ def render() -> None:
         return
 
     target_iso = selected_date.isoformat()
-    with st.spinner(f"{target_iso} 경제신문사별 네이버 뉴스 헤드라인을 수집 중입니다..."):
-        df = load_economic_headlines(
-            target_iso,
-            tuple(selected_papers),
-            int(limit_per_paper),
-            bool(use_date_search),
-        )
+    progress_bar = st.progress(0.0, text=f"{target_iso} 뉴스 수집 준비 중...")
+    status_box = st.empty()
+
+    def _on_progress(done: int, total: int, msg: str) -> None:
+        ratio = min(max(done / max(total, 1), 0.0), 1.0)
+        progress_bar.progress(ratio, text=msg)
+        status_box.caption(f"진행 상황: {msg}")
+
+    df = load_economic_headlines(
+        target_iso,
+        tuple(selected_papers),
+        int(limit_per_paper),
+        bool(use_date_search),
+        progress_callback=_on_progress,
+    )
+    progress_bar.progress(1.0, text=f"수집 완료 ({len(selected_papers)}/{len(selected_papers)}개 신문사)")
+    status_box.empty()
 
     if keyword_filter.strip():
         kw = keyword_filter.strip().lower()
