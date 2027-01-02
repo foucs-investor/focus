@@ -55,8 +55,8 @@ def _parse_order_tuple(val) -> tuple[int, int, str]:
 
 def _format_hierarchical_orders(rows: list[dict]) -> list[dict]:
     """
-    구분선을 대분류(1, 2, 3...) 경계로 삼아
-    구분선 자체는 '1', '2', ... 로 두고 그룹 내 항목은 '1-1', '1-2', '2-1', '2-2', '2-3' 형태로 부여합니다.
+    구분선(추세선)을 섹션 헤더('1-0', '2-0', ...)로 두고
+    그룹 내 항목은 '1-1', '1-2', '2-1', '2-2', '2-3' 형태로 부여합니다.
     """
     has_any_divider = any(
         (r.get("구분") == "구분선" or _is_divider_entry(r.get("프로그램명", "")))
@@ -72,7 +72,7 @@ def _format_hierarchical_orders(rows: list[dict]) -> list[dict]:
         if is_div:
             section_no += 1
             item_no = 0
-            item["순서"] = f"{section_no}"
+            item["순서"] = f"{section_no}-0"
         else:
             if section_no == 0:
                 section_no = 1
