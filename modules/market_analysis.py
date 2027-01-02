@@ -746,8 +746,15 @@ def _build_kospi_kosdaq_ma_chart(
     kosdaq_daily: pd.Series,
     start_ts: pd.Timestamp,
     end_ts: pd.Timestamp,
+    show_kospi: bool = True,
+    show_kosdaq: bool = False,
 ) -> go.Figure:
-    """기본값: KOSPI 지수(+20/50/200일선) 표시, KOSDAQ은 범례 클릭 시 표시(legendonly). 마우스 구간 조회(dragmode=zoom, rangeslider, selector) 지원."""
+    """
+    KOSPI/KOSDAQ 지수 및 20·50·200일선 차트.
+    - 개별 범례 클릭(하나씩 켜기/끄기) 유지
+    - show_kospi / show_kosdaq 체크박스로 지수+이평선 그룹 일괄 활성/비활성
+    - 마우스 드래그 확대(dragmode=zoom), rangeslider, 기간 선택 버튼 지원
+    """
     fig = make_subplots(specs=[[{"secondary_y": True}]])
 
     def _add_index_and_mas(
@@ -756,7 +763,7 @@ def _build_kospi_kosdaq_ma_chart(
         line_color: str,
         secondary: bool,
         ma_styles: dict[int, tuple[str, str]],
-        visible_mode: bool | str = True,
+        group_visible: bool,
     ):
         if s is None or s.empty:
             return
@@ -766,13 +773,16 @@ def _build_kospi_kosdaq_ma_chart(
         if s_view.empty:
             s_view = s_sorted
 
+        vis = True if group_visible else "legendonly"
+
         fig.add_trace(
             go.Scatter(
                 x=s_view.index,
                 y=s_view.values,
                 mode="lines",
                 name=f"{label} 지수 ({'좌측' if not secondary else '우측'})",
-                visible=visible_mode,
+                legendgroup=label,
+                visible=vis,
                 line=dict(color=line_color, width=2.5),
                 hovertemplate=f"%{{x|%Y-%m-%d}}<br>{label}: <b>%{{y:,.2f}}</b><extra></extra>",
             ),
@@ -786,7 +796,8 @@ def _build_kospi_kosdaq_ma_chart(
                     y=m_view.values,
                     mode="lines",
                     name=f"{label} {w}일선",
-                    visible=visible_mode,
+                    legendgroup=label,
+                    visible=vis,
                     line=dict(color=c_hex, width=1.4, dash=dash_style),
                     hovertemplate=f"%{{x|%Y-%m-%d}}<br>{label} {w}일선: %{{y:,.2f}}<extra></extra>",
                 ),
@@ -803,7 +814,7 @@ def _build_kospi_kosdaq_ma_chart(
             50: ("#fb923c", "dash"),
             200: ("#a78bfa", "dot"),
         },
-        visible_mode=True,
+        group_visible=show_kospi,
     )
     _add_index_and_mas(
         kosdaq_daily,
@@ -815,12 +826,19 @@ def _build_kospi_kosdaq_ma_chart(
             50: ("#f472b6", "dashdot"),
             200: ("#2dd4bf", "dot"),
         },
-        visible_mode="legendonly",
+        group_visible=show_kosdaq,
     )
+
+    active_parts = []
+    if show_kospi:
+        active_parts.append("KOSPI")
+    if show_kosdaq:
+        active_parts.append("KOSDAQ")
+    active_txt = " · ".join(active_parts) if active_parts else "선택 없음"
 
     fig.update_layout(
         title=dict(
-            text="<b>KOSPI(기본 표시) · KOSDAQ(범례 클릭 시 표시) 지수 및 이동평균선 (20·50·200일)</b>",
+            text=f"<b>{active_txt} 지수 및 이동평균선 (20·50·200일)</b>",
             font=dict(size=15, color="#f8fafc"),
             x=0.02,
             y=0.97,
@@ -870,6 +888,31 @@ def _build_kospi_kosdaq_ma_chart(
         ),
     )
     return fig
+
+
+def _render_kospi_kosdaq_ma_section(
+    kospi_daily: pd.Series,
+    kosdaq_daily: pd.Series,
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+    key_prefix: str,
+):
+    """체크박스로 KOSPI/KOSDAQ 그룹 일괄 활성·비활성 제어 + 개별 범례 클릭 유지."""
+    c_kp, c_kd, _ = st.columns([1.8, 1.8, 6.4])
+    with c_kp:
+        show_kospi = st.checkbox("코스피지수 (지수+이평선)", value=True, key=f"{key_prefix}_show_kospi")
+    with c_kd:
+        show_kosdaq = st.checkbox("코스닥지수 (지수+이평선)", value=False, key=f"{key_prefix}_show_kosdaq")
+
+    fig_idx_ma = _build_kospi_kosdaq_ma_chart(
+        kospi_daily=kospi_daily,
+        kosdaq_daily=kosdaq_daily,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        show_kospi=show_kospi,
+        show_kosdaq=show_kosdaq,
+    )
+    st.plotly_chart(fig_idx_ma, use_container_width=True, key=f"{key_prefix}_chart")
 
 # ==============================================================================
 # 4. 메인 렌더링
@@ -1050,13 +1093,13 @@ def _render_medium_tab():
     kospi_daily, kp_ma_logs = _fetch_index_daily("KS11", "^KS11", "1001", ma_start_str, ma_end_str)
     kosdaq_daily, kd_ma_logs = _fetch_index_daily("KQ11", "^KQ11", "2001", ma_start_str, ma_end_str)
 
-    fig_idx_ma = _build_kospi_kosdaq_ma_chart(
+    _render_kospi_kosdaq_ma_section(
         kospi_daily=kospi_daily,
         kosdaq_daily=kosdaq_daily,
         start_ts=start_ts,
         end_ts=end_ts,
+        key_prefix="mma_kospi_kosdaq_ma",
     )
-    st.plotly_chart(fig_idx_ma, use_container_width=True, key="mma_kospi_kosdaq_ma_chart")
 
     fig = _build_mcap_m2_gdp_chart(
         df=combined,
@@ -3056,13 +3099,13 @@ def _render_short_tab():
     short_end_ts = pd.Timestamp(datetime.today())
     kp_short_s = pd.to_numeric(full_df["KOSPI"], errors="coerce").dropna() if "KOSPI" in full_df.columns else pd.Series(dtype=float)
     kd_short_s = pd.to_numeric(full_df["KOSDAQ"], errors="coerce").dropna() if "KOSDAQ" in full_df.columns else pd.Series(dtype=float)
-    fig_short_ma = _build_kospi_kosdaq_ma_chart(
+    _render_kospi_kosdaq_ma_section(
         kospi_daily=kp_short_s,
         kosdaq_daily=kd_short_s,
         start_ts=short_start_ts,
         end_ts=short_end_ts,
+        key_prefix="short_kospi_kosdaq_ma",
     )
-    st.plotly_chart(fig_short_ma, use_container_width=True, key="short_kospi_kosdaq_ma_chart")
 
     if full_df.empty or target_market not in full_df.columns:
         st.warning("지수 시계열 데이터를 가져오지 못했습니다. 네트워크 상태를 확인해주세요.")
