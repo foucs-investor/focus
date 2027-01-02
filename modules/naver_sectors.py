@@ -19,7 +19,7 @@ import streamlit as st
 import yfinance as yf
 
 # 사이드바 라디오 버튼에 표시될 메뉴명
-MENU_NAME = "시장분석(업종별)"
+MENU_NAME = "오늘시장(네이버증권 업종별)"
 KST = ZoneInfo("Asia/Seoul")
 
 HEADERS = {
