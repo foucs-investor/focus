@@ -1,4 +1,5 @@
 # modules/menu_update.py
+import ast
 from datetime import datetime
 import json
 import re
@@ -100,6 +101,47 @@ def _scan_module_files() -> list[str]:
     ]
 
 
+_MENU_NAME_RE = re.compile(r"""^\s*MENU_NAME\s*=\s*["']([^"']+)["']""", re.MULTILINE)
+
+
+def _extract_menu_name_from_module(mod_path: Path) -> str:
+    """모듈 .py 파일에서 MENU_NAME을 AST 또는 정규식으로 추출합니다."""
+    if not mod_path.exists() or not mod_path.is_file():
+        return mod_path.stem
+    try:
+        text = mod_path.read_text(encoding="utf-8-sig")
+    except Exception:
+        return mod_path.stem
+    try:
+        tree = ast.parse(text)
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "MENU_NAME":
+                        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                            return node.value.value.strip()
+    except Exception:
+        pass
+    m = _MENU_NAME_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    return mod_path.stem
+
+
+def _resolve_menu_display_name(kind: str, prog_name: str) -> str:
+    """구분선 또는 프로그램명에 대응하는 메뉴이름을 반환합니다."""
+    s = (prog_name or "").strip()
+    if kind == "구분선" or _is_divider_entry(s):
+        if s.startswith(DIVIDER_PREFIX):
+            label = s[len(DIVIDER_PREFIX) :].strip()
+            return f"[구분선] {label}" if label else "[구분선]"
+        return "[구분선]"
+    if not s:
+        return ""
+    mod_path = MODULES_DIR / (s if s.endswith(".py") else f"{s}.py")
+    return _extract_menu_name_from_module(mod_path)
+
+
 def _load_menu_config(module_files: list[str]) -> pd.DataFrame:
     saved_rows: list[dict] = []
     if CONFIG_PATH.exists():
@@ -157,12 +199,16 @@ def _load_menu_config(module_files: list[str]) -> pd.DataFrame:
             })
 
     if not rows:
-        return pd.DataFrame(columns=["순서", "구분", "프로그램명", "on/off"])
+        return pd.DataFrame(columns=["순서", "구분", "프로그램명", "메뉴이름", "on/off"])
 
     rows.sort(key=lambda r: (r["_sort_key"], r["_seq"]))
     formatted = _format_hierarchical_orders(rows)
     df = pd.DataFrame(formatted)
-    return df[["순서", "구분", "프로그램명", "on/off"]]
+    df["메뉴이름"] = df.apply(
+        lambda r: _resolve_menu_display_name(str(r.get("구분", "")), str(r.get("프로그램명", ""))),
+        axis=1,
+    )
+    return df[["순서", "구분", "프로그램명", "메뉴이름", "on/off"]]
 
 def _build_config_payload(df: pd.DataFrame) -> dict:
     work = df.copy()
@@ -181,11 +227,14 @@ def _build_config_payload(df: pd.DataFrame) -> dict:
             prog_name = _normalize_divider_label(prog_name)
         if not prog_name:
             continue
+        menu_name = str(r.get("메뉴이름") or "").strip() or _resolve_menu_display_name(kind, prog_name)
         items.append({
             "순서": str(r["순서"]),
             "order": str(r["순서"]),
             "type": kind,
             "module": prog_name,
+            "menu_name": menu_name,
+            "메뉴이름": menu_name,
             "enabled": _parse_enabled(r.get("on/off", True)),
         })
     return {
@@ -259,14 +308,17 @@ def render():
                     "순서": it.get("순서", it.get("order", "1")),
                     "구분": it.get("type", "프로그램"),
                     "프로그램명": it.get("module", ""),
+                    "메뉴이름": it.get("메뉴이름") or it.get("menu_name") or _resolve_menu_display_name(it.get("type", "프로그램"), it.get("module", "")),
                     "on/off": bool(it.get("enabled", True)),
                 }
                 for it in current_payload.get("items", [])
             ]
+            div_prog = _normalize_divider_label(div_label)
             new_row = {
                 "순서": str(div_order).strip() or "1",
                 "구분": "구분선",
-                "프로그램명": _normalize_divider_label(div_label),
+                "프로그램명": div_prog,
+                "메뉴이름": _resolve_menu_display_name("구분선", div_prog),
                 "on/off": True,
             }
             for r in rows:
@@ -328,6 +380,12 @@ def render():
                 width="large",
                 help="프로그램 파일명(.py) 또는 구분선(--- / ---:제목)",
             ),
+            "메뉴이름": st.column_config.TextColumn(
+                "메뉴이름",
+                width="medium",
+                disabled=True,
+                help="모듈 파일의 MENU_NAME(또는 구분선 라벨) 자동 표시",
+            ),
             "on/off": st.column_config.CheckboxColumn(
                 "on/off",
                 default=True,
@@ -341,7 +399,12 @@ def render():
     col_save, col_all_on, col_all_off = st.columns([3.4, 3.3, 3.3])
     with col_save:
         if st.button("💾 메뉴 설정 저장", type="primary", use_container_width=True, key="menu_update_save_btn"):
-            _save_menu_config(edited_df)
+            sync_df = edited_df.copy()
+            sync_df["메뉴이름"] = sync_df.apply(
+                lambda r: _resolve_menu_display_name(str(r.get("구분", "")), str(r.get("프로그램명", ""))),
+                axis=1,
+            )
+            _save_menu_config(sync_df)
             st.success("메뉴 순서·구분선·표시 설정이 저장되었습니다. 사이드바에 즉시 반영합니다.")
             st.rerun()
     with col_all_on:
