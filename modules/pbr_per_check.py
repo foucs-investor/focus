@@ -208,16 +208,17 @@ from plotly.subplots import make_subplots
 
 
 def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str, period_label: str) -> go.Figure:
-    """Plotly 기반 PBR/PER 차트 (ROE 제거, 20/50/200일 이동평균선 추가, 한글 깨짐 없음)."""
+    """Plotly 기반 PBR/PER 차트 (보조축에 주가 표기, 20/50/200일 이동평균선 추가, 한글 깨짐 없음)."""
     df_plot = df.sort_index().copy()
     fig = make_subplots(
         rows=1,
         cols=2,
         shared_xaxes=True,
-        horizontal_spacing=0.10,
+        horizontal_spacing=0.12,
+        specs=[[{"secondary_y": True}, {"secondary_y": True}]],
         subplot_titles=(
-            f"PBR 추이 ({company_name})",
-            f"PER 추이 ({company_name})",
+            f"PBR & 주가 추이 ({company_name})",
+            f"PER & 주가 추이 ({company_name})",
         ),
     )
 
@@ -227,10 +228,16 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
         (200, "MA200", "#7f7f7f", "dot"),
     ]
 
+    price_col = None
+    for cand in ("종가", "Close", "close"):
+        if cand in df_plot.columns and df_plot[cand].notna().any():
+            price_col = cand
+            break
+
     pbr_summary = ""
     per_summary = ""
 
-    # 좌측: PBR + 20/50/200 MA
+    # 좌측: PBR + 20/50/200 MA (주축), 주가 (보조축)
     if "PBR" in df_plot.columns and df_plot["PBR"].notna().any():
         pbr_s = df_plot["PBR"].dropna()
         last_pbr = float(pbr_s.iloc[-1])
@@ -253,6 +260,7 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
             ),
             row=1,
             col=1,
+            secondary_y=False,
         )
         for win, label, color, dash in ma_specs:
             ma_series = df_plot["PBR"].rolling(window=win, min_periods=1).mean()
@@ -262,15 +270,16 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
                     y=ma_series,
                     name=f"PBR {label}",
                     mode="lines",
-                    line=dict(color=color, width=1.6, dash=dash),
-                    opacity=0.88,
+                    line=dict(color=color, width=1.5, dash=dash),
+                    opacity=0.85,
                     hovertemplate=f"%{{x|%Y-%m-%d}}<br>PBR {label}: %{{y:.2f}}<extra></extra>",
                 ),
                 row=1,
                 col=1,
+                secondary_y=False,
             )
 
-        fig.add_hline(y=last_pbr, line_dash="dot", line_color="blue", opacity=0.65, row=1, col=1)
+        fig.add_hline(y=last_pbr, line_dash="dot", line_color="blue", opacity=0.65, row=1, col=1, secondary_y=False)
         fig.add_trace(
             go.Scatter(
                 x=[pbr_s.index[-1]],
@@ -283,9 +292,27 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
             ),
             row=1,
             col=1,
+            secondary_y=False,
         )
 
-    # 우측: PER + 20/50/200 MA
+    if price_col is not None:
+        price_series = pd.to_numeric(df_plot[price_col], errors="coerce")
+        fig.add_trace(
+            go.Scatter(
+                x=df_plot.index,
+                y=price_series,
+                name="주가",
+                mode="lines",
+                line=dict(color="#636efa", width=1.8),
+                opacity=0.72,
+                hovertemplate="%{x|%Y-%m-%d}<br>주가: %{y:,.0f}원<extra></extra>",
+            ),
+            row=1,
+            col=1,
+            secondary_y=True,
+        )
+
+    # 우측: PER + 20/50/200 MA (주축), 주가 (보조축)
     if "PER" in df_plot.columns and df_plot["PER"].notna().any():
         per_s = df_plot["PER"].dropna()
         last_per = float(per_s.iloc[-1])
@@ -308,6 +335,7 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
             ),
             row=1,
             col=2,
+            secondary_y=False,
         )
         for win, label, color, dash in ma_specs:
             ma_series = df_plot["PER"].rolling(window=win, min_periods=1).mean()
@@ -317,16 +345,17 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
                     y=ma_series,
                     name=f"PER {label}",
                     mode="lines",
-                    line=dict(color=color, width=1.6, dash=dash),
-                    opacity=0.88,
+                    line=dict(color=color, width=1.5, dash=dash),
+                    opacity=0.85,
                     showlegend=False,
                     hovertemplate=f"%{{x|%Y-%m-%d}}<br>PER {label}: %{{y:.2f}}<extra></extra>",
                 ),
                 row=1,
                 col=2,
+                secondary_y=False,
             )
 
-        fig.add_hline(y=last_per, line_dash="dot", line_color="red", opacity=0.65, row=1, col=2)
+        fig.add_hline(y=last_per, line_dash="dot", line_color="red", opacity=0.65, row=1, col=2, secondary_y=False)
         fig.add_trace(
             go.Scatter(
                 x=[per_s.index[-1]],
@@ -339,9 +368,28 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
             ),
             row=1,
             col=2,
+            secondary_y=False,
         )
 
-    subtitle_parts = [f"{company_name} ({ticker}) ─ 최근 {period_label} PBR·PER 추이 (MA 20/50/200)"]
+    if price_col is not None:
+        price_series = pd.to_numeric(df_plot[price_col], errors="coerce")
+        fig.add_trace(
+            go.Scatter(
+                x=df_plot.index,
+                y=price_series,
+                name="주가",
+                mode="lines",
+                line=dict(color="#636efa", width=1.8),
+                opacity=0.72,
+                showlegend=False,
+                hovertemplate="%{x|%Y-%m-%d}<br>주가: %{y:,.0f}원<extra></extra>",
+            ),
+            row=1,
+            col=2,
+            secondary_y=True,
+        )
+
+    subtitle_parts = [f"{company_name} ({ticker}) ─ 최근 {period_label} PBR·PER & 주가 추이 (MA 20/50/200)"]
     if pbr_summary:
         subtitle_parts.append(f"PBR: {pbr_summary}")
     if per_summary:
@@ -350,13 +398,15 @@ def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str,
     fig.update_layout(
         title=dict(text="<br>".join(subtitle_parts), font=dict(size=14)),
         template="plotly_white",
-        height=490,
+        height=495,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        margin=dict(t=110, b=50, l=55, r=40),
+        margin=dict(t=112, b=50, l=55, r=60),
         hovermode="x unified",
     )
-    fig.update_yaxes(title_text="PBR (배)", row=1, col=1)
-    fig.update_yaxes(title_text="PER (배)", row=1, col=2)
+    fig.update_yaxes(title_text="PBR (배)", row=1, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="주가 (원)", row=1, col=1, secondary_y=True, showgrid=False)
+    fig.update_yaxes(title_text="PER (배)", row=1, col=2, secondary_y=False)
+    fig.update_yaxes(title_text="주가 (원)", row=1, col=2, secondary_y=True, showgrid=False)
     return fig
 
 def _build_html_report(figs: list[tuple[str, str, go.Figure]], summary_df: pd.DataFrame, period_label: str, end_str: str) -> bytes:
