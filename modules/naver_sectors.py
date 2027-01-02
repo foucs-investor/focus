@@ -1264,6 +1264,11 @@ def build_price_and_blog_chart(
     start_date: datetime,
     end_date: datetime,
 ) -> tuple[go.Figure, dict]:
+    global go, make_subplots
+    if 'go' not in globals():
+        import plotly.graph_objects as go
+    if 'make_subplots' not in globals():
+        from plotly.subplots import make_subplots
     price_start_dt = pd.Timestamp(end_date) - timedelta(days=365)
     price_end_dt = pd.Timestamp(end_date)
     all_dates_idx = pd.date_range(
