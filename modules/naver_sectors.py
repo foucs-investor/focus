@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -1289,15 +1290,20 @@ def render() -> None:
 
     if not df_stocks.empty:
         rows_html: list[str] = []
+        link_btn_style = (
+            "display:inline-block;padding:3px 8px;border-radius:6px;font-size:12px;"
+            "font-weight:600;text-decoration:none;border:1px solid #3f3f46;"
+            "background:#27272a;color:#e4e4e7;white-space:nowrap;"
+        )
         for _, r in df_stocks.head(50).iterrows():
             rank = int(r.get("순위", 0) or 0)
-            nm = html.escape(str(r.get("종목명", "")))
+            raw_nm = str(r.get("종목명", "")).strip()
+            nm = html.escape(raw_nm)
+            cd = _normalize_code(r.get("종목코드", ""))
             price_v = r.get("현재가")
             diff_v = r.get("전일대비")
             rate_v = r.get("등락률(%)")
             vol_v = r.get("거래량")
-            amt_v = r.get("거래대금(억원)")
-            mcap_v = r.get("시가총액(억원)")
             price_str = f"{float(price_v):,.0f}" if pd.notna(price_v) else "-"
             if pd.notna(rate_v):
                 rf = float(rate_v)
@@ -1315,25 +1321,41 @@ def render() -> None:
                 diff_color = "#a1a1aa"
                 diff_str = "-"
             vol_str = f"{float(vol_v):,.0f}" if pd.notna(vol_v) else "-"
-            amt_str = _format_krw_eok(amt_v)
-            mcap_str = _format_krw_eok(mcap_v)
+
+            enc_nm = quote(raw_nm, safe="")
+            if cd:
+                tv_url = f"https://kr.tradingview.com/chart/juv6fv8r/?symbol=KRX%3A{cd}"
+                fn_url = f"https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={cd}"
+                tv_cell = f'<a href="{tv_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#60a5fa;">차트</a>'
+                fn_cell = f'<a href="{fn_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#fbbf24;">FnGuide</a>'
+            else:
+                tv_cell = "-"
+                fn_cell = "-"
+            google_url = f"https://www.google.com/search?q={enc_nm}&newwindow=1&tbm=nws&source=lnt&tbs=qdr%3Aw"
+            news_url = f"https://invest.deepsearch.com/search/{enc_nm}/documents/?rdc=news"
+            g_cell = f'<a href="{google_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#34d399;">구글</a>'
+            n_cell = f'<a href="{news_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#c084fc;">뉴스</a>'
+
             rows_html.append(
-                f"<div style=\"display:grid;grid-template-columns:44px 1.8fr 1fr 1.4fr 1fr 1.2fr 1.3fr;align-items:center;padding:10px 0;border-bottom:1px solid #27272a;font-size:15px;color:#f4f4f5;\">"
+                f"<div style=\"display:grid;grid-template-columns:40px 1.6fr 0.9fr 1.35fr 0.95fr 0.72fr 0.8fr 0.72fr 0.72fr;align-items:center;padding:10px 0;border-bottom:1px solid #27272a;font-size:15px;color:#f4f4f5;gap:6px;\">"
                 f"<div style=\"color:#a1a1aa;font-weight:600;\">{rank}</div>"
                 f"<div style=\"font-weight:700;\">{nm}</div>"
                 f"<div style=\"text-align:right;font-variant-numeric:tabular-nums;\">{price_str}</div>"
                 f"<div style=\"text-align:right;color:{diff_color};font-weight:600;font-variant-numeric:tabular-nums;\">{diff_str}</div>"
                 f"<div style=\"text-align:right;color:#d4d4d8;font-variant-numeric:tabular-nums;\">{vol_str}</div>"
-                f"<div style=\"text-align:right;color:#d4d4d8;font-variant-numeric:tabular-nums;\">{amt_str}</div>"
-                f"<div style=\"text-align:right;color:#e4e4e7;font-variant-numeric:tabular-nums;\">{mcap_str}</div>"
+                f"<div style=\"text-align:center;\">{tv_cell}</div>"
+                f"<div style=\"text-align:center;\">{fn_cell}</div>"
+                f"<div style=\"text-align:center;\">{g_cell}</div>"
+                f"<div style=\"text-align:center;\">{n_cell}</div>"
                 f"</div>"
             )
         card_html = (
             "<div style=\"background:#18181b;border:1px solid #27272a;border-radius:12px;padding:12px 18px;margin-bottom:12px;\">"
-            "<div style=\"display:grid;grid-template-columns:44px 1.8fr 1fr 1.4fr 1fr 1.2fr 1.3fr;color:#a1a1aa;font-size:13px;padding-bottom:8px;border-bottom:1px solid #27272a;\">"
+            "<div style=\"display:grid;grid-template-columns:40px 1.6fr 0.9fr 1.35fr 0.95fr 0.72fr 0.8fr 0.72fr 0.72fr;color:#a1a1aa;font-size:13px;padding-bottom:8px;border-bottom:1px solid #27272a;gap:6px;\">"
             "<div>#</div><div>종목명</div><div style=\"text-align:right;\">현재가</div>"
             "<div style=\"text-align:right;\">전일대비</div><div style=\"text-align:right;\">거래량</div>"
-            "<div style=\"text-align:right;\">거래대금</div><div style=\"text-align:right;\">시가총액</div>"
+            "<div style=\"text-align:center;\">트레이딩뷰</div><div style=\"text-align:center;\">fnguide</div>"
+            "<div style=\"text-align:center;\">구글검색</div><div style=\"text-align:center;\">뉴스검색</div>"
             "</div>"
             + "".join(rows_html)
             + "</div>"
@@ -1364,9 +1386,6 @@ def render() -> None:
         st.info(f"`{clicked_sector}` 업종의 소속 기업 주가내역을 불러올 수 없습니다.")
 
     st.markdown("---")
-    st.markdown("### 📋 전체 업종 요약표")
-    st.dataframe(df_summary, use_container_width=True, hide_index=True)
-
     excel_bytes = _build_excel_bytes(mapping_df, df_summary, df_etf_cum)
     st.download_button(
         label="📥 시장분석_업종별_ETF_결과.xlsx 다운로드",
