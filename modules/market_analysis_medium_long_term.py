@@ -1384,13 +1384,13 @@ def build_index_vs_ad_chart_long(
         secondary_y=True,
     )
 
-    bar_colors = ["#ef4444" if v >= 0 else "#3b82f6" for v in df["NET_AD"]]
     fig.add_trace(
-        go.Bar(
+        go.Scatter(
             x=df.index,
             y=df["NET_AD"],
+            mode="lines",
             name="일별 순상승(상승-하락)",
-            marker_color=bar_colors,
+            line=dict(color="#a855f7", width=2.0),
             hovertemplate="날짜: %{x|%Y-%m-%d}<br>순상승: %{y:+,.0f}종목<extra></extra>",
         ),
         row=2,
