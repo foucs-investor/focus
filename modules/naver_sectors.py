@@ -68,37 +68,18 @@ def _to_float(val: Any) -> float | None:
     except ValueError:
         return None
 
-def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
-    if uploaded_file is not None:
-        name = uploaded_file.name.lower()
-        if name.endswith(".csv"):
-            df = pd.read_csv(uploaded_file, dtype=str)
-        else:
-            xls = pd.ExcelFile(uploaded_file)
-            df = pd.read_excel(xls, sheet_name=xls.sheet_names[0], dtype=str)
-        src_label = f"업로드 파일: {uploaded_file.name}"
-    else:
-        for cand in ("전종목_네이버증권_업종별.xlsx", "네이버_업종별_소속종목_정리-v3.xlsx", "네이버_업종별_소속종목_정리.xlsx"):
-            p = Path(cand)
-            if p.exists():
-                try:
-                    xls = pd.ExcelFile(p)
-                    for sh in xls.sheet_names:
-                        tmp = pd.read_excel(xls, sheet_name=sh, dtype=str)
-                        if "네이버증권_업종별" in tmp.columns or tmp.shape[1] >= 6:
-                            df = tmp
-                            src_label = f"기본 샘플({cand})"
-                            break
-                    else:
-                        continue
-                    break
-                except Exception:
-                    continue
-        else:
-            return pd.DataFrame(DEFAULT_MAPPING_ROWS), "내장 샘플 매핑(파일 미업로드)"
+# 프로젝트 내 고정 JSON 매핑 파일 탐색 경로 (루트/assets/data 폴더 지원)
+MAPPING_JSON_CANDIDATES: tuple[Path, ...] = (
+    Path("assets/naver_sector_mapping.json"),
+    Path("data/naver_sector_mapping.json"),
+    Path("naver_sector_mapping.json"),
+    Path(__file__).resolve().parent / "assets" / "naver_sector_mapping.json",
+    Path(__file__).resolve().parent.parent / "assets" / "naver_sector_mapping.json",
+)
 
+def _clean_mapping_df(df: pd.DataFrame, src_label: str) -> tuple[pd.DataFrame, str]:
     if df.empty:
-        return pd.DataFrame(DEFAULT_MAPPING_ROWS), "내장 샘플 매핑(빈 파일)"
+        return pd.DataFrame(DEFAULT_MAPPING_ROWS), f"{src_label} (빈 데이터 → 내장 샘플)"
 
     df = df.dropna(how="all").copy()
     cols = list(df.columns)
@@ -134,6 +115,39 @@ def _load_uploaded_mapping(uploaded_file) -> tuple[pd.DataFrame, str]:
     if out.empty:
         return pd.DataFrame(DEFAULT_MAPPING_ROWS), f"{src_label} (유효 행 없어 내장 샘플 사용)"
     return out, src_label
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _load_local_mapping() -> tuple[pd.DataFrame, str]:
+    """저장된 JSON(assets/naver_sector_mapping.json 등)을 우선 로드하고, 없으면 로컬 엑셀/CSV를 탐색."""
+    for p in MAPPING_JSON_CANDIDATES:
+        if p.exists():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                rows = raw.get("rows", raw) if isinstance(raw, dict) else raw
+                if isinstance(rows, list) and rows:
+                    df = pd.DataFrame(rows)
+                    return _clean_mapping_df(df, f"로컬 JSON: {p}")
+            except Exception:
+                continue
+
+    for cand in (
+        "assets/전종목_네이버증권_업종별.xlsx",
+        "전종목_네이버증권_업종별.xlsx",
+        "네이버_업종별_소속종목_정리-v3.xlsx",
+        "네이버_업종별_소속종목_정리.xlsx",
+    ):
+        p = Path(cand)
+        if p.exists():
+            try:
+                xls = pd.ExcelFile(p)
+                for sh in xls.sheet_names:
+                    tmp = pd.read_excel(xls, sheet_name=sh, dtype=str)
+                    if "네이버증권_업종별" in tmp.columns or tmp.shape[1] >= 6:
+                        return _clean_mapping_df(tmp, f"로컬 엑셀: {cand}")
+            except Exception:
+                continue
+
+    return pd.DataFrame(DEFAULT_MAPPING_ROWS), "내장 샘플 매핑(assets/naver_sector_mapping.json 없음)"
 
 @st.cache_data(ttl=600, show_spinner=False)
 def _fetch_naver_official_sectors() -> dict[str, dict[str, Any]]:
@@ -755,13 +769,11 @@ def render() -> None:
             st.cache_data.clear()
             st.rerun()
 
+    mapping_df, mapping_src = _load_local_mapping()
+
     c1, c2, c3, c4, c5, c6 = st.columns([2.3, 1.0, 1.5, 1.6, 1.5, 1.3])
     with c1:
-        uploaded_file = st.file_uploader(
-            "업종 매핑 엑셀 업로드 (A:종목코드 ~ F:네이버증권_업종별)",
-            type=["xlsx", "xls", "csv"],
-            key="industry_mapping_uploader",
-        )
+        st.caption(f"📁 매핑 데이터 소스: **{mapping_src}** ({len(mapping_df):,}건)")
     with c2:
         months = st.number_input("상세 기간(월)", min_value=1, max_value=36, value=3, step=1, key="industry_months")
     with c3:
@@ -782,8 +794,6 @@ def render() -> None:
         )
     with c6:
         weighting = st.selectbox("ETF 가중방식", ["동일가중(Equal)", "거래대금/가격가중(근사)"], index=0, key="industry_weighting")
-
-    mapping_df, mapping_src = _load_uploaded_mapping(uploaded_file)
 
     end_dt = now.date()
     start_dt = end_dt - timedelta(days=int(months) * 31 + 15)
