@@ -1210,7 +1210,7 @@ def _fetch_json_breadth_long(
 
 
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
-def _fetch_pykrx_breadth_fallback_long(start_str: str, end_str: str, market: str, base_value: int) -> pd.DataFrame:
+def _fetch_pykrx_breadth_fallback_long(start_str: str, end_str: str, market: str, base_value: int, progress_cb=None) -> pd.DataFrame:
     """pykrx 전종목 등락률 기준으로 일별 상승/하락/보합 종목수를 집계합니다."""
     if not HAS_PYKRX:
         return pd.DataFrame()
@@ -1219,8 +1219,11 @@ def _fetch_pykrx_breadth_fallback_long(start_str: str, end_str: str, market: str
         return pd.DataFrame()
 
     rows: list[dict] = []
-    for dt in idx_s.index:
+    total_days = len(idx_s.index)
+    for i, dt in enumerate(idx_s.index, start=1):
         d_str = dt.strftime("%Y%m%d")
+        if callable(progress_cb):
+            progress_cb(i, total_days, d_str)
         try:
             df_day = krx_stock.get_market_ohlcv_by_ticker(d_str, market=market)
             if df_day is None or df_day.empty or "등락률" not in df_day.columns:
@@ -1256,6 +1259,7 @@ def fetch_market_breadth_long(
     market: str,
     base_value: int,
     allow_pykrx_fallback: bool = True,
+    progress_cb=None,
 ) -> tuple[pd.DataFrame, str]:
     """1순위: ./assets/all_stocks.json, 2순위(선택): pykrx 전종목 등락률 집계."""
     json_path = _resolve_all_stocks_json_path_long()
@@ -1269,6 +1273,7 @@ def fetch_market_breadth_long(
             end_dt.strftime("%Y%m%d"),
             market,
             base_value,
+            progress_cb=progress_cb,
         )
         if not df_fb.empty:
             return df_fb, "all_stocks.json 미연결 → pykrx 자동 폴백 조회 완료"
@@ -1501,13 +1506,40 @@ def _render_long_tab():
 
     if run_btn or ("mkt_lt_init" not in st.session_state):
         st.session_state["mkt_lt_init"] = True
-        df_kospi, m_kp = fetch_market_breadth_long(s_dt, e_dt, "KOSPI", base_value, allow_pykrx_fallback=allow_fallback)
-        df_kosdaq, m_kd = fetch_market_breadth_long(s_dt, e_dt, "KOSDAQ", base_value, allow_pykrx_fallback=allow_fallback)
-        status_msgs = [f"KOSPI: {m_kp}", f"KOSDAQ: {m_kd}"]
+        prog_box = st.empty()
+        prog_bar = prog_box.progress(0, text="장기 데이터 조회 준비 중...")
+        log_lines: list[str] = []
 
+        def _make_cb(mkt_label: str, base_pct: float, span_pct: float):
+            def _cb(cur: int, total: int, d_str: str):
+                ratio = (cur / max(total, 1))
+                pct = min(99, int(base_pct + ratio * span_pct))
+                msg = f"[{mkt_label}] {d_str} 집계 중 ({cur}/{total} 거래일)"
+                prog_bar.progress(pct, text=msg)
+            return _cb
+
+        log_lines.append(f"KOSPI 조회 시작 ({start_date} ~ {end_date})")
+        df_kospi, m_kp = fetch_market_breadth_long(
+            s_dt, e_dt, "KOSPI", base_value,
+            allow_pykrx_fallback=allow_fallback,
+            progress_cb=_make_cb("KOSPI", 0.0, 48.0),
+        )
+        log_lines.append(f"KOSPI 완료: {m_kp} (행 수: {len(df_kospi)})")
+        prog_bar.progress(50, text=f"KOSPI 완료 ({len(df_kospi)}일) → KOSDAQ 조회 시작")
+
+        df_kosdaq, m_kd = fetch_market_breadth_long(
+            s_dt, e_dt, "KOSDAQ", base_value,
+            allow_pykrx_fallback=allow_fallback,
+            progress_cb=_make_cb("KOSDAQ", 50.0, 48.0),
+        )
+        log_lines.append(f"KOSDAQ 완료: {m_kd} (행 수: {len(df_kosdaq)})")
+        prog_bar.progress(100, text="장기 데이터 조회 완료!")
+
+        status_msgs = [f"KOSPI: {m_kp}", f"KOSDAQ: {m_kd}"]
         st.session_state["mkt_lt_kp_df"] = df_kospi
         st.session_state["mkt_lt_kd_df"] = df_kosdaq
         st.session_state["mkt_lt_msgs"] = status_msgs
+        st.session_state["mkt_lt_logs"] = log_lines
     else:
         df_kospi = st.session_state.get("mkt_lt_kp_df", pd.DataFrame())
         df_kosdaq = st.session_state.get("mkt_lt_kd_df", pd.DataFrame())
@@ -1515,6 +1547,11 @@ def _render_long_tab():
 
     for msg in status_msgs:
         st.caption(f"• {msg}")
+    saved_logs = st.session_state.get("mkt_lt_logs", [])
+    if saved_logs:
+        with st.expander("🕒 조회 진행상황 로그", expanded=False):
+            for ln in saved_logs:
+                st.code(ln, language="text")
 
     if (df_kospi is None or df_kospi.empty) and (df_kosdaq is None or df_kosdaq.empty):
         st.warning("조회된 데이터가 없습니다. ./assets/all_stocks.json 파일을 확인해 주세요.")
