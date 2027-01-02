@@ -1,8 +1,9 @@
-# modules/16_evening_routine.py
+# modules/04_evening_routine.py
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import hashlib
 from io import BytesIO
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -24,6 +25,7 @@ import yfinance as yf
 
 MENU_NAME = "10분 저녁 루틴"
 KST = ZoneInfo("Asia/Seoul")
+ALL_STOCKS_JSON_PATH = Path("./assets/all_stocks.json")
 
 STAGE_1 = "1단계 (바닥/기초)"
 STAGE_2 = "2단계 (상승 국면)"
@@ -160,33 +162,84 @@ def _infer_sector(name: str, provided_sector: str | None) -> str:
     return "기타 섹터"
 
 
-def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
+def _load_universe_from_json(json_path: Path = ALL_STOCKS_JSON_PATH) -> tuple[pd.DataFrame, dict, str | None]:
+    """
+    ./assets/all_stocks.json 파일을 읽어 종목 DataFrame과 메타데이터를 반환합니다.
+    예상 JSON 구조:
+    {
+        "menu_name": "전종목 엑셀 json 변환",
+        "updated_at": "2027-01-02 11:27:37 (KST)",
+        "source": "전종목_네이버증권_업종별.xlsx",
+        "count": 2349,
+        "rows": [
+            {
+                "종목코드": "000210",
+                "종목명": "DL",
+                "시장구분": "KOSPI",
+                "섹터": "화학",
+                "WI26": "화학",
+                "네이버증권_업종별": "화학"
+            }, ...
+        ]
+    }
+    """
+    if not json_path.exists():
+        return pd.DataFrame(), {}, f"종목 데이터 파일을 찾을 수 없습니다: `{json_path}`"
+
     try:
-        raw_df = pd.read_excel(BytesIO(file_bytes), dtype=str)
+        raw_bytes = json_path.read_bytes()
+        payload = json.loads(raw_bytes.decode("utf-8-sig"))
     except Exception as exc:
-        return pd.DataFrame(), f"엑셀 파일을 읽는 중 오류가 발생했습니다: {exc}"
+        return pd.DataFrame(), {}, f"JSON 파일을 읽는 중 오류가 발생했습니다: {exc}"
 
-    if raw_df is None or raw_df.empty:
-        return pd.DataFrame(), "업로드된 엑셀 파일에 데이터가 없습니다."
+    meta: dict = {}
+    if isinstance(payload, dict):
+        meta = {
+            "menu_name": payload.get("menu_name", ""),
+            "updated_at": payload.get("updated_at", ""),
+            "source": payload.get("source", ""),
+            "count": payload.get("count", 0),
+            "sig": f"{json_path.as_posix()}_{hashlib.md5(raw_bytes).hexdigest()}",
+        }
+        rows = payload.get("rows", [])
+    elif isinstance(payload, list):
+        meta = {
+            "menu_name": "",
+            "updated_at": "",
+            "source": json_path.name,
+            "count": len(payload),
+            "sig": f"{json_path.as_posix()}_{hashlib.md5(raw_bytes).hexdigest()}",
+        }
+        rows = payload
+    else:
+        return pd.DataFrame(), {}, "지원하지 않는 JSON 구조입니다. (`rows` 배열이 필요합니다.)"
 
-    cols_map = {str(c).strip().lower(): c for c in raw_df.columns}
-    code_col = next((cols_map[k] for k in ["종목코드", "코드", "code", "symbol", "ticker", "종목번호"] if k in cols_map), None)
-    name_col = next((cols_map[k] for k in ["종목명", "기업명", "이름", "name", "company", "종목"] if k in cols_map), None)
-    market_col = next((cols_map[k] for k in ["시장구분", "시장", "market", "소속시장", "거래소"] if k in cols_map), None)
-    sector_col = next((cols_map[k] for k in ["섹터", "업종", "테마", "sector", "industry", "대분류"] if k in cols_map), None)
-
-    if code_col is None and name_col is None:
-        return (
-            pd.DataFrame(),
-            "엑셀에 '종목코드' 또는 '종목명' 컬럼이 필요합니다. (권장 컬럼: 종목코드, 종목명, 시장구분, 섹터)",
-        )
+    if not isinstance(rows, list) or not rows:
+        return pd.DataFrame(), meta, "`all_stocks.json`의 `rows` 항목에 데이터가 없습니다."
 
     records: list[dict] = []
     seen_codes: set[str] = set()
 
-    for _, row in raw_df.iterrows():
-        raw_code = str(row[code_col]).strip() if code_col is not None else ""
-        raw_name = str(row[name_col]).strip() if name_col is not None else ""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+
+        raw_code = str(
+            row.get("종목코드")
+            or row.get("코드")
+            or row.get("code")
+            or row.get("symbol")
+            or row.get("ticker")
+            or ""
+        ).strip()
+        raw_name = str(
+            row.get("종목명")
+            or row.get("기업명")
+            or row.get("name")
+            or row.get("company")
+            or ""
+        ).strip()
+
         if raw_code.lower() in {"", "nan", "none"} and raw_name.lower() in {"", "nan", "none"}:
             continue
 
@@ -203,9 +256,17 @@ def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
         seen_codes.add(code)
 
         name = raw_name if raw_name and raw_name.lower() not in {"nan", "none"} else code
-        raw_mkt = str(row[market_col]).strip() if market_col is not None else "KOSPI"
+        raw_mkt = str(row.get("시장구분") or row.get("시장") or row.get("market") or "KOSPI").strip()
         market = _normalize_market_label(raw_mkt)
-        raw_sec = str(row[sector_col]).strip() if sector_col is not None else ""
+
+        raw_sec = str(
+            row.get("섹터")
+            or row.get("WI26")
+            or row.get("네이버증권_업종별")
+            or row.get("업종")
+            or row.get("sector")
+            or ""
+        ).strip()
         sector = _infer_sector(name, raw_sec)
 
         records.append({
@@ -216,9 +277,9 @@ def _parse_uploaded_excel(file_bytes: bytes) -> tuple[pd.DataFrame, str | None]:
         })
 
     if not records:
-        return pd.DataFrame(), "유효한 6자리 종목코드 행을 찾지 못했습니다. '종목코드' 컬럼 형식을 확인해 주세요."
+        return pd.DataFrame(), meta, "JSON에서 유효한 6자리 종목코드 행을 찾지 못했습니다."
 
-    return pd.DataFrame(records), None
+    return pd.DataFrame(records), meta, None
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -2114,9 +2175,9 @@ def render():
 
     col_head, col_refresh = st.columns([8, 2])
     with col_head:
-        st.markdown("## 🌙 엑셀 기반 10분 저녁 루틴 점검 (보유종목 제외)")
+        st.markdown("## 🌙 10분 저녁 루틴 점검 (all_stocks.json 기반)")
         st.caption(
-            f"업로드한 전체 상장종목 일괄 점검: 시장 → 섹터 → 관심 종목 → 오늘의 주요 변화 요약 | 조회 시각: {run_timestamp}"
+            f"`./assets/all_stocks.json` 전 종목 일괄 점검: 시장 → 섹터 → 관심 종목 → 오늘의 주요 변화 요약 | 조회 시각: {run_timestamp}"
         )
     with col_refresh:
         if st.button("🔄 캐시 새로고침", use_container_width=True, key="refresh_evening_routine"):
@@ -2126,37 +2187,24 @@ def render():
             st.session_state.pop("routine_tab4_generated_bundle", None)
             st.rerun()
 
-    uploaded_file = st.file_uploader(
-        "전체 상장기업 엑셀 파일 업로드 (.xlsx / .xls) — 필수: 종목코드 또는 종목명 | 선택: 시장구분, 섹터",
-        type=["xlsx", "xls"],
-        key="evening_routine_excel_uploader",
-    )
-
-    if uploaded_file is None:
-        st.session_state.pop("routine_batch_cache", None)
-        st.session_state.pop("routine_tab3_generated_bundle", None)
-        st.session_state.pop("routine_tab4_generated_bundle", None)
+    universe_df, json_meta, load_err = _load_universe_from_json(ALL_STOCKS_JSON_PATH)
+    if load_err:
+        st.error(load_err)
         st.info(
-            "상장기업 목록 엑셀 파일을 업로드하면 **업로드된 전체 종목**을 대상으로 "
-            "**1. 시장 확인 → 2. 섹터 확인 → 3. 관심 종목 추리기 → 4. 장 마감 요약** 순서로 점검합니다. "
-            "(엑셀 컬럼 예시: `종목코드`, `종목명`, `시장구분`, `섹터`)"
+            "`./assets/all_stocks.json` 파일이 존재하고, `rows` 배열 내에 "
+            "`종목코드`, `종목명`, `시장구분`, `섹터` 등의 필드가 포함되어 있는지 확인해 주세요."
         )
         return
 
-    file_bytes = uploaded_file.getvalue()
-    file_sig = f"{uploaded_file.name}_{hashlib.md5(file_bytes).hexdigest()}"
+    file_sig = json_meta.get("sig", "")
+    updated_at_txt = json_meta.get("updated_at") or "-"
+    source_txt = json_meta.get("source") or ALL_STOCKS_JSON_PATH.name
 
     cached_bundle = st.session_state.get("routine_batch_cache")
     if isinstance(cached_bundle, dict) and cached_bundle.get("sig") == file_sig:
-        universe_df = cached_bundle["universe_df"]
         analyzed_items = cached_bundle["analyzed_items"]
         failed_codes = cached_bundle["failed_codes"]
     else:
-        universe_df, parse_err = _parse_uploaded_excel(file_bytes)
-        if parse_err:
-            st.error(parse_err)
-            return
-
         analyzed_items, failed_codes = _run_batch_analysis(universe_df)
         st.session_state["routine_batch_cache"] = {
             "sig": file_sig,
@@ -2168,7 +2216,10 @@ def render():
         st.session_state.pop("routine_tab4_generated_bundle", None)
 
     total_n = len(universe_df)
-    st.caption(f"업로드 종목: **{total_n:,}개** | 분석 완료: **{len(analyzed_items):,}개**")
+    st.caption(
+        f"데이터 소스: `{ALL_STOCKS_JSON_PATH.as_posix()}` (원본: {source_txt} / 갱신: {updated_at_txt}) | "
+        f"대상 종목: **{total_n:,}개** | 분석 완료: **{len(analyzed_items):,}개**"
+    )
 
     if failed_codes:
         st.warning(
