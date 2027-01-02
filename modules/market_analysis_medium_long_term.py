@@ -476,37 +476,62 @@ def _get_gdp_series(
 # 2. KOSPI 시가총액 월별 시계열 수집 (단위: 조원)
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
-def _fetch_kospi_index_monthly(start_str: str, end_str: str) -> tuple[pd.Series, list[str]]:
+def _fetch_index_daily(symbol_fdr: str, symbol_yf: str, krx_code: str, start_str: str, end_str: str) -> tuple[pd.Series, list[str]]:
     logs: list[str] = []
     try:
         import FinanceDataReader as fdr
 
-        df = fdr.DataReader("KS11", start_str, end_str)
+        df = fdr.DataReader(symbol_fdr, start_str, end_str)
         if isinstance(df, pd.DataFrame) and not df.empty and "Close" in df.columns:
-            df.index = pd.to_datetime(df.index)
+            df.index = pd.to_datetime(df.index).tz_localize(None)
             s = pd.to_numeric(df["Close"], errors="coerce").dropna()
-            s_m = s.resample("ME").last().dropna()
-            if len(s_m) >= 2:
-                return s_m, [f"[FDR KS11] {len(s_m)}개월 조회 성공"]
-        logs.append("[FDR KS11] 데이터 비어 있음")
+            s = s[~s.index.duplicated(keep="last")].sort_index()
+            if len(s) >= 2:
+                return s, [f"[FDR {symbol_fdr}] {len(s)}일 조회 성공"]
+        logs.append(f"[FDR {symbol_fdr}] 데이터 비어 있음")
     except Exception as e:
-        logs.append(f"[FDR KS11] 예외: {e}")
+        logs.append(f"[FDR {symbol_fdr}] 예외: {e}")
 
     try:
-        yf_df = yf.download("^KS11", start=start_str, end=end_str, auto_adjust=True, progress=False)
+        yf_df = yf.download(symbol_yf, start=start_str, end=end_str, auto_adjust=True, progress=False)
         if isinstance(yf_df, pd.DataFrame) and not yf_df.empty:
             if isinstance(yf_df.columns, pd.MultiIndex):
                 yf_df.columns = yf_df.columns.get_level_values(0)
-            yf_df.index = pd.to_datetime(yf_df.index)
+            yf_df.index = pd.to_datetime(yf_df.index).tz_localize(None)
             s = pd.to_numeric(yf_df["Close"], errors="coerce").dropna()
-            s_m = s.resample("ME").last().dropna()
-            if len(s_m) >= 2:
-                return s_m, [f"[yfinance ^KS11] {len(s_m)}개월 조회 성공"]
-        logs.append("[yfinance ^KS11] 데이터 비어 있음")
+            s = s[~s.index.duplicated(keep="last")].sort_index()
+            if len(s) >= 2:
+                return s, [f"[yfinance {symbol_yf}] {len(s)}일 조회 성공"]
+        logs.append(f"[yfinance {symbol_yf}] 데이터 비어 있음")
     except Exception as e:
-        logs.append(f"[yfinance ^KS11] 예외: {e}")
+        logs.append(f"[yfinance {symbol_yf}] 예외: {e}")
+
+    if HAS_PYKRX:
+        try:
+            s_dt = datetime.strptime(start_str, "%Y-%m-%d").strftime("%Y%m%d")
+            e_dt = datetime.strptime(end_str, "%Y-%m-%d").strftime("%Y%m%d")
+            df_krx = krx_stock.get_index_ohlcv(s_dt, e_dt, krx_code)
+            if df_krx is not None and not df_krx.empty and "종가" in df_krx.columns:
+                s = pd.to_numeric(df_krx["종가"], errors="coerce").dropna()
+                s.index = pd.to_datetime(s.index).tz_localize(None)
+                s = s[~s.index.duplicated(keep="last")].sort_index()
+                if len(s) >= 2:
+                    return s, [f"[pykrx {krx_code}] {len(s)}일 조회 성공"]
+        except Exception as e:
+            logs.append(f"[pykrx {krx_code}] 예외: {e}")
 
     return pd.Series(dtype=float), logs
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _fetch_kospi_index_monthly(start_str: str, end_str: str) -> tuple[pd.Series, list[str]]:
+    s_daily, logs = _fetch_index_daily("KS11", "^KS11", "1001", start_str, end_str)
+    if s_daily.empty:
+        return pd.Series(dtype=float), logs
+    s_m = s_daily.resample("ME").last().dropna()
+    if len(s_m) >= 2:
+        return s_m, logs + [f"월별 리샘플 {len(s_m)}개월"]
+    return pd.Series(dtype=float), logs + ["월별 리샘플 데이터 부족"]
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -703,6 +728,118 @@ def _build_mcap_m2_gdp_chart(
     return fig
 
 
+def _build_kospi_kosdaq_ma_chart(
+    kospi_daily: pd.Series,
+    kosdaq_daily: pd.Series,
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+) -> go.Figure:
+    """중기 탭 상단: 좌측 KOSPI 지수(+20/50/200일선), 우측 KOSDAQ 지수(+20/50/200일선)"""
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+
+    def _add_index_and_mas(
+        s: pd.Series,
+        label: str,
+        line_color: str,
+        secondary: bool,
+        ma_styles: dict[int, tuple[str, str]],
+    ):
+        if s is None or s.empty:
+            return
+        s_sorted = s.sort_index()
+        ma_map = {w: s_sorted.rolling(w, min_periods=max(5, w // 2)).mean() for w in (20, 50, 200)}
+        s_view = s_sorted.loc[(s_sorted.index >= start_ts) & (s_sorted.index <= end_ts)]
+        if s_view.empty:
+            s_view = s_sorted
+
+        fig.add_trace(
+            go.Scatter(
+                x=s_view.index,
+                y=s_view.values,
+                mode="lines",
+                name=f"{label} 지수 ({'좌측' if not secondary else '우측'})",
+                line=dict(color=line_color, width=2.5),
+                hovertemplate=f"%{{x|%Y-%m-%d}}<br>{label}: <b>%{{y:,.2f}}</b><extra></extra>",
+            ),
+            secondary_y=secondary,
+        )
+        for w, (c_hex, dash_style) in ma_styles.items():
+            m_view = ma_map[w].reindex(s_view.index)
+            fig.add_trace(
+                go.Scatter(
+                    x=m_view.index,
+                    y=m_view.values,
+                    mode="lines",
+                    name=f"{label} {w}일선",
+                    line=dict(color=c_hex, width=1.4, dash=dash_style),
+                    hovertemplate=f"%{{x|%Y-%m-%d}}<br>{label} {w}일선: %{{y:,.2f}}<extra></extra>",
+                ),
+                secondary_y=secondary,
+            )
+
+    _add_index_and_mas(
+        kospi_daily,
+        "KOSPI",
+        "#38bdf8",
+        False,
+        {
+            20: ("#facc15", "solid"),
+            50: ("#fb923c", "dash"),
+            200: ("#a78bfa", "dot"),
+        },
+    )
+    _add_index_and_mas(
+        kosdaq_daily,
+        "KOSDAQ",
+        "#34d399",
+        True,
+        {
+            20: ("#fde047", "dash"),
+            50: ("#f472b6", "dashdot"),
+            200: ("#2dd4bf", "dot"),
+        },
+    )
+
+    fig.update_layout(
+        title=dict(
+            text="<b>KOSPI(좌측) · KOSDAQ(우측) 지수 및 이동평균선 (20일 · 50일 · 200일)</b>",
+            font=dict(size=15, color="#f8fafc"),
+            x=0.02,
+            y=0.97,
+        ),
+        paper_bgcolor="#0f172a",
+        plot_bgcolor="#0f172a",
+        height=430,
+        margin=dict(l=60, r=60, t=72, b=36),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="right",
+            x=1.0,
+            font=dict(size=10.5, color="#e2e8f0"),
+        ),
+        hovermode="x unified",
+    )
+    fig.update_yaxes(
+        title_text="KOSPI 지수 (좌측)",
+        gridcolor="#1e293b",
+        tickfont=dict(color="#7dd3fc", size=10.5),
+        secondary_y=False,
+    )
+    fig.update_yaxes(
+        title_text="KOSDAQ 지수 (우측)",
+        showgrid=False,
+        tickfont=dict(color="#6ee7b7", size=10.5),
+        secondary_y=True,
+    )
+    fig.update_xaxes(
+        gridcolor="#1e293b",
+        tickfont=dict(color="#cbd5e1", size=10.5),
+    )
+    return fig
+
+
 # ==============================================================================
 # 4. 메인 렌더링
 # ==============================================================================
@@ -876,6 +1013,19 @@ def _render_medium_tab():
         f"데이터 출처: **{mcap_src}**  |  **{m2_src}**  |  **{gdp_src}**  |  "
         f"표본 수: **{len(combined)}개월** ({combined.index.min().strftime('%Y-%m')} ~ {latest_dt_str})"
     )
+
+    ma_start_str = (start_ts - pd.DateOffset(days=365)).strftime("%Y-%m-%d")
+    ma_end_str = (end_ts + timedelta(days=7)).strftime("%Y-%m-%d")
+    kospi_daily, kp_ma_logs = _fetch_index_daily("KS11", "^KS11", "1001", ma_start_str, ma_end_str)
+    kosdaq_daily, kd_ma_logs = _fetch_index_daily("KQ11", "^KQ11", "2001", ma_start_str, ma_end_str)
+
+    fig_idx_ma = _build_kospi_kosdaq_ma_chart(
+        kospi_daily=kospi_daily,
+        kosdaq_daily=kosdaq_daily,
+        start_ts=start_ts,
+        end_ts=end_ts,
+    )
+    st.plotly_chart(fig_idx_ma, use_container_width=True, key="mma_kospi_kosdaq_ma_chart")
 
     fig = _build_mcap_m2_gdp_chart(
         df=combined,
