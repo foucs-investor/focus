@@ -1,5 +1,5 @@
 {
-  "updated_at": "2027-01-02 15:26:49",
+  "updated_at": "2027-01-02 16:01:45",
   "items": [
     {
       "순서": "1-0",
@@ -230,6 +230,15 @@
       "순서": "3-3",
       "order": "3-3",
       "type": "프로그램",
+      "module": "pbr_per_check.py",
+      "menu_name": "PBR_PER확인",
+      "메뉴이름": "PBR_PER확인",
+      "enabled": true
+    },
+    {
+      "순서": "3-4",
+      "order": "3-4",
+      "type": "프로그램",
       "module": "99_company_features.py",
       "menu_name": "기업별 특징",
       "메뉴이름": "기업별 특징",
@@ -326,7 +335,7 @@
       "enabled": true
     }
   ],
-  "count": 36,
+  "count": 37,
   "menus": [
     {
       "순서": "1-0",
@@ -505,6 +514,13 @@
     },
     {
       "순서": "3-3",
+      "구분": "프로그램",
+      "프로그램명": "pbr_per_check.py",
+      "메뉴이름": "PBR_PER확인",
+      "on/off": true
+    },
+    {
+      "순서": "3-4",
       "구분": "프로그램",
       "프로그램명": "99_company_features.py",
       "메뉴이름": "기업별 특징",
