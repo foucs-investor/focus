@@ -32,14 +32,53 @@ except Exception:
 MENU_NAME = "PBR_PER확인"
 KST = ZoneInfo("Asia/Seoul")
 
-# 한글 폰트 설정 (Windows / Linux / Streamlit Cloud 대응)
-for _font in ("NanumGothic", "Malgun Gothic", "AppleGothic", "DejaVu Sans"):
-    try:
-        plt.rcParams["font.family"] = _font
-        break
-    except Exception:
-        continue
-plt.rcParams["axes.unicode_minus"] = False
+import matplotlib.font_manager as fm
+
+
+def _configure_korean_font() -> str:
+    """시스템에 설치된 한글 폰트를 찾아 Matplotlib에 등록·적용합니다."""
+    candidate_paths = [
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "C:/Windows/Fonts/malgun.ttf",
+        "C:/Windows/Fonts/NanumGothic.ttf",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    ]
+    for p in candidate_paths:
+        try:
+            import os
+            if os.path.exists(p):
+                fm.fontManager.addfont(p)
+                prop = fm.FontProperties(fname=p)
+                name = prop.get_name()
+                plt.rcParams["font.family"] = name
+                plt.rcParams["font.sans-serif"] = [name, "DejaVu Sans"]
+                plt.rcParams["axes.unicode_minus"] = False
+                return name
+        except Exception:
+            continue
+
+    installed = {f.name: f.fname for f in fm.fontManager.ttflist}
+    for kw in ("NanumGothic", "Malgun Gothic", "AppleGothic", "Noto Sans CJK", "Noto Sans KR", "UnDotum", "Batang"):
+        for fname, fpath in installed.items():
+            if kw.lower() in fname.lower():
+                try:
+                    fm.fontManager.addfont(fpath)
+                except Exception:
+                    pass
+                plt.rcParams["font.family"] = fname
+                plt.rcParams["font.sans-serif"] = [fname, "DejaVu Sans"]
+                plt.rcParams["axes.unicode_minus"] = False
+                return fname
+
+    plt.rcParams["axes.unicode_minus"] = False
+    return "DejaVu Sans"
+
+
+_ACTIVE_KR_FONT = _configure_korean_font()
+
 
 PERIOD_OPTIONS_YEARS: dict[str, int] = {
     "6개월": 0,
@@ -166,6 +205,8 @@ def fetch_fundamental_data(ticker: str, start_str: str, end_str: str) -> pd.Data
 
 def build_metrics_chart(df: pd.DataFrame, ticker: str, company_name: str, period_label: str) -> io.BytesIO:
     """원본 PBR_PER.PY 스타일을 유지한 PBR/PER/ROE 차트 PNG 버퍼를 생성합니다."""
+    _configure_korean_font()
+    kr_prop = fm.FontProperties(family=plt.rcParams.get("font.family", "DejaVu Sans"))
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.56, 5.6), sharex=True)
 
     legend_pbr = "PBR\n"
@@ -227,10 +268,12 @@ def build_metrics_chart(df: pd.DataFrame, ticker: str, company_name: str, period
     ax1.text(
         0.02, 0.98, legend_pbr, transform=ax1.transAxes, fontsize=10, va="top",
         bbox=dict(boxstyle="round,pad=0.55", facecolor="white", alpha=0.95, edgecolor="#2ca02c"),
+        fontproperties=kr_prop,
     )
     ax2.text(
         0.02, 0.98, legend_per, transform=ax2.transAxes, fontsize=10, va="top",
         bbox=dict(boxstyle="round,pad=0.55", facecolor="white", alpha=0.95, edgecolor="#d62728"),
+        fontproperties=kr_prop,
     )
 
     if last_pbr is not None:
@@ -239,6 +282,7 @@ def build_metrics_chart(df: pd.DataFrame, ticker: str, company_name: str, period
             transform=ax1.transAxes, fontsize=15, fontweight="bold",
             color="#2ca02c", ha="right", va="top",
             bbox=dict(boxstyle="round,pad=0.7", facecolor="white", alpha=0.92, edgecolor="#2ca02c", linewidth=2),
+        fontproperties=kr_prop,
         )
     if last_per is not None:
         ax2.text(
@@ -246,9 +290,10 @@ def build_metrics_chart(df: pd.DataFrame, ticker: str, company_name: str, period
             transform=ax2.transAxes, fontsize=15, fontweight="bold",
             color="#d62728", ha="right", va="top",
             bbox=dict(boxstyle="round,pad=0.7", facecolor="white", alpha=0.92, edgecolor="#d62728", linewidth=2),
+        fontproperties=kr_prop,
         )
 
-    plt.suptitle(f"{company_name} ({ticker})  ─  최근 {period_label} PER·PBR·ROE 추이", fontsize=15, fontweight="bold", y=0.98)
+    plt.suptitle(f"{company_name} ({ticker})  ─  최근 {period_label} PER·PBR·ROE 추이", fontsize=15, fontweight="bold", y=0.98, fontproperties=kr_prop)
     plt.tight_layout(rect=[0, 0, 1, 0.93])
 
     buf = io.BytesIO()
