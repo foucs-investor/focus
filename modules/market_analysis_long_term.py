@@ -29,6 +29,7 @@ except Exception:
 MENU_NAME = "시장분석(장기)"
 KST = ZoneInfo("Asia/Seoul")
 BASE_AD_VALUE = 1000
+ALL_STOCKS_JSON_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "all_stocks.json")
 
 KIWOOM_ENDPOINTS = {
     "real": "https://api.kiwoom.com",
@@ -340,6 +341,146 @@ def _fetch_pykrx_breadth_fallback(start_str: str, end_str: str, market: str, bas
     return _normalize_breadth_df(raw, market, s_dt, e_dt, base_value)
 
 
+
+def _resolve_all_stocks_json_path() -> str:
+    """./assets/all_stocks.json 경로를 탐색합니다."""
+    candidates = [
+        ALL_STOCKS_JSON_PATH,
+        os.path.join(os.getcwd(), "assets", "all_stocks.json"),
+        "assets/all_stocks.json",
+    ]
+    for p in candidates:
+        if p and os.path.exists(p):
+            return p
+    return candidates[0]
+
+
+@st.cache_data(ttl=3600 * 6, show_spinner=False)
+def _load_all_stocks_json(json_path: str) -> list[dict]:
+    """assets/all_stocks.json 파일을 읽어 종목/일별 레코드 리스트로 반환합니다."""
+    if not json_path or not os.path.exists(json_path):
+        return []
+    try:
+        with open(json_path, "r", encoding="utf-8-sig") as f:
+            payload = json.load(f)
+    except Exception:
+        return []
+
+    if isinstance(payload, list):
+        return [r for r in payload if isinstance(r, dict)]
+    if isinstance(payload, dict):
+        for key in ("stocks", "items", "data", "rows", "records", "list"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return [r for r in val if isinstance(r, dict)]
+        # 날짜별 딕셔너리 형태 {"2026-10-01": [...]} 지원
+        flattened: list[dict] = []
+        for k, v in payload.items():
+            if isinstance(v, list):
+                for item in v:
+                    if isinstance(item, dict):
+                        row = dict(item)
+                        row.setdefault("date", k)
+                        flattened.append(row)
+        return flattened
+    return []
+
+
+def _infer_market_from_row(row: dict) -> str:
+    raw = str(
+        row.get("market")
+        or row.get("mrkt")
+        or row.get("시장")
+        or row.get("시장구분")
+        or row.get("exchange")
+        or ""
+    ).upper()
+    if "KQ" in raw or "KOSDAQ" in raw or "코스닥" in raw or raw == "101":
+        return "KOSDAQ"
+    if "KS" in raw or "KOSPI" in raw or "코스피" in raw or raw == "001" or "STK" in raw:
+        return "KOSPI"
+    return ""
+
+
+def _fetch_json_breadth_fallback(
+    start_dt: datetime,
+    end_dt: datetime,
+    market: str,
+    base_value: int,
+    json_path: str,
+) -> pd.DataFrame:
+    """
+    ./assets/all_stocks.json에서 시장별(KOSPI/KOSDAQ) 상승/하락/보합 종목수를 집계해
+    누적 AD 추이 DataFrame을 생성합니다.
+    """
+    records = _load_all_stocks_json(json_path)
+    if not records:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(records)
+    if df.empty:
+        return pd.DataFrame()
+
+    # 케이스 A: 이미 일별 집계(Date + ADV + DEC) 형태인 경우
+    norm_direct = _normalize_breadth_df(df, market, start_dt, end_dt, base_value)
+    if not norm_direct.empty:
+        return norm_direct
+
+    # 케이스 B: 종목별/일별 레코드 형태인 경우
+    col_map: dict[str, str] = {}
+    for c in df.columns:
+        cn = str(c).strip().replace(" ", "").lower()
+        if any(k in cn for k in ["date", "dt", "날짜", "일자", "bas_dt", "stnd_date"]):
+            col_map.setdefault("date", c)
+        elif any(k in cn for k in ["market", "mrkt", "시장", "시장구분", "exchange"]):
+            col_map.setdefault("market", c)
+        elif any(k in cn for k in ["chg_rate", "change_rate", "등락률", "fluctuation", "prdy_ctrt", "pct_change"]):
+            col_map.setdefault("chg", c)
+        elif any(k in cn for k in ["change", "diff", "전일대비", "대비", "prdy_vrss"]):
+            col_map.setdefault("diff", c)
+        elif any(k in cn for k in ["close", "종가", "cur_prc", "현재가"]):
+            col_map.setdefault("close", c)
+
+    if "date" not in col_map:
+        return pd.DataFrame()
+
+    work = df.copy()
+    if "market" in col_map:
+        inferred = work.apply(lambda r: _infer_market_from_row({col_map["market"]: r[col_map["market"]]}), axis=1)
+        work = work[inferred == market.upper()].copy()
+    if work.empty:
+        return pd.DataFrame()
+
+    work["_dt"] = pd.to_datetime(
+        work[col_map["date"]].astype(str).str.replace(".", "-", regex=False).str.replace("/", "-", regex=False),
+        errors="coerce",
+    )
+    work = work.dropna(subset=["_dt"])
+    work = work[(work["_dt"] >= pd.Timestamp(start_dt)) & (work["_dt"] <= pd.Timestamp(end_dt))]
+    if work.empty:
+        return pd.DataFrame()
+
+    if "chg" in col_map:
+        metric = pd.to_numeric(work[col_map["chg"]].astype(str).str.replace(",", "", regex=False).str.replace("%", "", regex=False), errors="coerce")
+    elif "diff" in col_map:
+        metric = pd.to_numeric(work[col_map["diff"]].astype(str).str.replace(",", "", regex=False), errors="coerce")
+    else:
+        return pd.DataFrame()
+
+    work["_metric"] = metric
+    work = work.dropna(subset=["_metric"])
+    if work.empty:
+        return pd.DataFrame()
+
+    grouped = work.groupby("_dt")["_metric"].agg(
+        ADV=lambda s: int((s > 0).sum()),
+        DEC=lambda s: int((s < 0).sum()),
+        UNCH=lambda s: int((s == 0).sum()),
+    ).reset_index().rename(columns={"_dt": "Date"})
+
+    return _normalize_breadth_df(grouped, market, start_dt, end_dt, base_value)
+
+
 def fetch_market_breadth_kiwoom_sdk(
     start_dt: datetime,
     end_dt: datetime,
@@ -376,6 +517,11 @@ def fetch_market_breadth_kiwoom_sdk(
         env_hint = "APP_KEY_MOCK / APP_SECRET_MOCK" if mode == "demo" else "APP_KEY / APP_SECRET"
         kw_err = f"{env_hint} 미설정"
 
+    json_path = _resolve_all_stocks_json_path()
+    df_json = _fetch_json_breadth_fallback(start_dt, end_dt, market, base_value, json_path)
+    if not df_json.empty:
+        return df_json, f"키움 미연결({kw_err}) → all_stocks.json 활용 조회 완료"
+
     if allow_pykrx_fallback:
         df_fb = _fetch_pykrx_breadth_fallback(
             start_dt.strftime("%Y%m%d"),
@@ -384,7 +530,7 @@ def fetch_market_breadth_kiwoom_sdk(
             base_value,
         )
         if not df_fb.empty:
-            return df_fb, f"키움 미연결({kw_err}) → pykrx 자동 폴백 조회 완료"
+            return df_fb, f"키움/JSON 미연결({kw_err}) → pykrx 자동 폴백 조회 완료"
 
     return pd.DataFrame(), kw_err
 
@@ -570,7 +716,7 @@ def render():
     st.title(f"📈 {MENU_NAME} : Kiwoom REST API KOSPI · KOSDAQ 지수 vs 누적 순상승(AD)")
     st.caption(
         "공식 **Kiwoom-Securities/Kiwoom-REST-API** 인증/호출 규격(`real`/`demo`, `/oauth2/token`, `/api/dostk/sect`)을 우선 사용하며, "
-        "키 미설정 시 **pykrx 자동 폴백** 및 **CSV/엑셀 업로드**를 지원합니다. 기본 기간은 **최근 3개월**, 기준값은 **1,000**입니다."
+        "키 미설정 시 **`./assets/all_stocks.json`** 및 **pykrx 자동 폴백**을 지원합니다. 기본 기간은 **최근 3개월**, 기준값은 **1,000**입니다."
     )
 
     now_kst = datetime.now(KST).replace(tzinfo=None)
@@ -607,11 +753,12 @@ def render():
             key="kw_sdk_pykrx_fallback",
         )
 
-        u1, u2 = st.columns([1, 1])
-        with u1:
-            kospi_file = st.file_uploader("KOSPI 등락 파일 업로드 (선택, .csv/.xlsx)", type=["csv", "xlsx"], key="kw_sdk_kp_up")
-        with u2:
-            kosdaq_file = st.file_uploader("KOSDAQ 등락 파일 업로드 (선택, .csv/.xlsx)", type=["csv", "xlsx"], key="kw_sdk_kd_up")
+        json_path_disp = _resolve_all_stocks_json_path()
+        json_exists = os.path.exists(json_path_disp)
+        st.caption(
+            f"데이터 소스 파일: `{json_path_disp}` "
+            f"({'연결됨' if json_exists else '파일 없음 — pykrx/키움 폴백 사용'})"
+        )
 
     if start_date >= end_date:
         st.warning("시작일은 종료일보다 이전이어야 합니다.")
@@ -624,45 +771,30 @@ def render():
     s_dt = datetime.combine(start_date, datetime.min.time())
     e_dt = datetime.combine(end_date, datetime.min.time())
 
-    if kospi_file is not None:
-        raw_kp = pd.read_csv(kospi_file) if kospi_file.name.lower().endswith(".csv") else pd.read_excel(kospi_file)
-        df_kospi = _normalize_breadth_df(raw_kp, "KOSPI", s_dt, e_dt, base_value)
-        status_msgs.append("KOSPI: 업로드 파일 반영 완료")
-
-    if kosdaq_file is not None:
-        raw_kd = pd.read_csv(kosdaq_file) if kosdaq_file.name.lower().endswith(".csv") else pd.read_excel(kosdaq_file)
-        df_kosdaq = _normalize_breadth_df(raw_kd, "KOSDAQ", s_dt, e_dt, base_value)
-        status_msgs.append("KOSDAQ: 업로드 파일 반영 완료")
-
-    if run_btn or ("kw_sdk_init" not in st.session_state and kospi_file is None and kosdaq_file is None):
+    if run_btn or ("kw_sdk_init" not in st.session_state):
         st.session_state["kw_sdk_init"] = True
-        if df_kospi.empty:
-            df_kospi, m_kp = fetch_market_breadth_kiwoom_sdk(
-                s_dt, e_dt, "KOSPI", base_value, mode=mode, allow_pykrx_fallback=allow_fallback
-            )
-            status_msgs.append(f"KOSPI: {m_kp}")
-        if df_kosdaq.empty:
-            df_kosdaq, m_kd = fetch_market_breadth_kiwoom_sdk(
-                s_dt, e_dt, "KOSDAQ", base_value, mode=mode, allow_pykrx_fallback=allow_fallback
-            )
-            status_msgs.append(f"KOSDAQ: {m_kd}")
+        df_kospi, m_kp = fetch_market_breadth_kiwoom_sdk(
+            s_dt, e_dt, "KOSPI", base_value, mode=mode, allow_pykrx_fallback=allow_fallback
+        )
+        status_msgs.append(f"KOSPI: {m_kp}")
+        df_kosdaq, m_kd = fetch_market_breadth_kiwoom_sdk(
+            s_dt, e_dt, "KOSDAQ", base_value, mode=mode, allow_pykrx_fallback=allow_fallback
+        )
+        status_msgs.append(f"KOSDAQ: {m_kd}")
 
         st.session_state["kw_sdk_kp_df"] = df_kospi
         st.session_state["kw_sdk_kd_df"] = df_kosdaq
         st.session_state["kw_sdk_msgs"] = status_msgs
     else:
-        if df_kospi.empty:
-            df_kospi = st.session_state.get("kw_sdk_kp_df", pd.DataFrame())
-        if df_kosdaq.empty:
-            df_kosdaq = st.session_state.get("kw_sdk_kd_df", pd.DataFrame())
-        if not status_msgs:
-            status_msgs = st.session_state.get("kw_sdk_msgs", [])
+        df_kospi = st.session_state.get("kw_sdk_kp_df", pd.DataFrame())
+        df_kosdaq = st.session_state.get("kw_sdk_kd_df", pd.DataFrame())
+        status_msgs = st.session_state.get("kw_sdk_msgs", [])
 
     for msg in status_msgs:
         st.caption(f"• {msg}")
 
     if (df_kospi is None or df_kospi.empty) and (df_kosdaq is None or df_kosdaq.empty):
-        st.warning("조회된 데이터가 없습니다. Secrets/환경변수를 확인하거나 CSV/엑셀 파일을 업로드해 주세요.")
+        st.warning("조회된 데이터가 없습니다. Secrets/환경변수 또는 ./assets/all_stocks.json 파일을 확인해 주세요.")
         return
 
     st.download_button(
