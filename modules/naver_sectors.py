@@ -1747,6 +1747,25 @@ def render() -> None:
             st.cache_data.clear()
             st.rerun()
 
+    # 외부 링크/이전 클릭으로 query_params가 남아있어도 페이지 전환 없이 세션으로 흡수
+    _qp_init = st.query_params
+    _qp_sec = str(_qp_init.get("sector") or "").strip()
+    _qp_sn = str(_qp_init.get("stock_name") or "").strip()
+    _qp_sc = _normalize_code(_qp_init.get("stock_code") or "")
+    if _qp_sec or _qp_sn:
+        if _qp_sec:
+            st.session_state["selected_industry_sector"] = _qp_sec
+            st.session_state["industry_detail_selector"] = _qp_sec
+        if _qp_sn:
+            _sel_map_init = st.session_state.setdefault("selected_stock_by_sector", {})
+            _target_sec = _qp_sec or st.session_state.get("selected_industry_sector", "")
+            if _target_sec:
+                _sel_map_init[_target_sec] = {"name": _qp_sn, "code": _qp_sc}
+        try:
+            st.query_params.clear()
+        except Exception:
+            pass
+
     mapping_df, mapping_src = _load_local_mapping()
 
     c1, c2, c3, c4, c5, c6 = st.columns([2.3, 1.0, 1.5, 1.6, 1.5, 1.3])
@@ -2290,129 +2309,85 @@ def render() -> None:
             )
 
         if not df_stocks.empty:
-            # 종목명 클릭 시 우측 차트 연동용 선택 바
-            stock_options = [
-                f"{int(r.get('순위', i + 1))}. {str(r.get('종목명', '')).strip()} ({_normalize_code(r.get('종목코드', '')) or '-'})"
-                for i, (_, r) in enumerate(df_stocks.head(50).iterrows())
-            ]
-            stock_meta_list = [
-                (
-                    str(r.get("종목명", "")).strip(),
-                    _normalize_code(r.get("종목코드", "")),
-                )
-                for _, r in df_stocks.head(50).iterrows()
-            ]
-            cur_name = (selected_stock_info or {}).get("name", "")
-            cur_code = (selected_stock_info or {}).get("code", "")
-            default_idx = 0
-            for idx_m, (nm_m, cd_m) in enumerate(stock_meta_list):
-                if nm_m == cur_name and (not cur_code or cd_m == cur_code):
-                    default_idx = idx_m
-                    break
+            picked_nm = (selected_stock_info or {}).get("name", "")
+            picked_cd = (selected_stock_info or {}).get("code", "")
 
-            picked_stock_label = st.selectbox(
-                "차트 표시 종목 선택 (아래 표의 종목명 버튼 클릭과 동기화)",
-                options=stock_options,
-                index=default_idx,
-                key=f"stock_chart_picker_{clicked_sector}",
-            )
-            picked_idx = stock_options.index(picked_stock_label) if picked_stock_label in stock_options else 0
-            picked_nm, picked_cd = stock_meta_list[picked_idx]
-            sel_map[clicked_sector] = {"name": picked_nm, "code": picked_cd}
-            selected_stock_info = sel_map[clicked_sector]
+            st.caption("종목명을 클릭하면 페이지 전환 없이 우측 차트가 해당 종목으로 즉시 갱신됩니다.")
 
-            rows_html: list[str] = []
+            # 헤더 행
+            h_cols = st.columns([0.45, 1.85, 1.0, 1.45, 1.05, 0.65, 0.65, 0.65, 0.65])
+            headers_txt = ["#", "종목명", "현재가", "전일대비", "거래량", "TV", "FnG", "구글", "뉴스"]
+            for hc, ht in zip(h_cols, headers_txt):
+                hc.markdown(f"<div style=\"color:#a1a1aa;font-size:12px;font-weight:600;padding-bottom:4px;border-bottom:1px solid #27272a;\">{ht}</div>", unsafe_allow_html=True)
+
             link_btn_style = (
-                "display:inline-block;padding:2px 6px;border-radius:6px;font-size:11px;"
+                "display:inline-block;padding:2px 5px;border-radius:5px;font-size:11px;"
                 "font-weight:600;text-decoration:none;border:1px solid #3f3f46;"
                 "background:#27272a;color:#e4e4e7;white-space:nowrap;"
             )
-            for i_row, (_, r) in enumerate(df_stocks.head(50).iterrows()):
-                rank = int(r.get("순위", i_row + 1) or (i_row + 1))
-                raw_nm = str(r.get("종목명", "")).strip()
-                nm = html.escape(raw_nm)
-                cd = _normalize_code(r.get("종목코드", ""))
-                price_v = r.get("현재가")
-                diff_v = r.get("전일대비")
-                rate_v = r.get("등락률(%)")
-                vol_v = r.get("거래량")
-                price_str = f"{float(price_v):,.0f}" if pd.notna(price_v) else "-"
-                if pd.notna(rate_v):
-                    rf = float(rate_v)
-                    df_str = f"{abs(float(diff_v)):,.0f}" if pd.notna(diff_v) else ""
-                    if rf > 0:
-                        diff_color = "#f87171"
-                        diff_str = f"▲ {df_str} (+{rf:.2f}%)"
-                    elif rf < 0:
-                        diff_color = "#60a5fa"
-                        diff_str = f"▼ {df_str} ({rf:.2f}%)"
+            with st.container(height=680):
+                for i_row, (_, r) in enumerate(df_stocks.head(50).iterrows()):
+                    rank = int(r.get("순위", i_row + 1) or (i_row + 1))
+                    raw_nm = str(r.get("종목명", "")).strip()
+                    cd = _normalize_code(r.get("종목코드", ""))
+                    price_v = r.get("현재가")
+                    diff_v = r.get("전일대비")
+                    rate_v = r.get("등락률(%)")
+                    vol_v = r.get("거래량")
+                    price_str = f"{float(price_v):,.0f}" if pd.notna(price_v) else "-"
+                    if pd.notna(rate_v):
+                        rf = float(rate_v)
+                        df_str = f"{abs(float(diff_v)):,.0f}" if pd.notna(diff_v) else ""
+                        if rf > 0:
+                            diff_color = "#f87171"
+                            diff_str = f"▲ {df_str} (+{rf:.2f}%)"
+                        elif rf < 0:
+                            diff_color = "#60a5fa"
+                            diff_str = f"▼ {df_str} ({rf:.2f}%)"
+                        else:
+                            diff_color = "#a1a1aa"
+                            diff_str = "0 (0.00%)"
                     else:
                         diff_color = "#a1a1aa"
-                        diff_str = "0 (0.00%)"
-                else:
-                    diff_color = "#a1a1aa"
-                    diff_str = "-"
-                vol_str = f"{float(vol_v):,.0f}" if pd.notna(vol_v) else "-"
+                        diff_str = "-"
+                    vol_str = f"{float(vol_v):,.0f}" if pd.notna(vol_v) else "-"
 
-                enc_nm = quote(raw_nm, safe="")
-                if cd:
-                    tv_url = f"https://kr.tradingview.com/chart/juv6fv8r/?symbol=KRX%3A{cd}"
-                    fn_url = f"https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={cd}"
-                    tv_cell = f'<a href="{tv_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#60a5fa;">차트</a>'
-                    fn_cell = f'<a href="{fn_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#fbbf24;">FnG</a>'
-                else:
-                    tv_cell = "-"
-                    fn_cell = "-"
-                google_url = f"https://www.google.com/search?q={enc_nm}&newwindow=1&tbm=nws&source=lnt&tbs=qdr%3Aw"
-                news_url = f"https://invest.deepsearch.com/search/{enc_nm}/documents/?rdc=news"
-                g_cell = f'<a href="{google_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#34d399;">구글</a>'
-                n_cell = f'<a href="{news_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#c084fc;">뉴스</a>'
+                    enc_nm = quote(raw_nm, safe="")
+                    if cd:
+                        tv_url = f"https://kr.tradingview.com/chart/juv6fv8r/?symbol=KRX%3A{cd}"
+                        fn_url = f"https://wcomp.fnguide.com/?c_id=AA&menu_type=01&cmp_cd={cd}"
+                        tv_cell = f'<a href="{tv_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#60a5fa;">차트</a>'
+                        fn_cell = f'<a href="{fn_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#fbbf24;">FnG</a>'
+                    else:
+                        tv_cell = "-"
+                        fn_cell = "-"
+                    google_url = f"https://www.google.com/search?q={enc_nm}&newwindow=1&tbm=nws&source=lnt&tbs=qdr%3Aw"
+                    news_url = f"https://invest.deepsearch.com/search/{enc_nm}/documents/?rdc=news"
+                    g_cell = f'<a href="{google_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#34d399;">구글</a>'
+                    n_cell = f'<a href="{news_url}" target="_blank" rel="noopener noreferrer" style="{link_btn_style}color:#c084fc;">뉴스</a>'
 
-                is_sel = (raw_nm == picked_nm and cd == picked_cd)
-                row_bg = "background:rgba(56,189,248,0.14);border-left:3px solid #38bdf8;padding-left:6px;" if is_sel else ""
-                # 클릭 가능한 종목명 링크(쿼리파라미터 기반 즉시 선택 + 버튼 동기화)
-                q_params = f"?sector={quote(clicked_sector)}&stock_name={enc_nm}&stock_code={quote(cd)}"
-                nm_link = (
-                    f'<a href="{q_params}" target="_self" '
-                    f'style="color:{"#7dd3fc" if is_sel else "#f4f4f5"};text-decoration:none;font-weight:700;">{nm}</a>'
-                )
+                    is_sel = (raw_nm == picked_nm and cd == picked_cd)
+                    btn_label = f"▶ {raw_nm}" if is_sel else raw_nm
 
-                rows_html.append(
-                    f"<div style=\"display:grid;grid-template-columns:32px 1.45fr 0.85fr 1.25fr 0.85fr 0.56fr 0.58fr 0.56fr 0.56fr;align-items:center;padding:8px 0;border-bottom:1px solid #27272a;font-size:13.5px;color:#f4f4f5;gap:4px;{row_bg}\">"
-                    f"<div style=\"color:#a1a1aa;font-weight:600;\">{rank}</div>"
-                    f"<div style=\"overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\">{nm_link}</div>"
-                    f"<div style=\"text-align:right;font-variant-numeric:tabular-nums;\">{price_str}</div>"
-                    f"<div style=\"text-align:right;color:{diff_color};font-weight:600;font-variant-numeric:tabular-nums;\">{diff_str}</div>"
-                    f"<div style=\"text-align:right;color:#d4d4d8;font-variant-numeric:tabular-nums;\">{vol_str}</div>"
-                    f"<div style=\"text-align:center;\">{tv_cell}</div>"
-                    f"<div style=\"text-align:center;\">{fn_cell}</div>"
-                    f"<div style=\"text-align:center;\">{g_cell}</div>"
-                    f"<div style=\"text-align:center;\">{n_cell}</div>"
-                    f"</div>"
-                )
-            card_html = (
-                "<div style=\"background:#18181b;border:1px solid #27272a;border-radius:12px;padding:10px 12px;margin-bottom:10px;max-height:760px;overflow-y:auto;\">"
-                "<div style=\"position:sticky;top:0;background:#18181b;z-index:2;display:grid;grid-template-columns:32px 1.45fr 0.85fr 1.25fr 0.85fr 0.56fr 0.58fr 0.56fr 0.56fr;color:#a1a1aa;font-size:12px;padding-bottom:8px;border-bottom:1px solid #27272a;gap:4px;\">"
-                "<div>#</div><div>종목명(클릭)</div><div style=\"text-align:right;\">현재가</div>"
-                "<div style=\"text-align:right;\">전일대비</div><div style=\"text-align:right;\">거래량</div>"
-                "<div style=\"text-align:center;\">TV</div><div style=\"text-align:center;\">FnG</div>"
-                "<div style=\"text-align:center;\">구글</div><div style=\"text-align:center;\">뉴스</div>"
-                "</div>"
-                + "".join(rows_html)
-                + "</div>"
-            )
-            st.markdown(card_html, unsafe_allow_html=True)
-
-            # 쿼리파라미터로 종목명이 클릭된 경우 반영
-            qp = st.query_params
-            qp_stock_name = str(qp.get("stock_name") or "").strip()
-            qp_stock_code = _normalize_code(qp.get("stock_code") or "")
-            if qp_stock_name and (qp_stock_name != picked_nm or qp_stock_code != picked_cd):
-                for nm_m, cd_m in stock_meta_list:
-                    if nm_m == qp_stock_name and (not qp_stock_code or cd_m == qp_stock_code):
-                        sel_map[clicked_sector] = {"name": nm_m, "code": cd_m}
+                    r_cols = st.columns([0.45, 1.85, 1.0, 1.45, 1.05, 0.65, 0.65, 0.65, 0.65])
+                    r_cols[0].markdown(f"<div style=\"color:#a1a1aa;font-size:12.5px;padding-top:6px;\">{rank}</div>", unsafe_allow_html=True)
+                    if r_cols[1].button(
+                        btn_label,
+                        key=f"pick_stock_{clicked_sector}_{cd}_{i_row}",
+                        use_container_width=True,
+                        type="primary" if is_sel else "secondary",
+                    ):
+                        sel_map[clicked_sector] = {"name": raw_nm, "code": cd}
                         selected_stock_info = sel_map[clicked_sector]
-                        break
+                        picked_nm, picked_cd = raw_nm, cd
+                        st.rerun()
+                    r_cols[2].markdown(f"<div style=\"text-align:right;font-size:12.5px;padding-top:6px;font-variant-numeric:tabular-nums;\">{price_str}</div>", unsafe_allow_html=True)
+                    r_cols[3].markdown(f"<div style=\"text-align:right;color:{diff_color};font-size:12.5px;font-weight:600;padding-top:6px;font-variant-numeric:tabular-nums;\">{diff_str}</div>", unsafe_allow_html=True)
+                    r_cols[4].markdown(f"<div style=\"text-align:right;color:#d4d4d8;font-size:12px;padding-top:6px;font-variant-numeric:tabular-nums;\">{vol_str}</div>", unsafe_allow_html=True)
+                    r_cols[5].markdown(f"<div style=\"text-align:center;padding-top:4px;\">{tv_cell}</div>", unsafe_allow_html=True)
+                    r_cols[6].markdown(f"<div style=\"text-align:center;padding-top:4px;\">{fn_cell}</div>", unsafe_allow_html=True)
+                    r_cols[7].markdown(f"<div style=\"text-align:center;padding-top:4px;\">{g_cell}</div>", unsafe_allow_html=True)
+                    r_cols[8].markdown(f"<div style=\"text-align:center;padding-top:4px;\">{n_cell}</div>", unsafe_allow_html=True)
 
             dl_c1, dl_c2 = st.columns(2)
             with dl_c1:
