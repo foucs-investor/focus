@@ -180,7 +180,7 @@ def _get_apify_api_key() -> str:
 
 
 def _extract_consensus_from_payload(payload: object) -> dict:
-    """Apify API/MCP 응답(JSON/텍스트)에서 목표주가, 투자의견, 추정 PER/PBR/EPS/BPS 및 요약 텍스트를 추출합니다."""
+    """Apify API/MCP 응답(JSON/텍스트)에서 목표주가, 투자의견, 추정 PER/PBR/EPS/BPS 및 근거(원문/필드/엔드포인트)를 추출합니다."""
     out = {
         "목표주가": None,
         "투자의견": "-",
@@ -189,8 +189,13 @@ def _extract_consensus_from_payload(payload: object) -> dict:
         "추정PER": None,
         "추정PBR": None,
         "요약": "",
+        "근거_필드": {},
+        "근거_원문": "",
+        "엔드포인트": "",
+        "조회시각": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST"),
         "출처": "Apify API (apify_api)",
     }
+    evidence_fields: dict[str, str] = {}
     text_blobs: list[str] = []
 
     def _walk(obj: object) -> None:
@@ -200,14 +205,19 @@ def _extract_consensus_from_payload(payload: object) -> dict:
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     if any(x in kl for x in ("target_price", "targetprice", "목표주가")):
                         out["목표주가"] = float(v)
+                        evidence_fields["목표주가"] = f"{k}={v}"
                     elif any(x in kl for x in ("forward_per", "est_per", "consensus_per", "추정per")):
                         out["추정PER"] = float(v)
+                        evidence_fields["추정PER"] = f"{k}={v}"
                     elif any(x in kl for x in ("forward_pbr", "est_pbr", "consensus_pbr", "추정pbr")):
                         out["추정PBR"] = float(v)
+                        evidence_fields["추정PBR"] = f"{k}={v}"
                     elif any(x in kl for x in ("forward_eps", "est_eps", "추정eps")):
                         out["추정EPS"] = float(v)
+                        evidence_fields["추정EPS"] = f"{k}={v}"
                     elif any(x in kl for x in ("forward_bps", "est_bps", "추정bps")):
                         out["추정BPS"] = float(v)
+                        evidence_fields["추정BPS"] = f"{k}={v}"
                 elif isinstance(v, str):
                     if any(x in kl for x in ("rating", "opinion", "투자의견")) and len(v) < 40:
                         out["투자의견"] = v.strip()
@@ -250,6 +260,12 @@ def _extract_consensus_from_payload(payload: object) -> dict:
         clean_blobs = [b for b in text_blobs if not b.lstrip().startswith(("{", "["))]
         if clean_blobs:
             out["요약"] = clean_blobs[0][:260]
+    out["근거_필드"] = evidence_fields
+    try:
+        raw_dump = json.dumps(payload, ensure_ascii=False)
+    except Exception:
+        raw_dump = str(payload)
+    out["근거_원문"] = raw_dump[:1200]
     return out
 
 
@@ -292,6 +308,7 @@ def fetch_apify_consensus(ticker: str, company_name: str = "") -> dict:
         if raw_txt.strip():
             parsed = _extract_consensus_from_payload(json.loads(raw_txt))
             if any(parsed.get(k) is not None for k in ("목표주가", "추정PER", "추정PBR", "추정EPS", "추정BPS")) or parsed.get("요약"):
+                parsed["엔드포인트"] = f"Apify REST ({actor_id})"
                 return parsed
     except Exception:
         pass
@@ -340,7 +357,9 @@ def fetch_apify_consensus(ticker: str, company_name: str = "") -> dict:
                 parsed_items.append(json.loads(raw_txt.strip()))
             except Exception:
                 parsed_items.append(raw_txt.strip())
-        return _extract_consensus_from_payload(parsed_items)
+        parsed_mcp = _extract_consensus_from_payload(parsed_items)
+        parsed_mcp["엔드포인트"] = "Apify MCP"
+        return parsed_mcp
     except Exception:
         return default_res
 
@@ -869,6 +888,9 @@ def render() -> None:
             "목표주가": consensus.get("목표주가"),
             "추정PBR": consensus.get("추정PBR"),
             "추정PER": consensus.get("추정PER"),
+            "컨센서스_출처": consensus.get("엔드포인트") or consensus.get("출처", ""),
+            "컨센서스_근거필드": ", ".join(f"{k}:{v}" for k, v in (consensus.get("근거_필드") or {}).items()) or "-",
+            "컨센서스_근거발췌": (consensus.get("요약") or consensus.get("근거_원문") or "-")[:200],
             "PBR×BPS판정": drv_pbr["판정"],
             "PER×EPS판정": drv_per["판정"],
         })
@@ -920,12 +942,22 @@ def render() -> None:
             if cons.get("추정PER") is not None:
                 cons_parts.append(f"추정PER {cons['추정PER']:.2f}")
             cons_summary = " / ".join(cons_parts) if cons_parts else "수집된 컨센서스 없음"
+            ev_fields = cons.get("근거_필드") or {}
+            ev_field_txt = ", ".join(f"{k}={v}" for k, v in ev_fields.items()) if ev_fields else "매핑된 JSON/텍스트 필드 없음"
+            ev_endpoint = cons.get("엔드포인트") or cons.get("출처", "Apify API")
+            ev_time = cons.get("조회시각", "-")
+            ev_summary = cons.get("요약") or ""
             st.info(
                 f"**동인 요약 (최근 ~3개월 기준)**\n"
                 f"- **PBR × BPS 관점:** {drv_p.get('설명', '')}\n"
                 f"- **PER × EPS 관점:** {drv_e.get('설명', '')}\n"
-                f"- **Apify API 컨센서스:** {cons_summary}"
+                f"- **Apify API 컨센서스:** {cons_summary}\n"
+                f"- **컨센서스 근거값:** 출처 `{ev_endpoint}` · 시각 `{ev_time}` · 필드 `{ev_field_txt}`"
+                + (f" · 요약 `{ev_summary}`" if ev_summary else "")
             )
+            with st.expander("Apify 컨센서스 근거 원문 보기", expanded=False):
+                st.caption("FnGuide 추정치와 괴리가 발생할 수 있으므로(기준 연도/연결·별도/추정 시점 차이), 아래 원문 응답을 함께 확인하세요.")
+                st.code(cons.get("근거_원문") or "(수집된 원문 없음)", language="json")
             if "decomp_df" in item and not item["decomp_df"].empty:
                 st.dataframe(item["decomp_df"], use_container_width=True, hide_index=True)
             if not item["yearly_df"].empty:
