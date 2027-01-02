@@ -1,7 +1,7 @@
 # modules/apify_menu.py
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 import re
@@ -94,7 +94,16 @@ def _flatten_records(payload: object) -> list[dict]:
                     )
                 else:
                     leaders_str = str(leaders)
+                period_val = (
+                    obj.get("date")
+                    or obj.get("asOf")
+                    or obj.get("period")
+                    or obj.get("timestamp")
+                    or obj.get("updatedAt")
+                    or "-"
+                )
                 rows.append({
+                    "기간_기준일": str(period_val),
                     "테마_섹터": str(theme_name or "-"),
                     "등락률(%)": obj.get("changeRate") if obj.get("changeRate") is not None else obj.get("change_rate"),
                     "거래대금": obj.get("turnover") or obj.get("volume") or obj.get("tradingValue"),
@@ -161,6 +170,33 @@ def call_apify_actor_rest(arguments: dict, api_key: str) -> tuple[list[object], 
     return (parsed if isinstance(parsed, list) else [parsed]), raw_txt
 
 
+
+def _filter_last_month(df: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    """기간 컬럼이 있으면 최근 1개월(KST 기준) 데이터만 필터링합니다."""
+    if df is None or df.empty:
+        return df, "기간 컬럼 없음 (전체 표시)"
+    date_cols = [
+        c for c in df.columns
+        if any(k in str(c).lower() for k in ("date", "time", "날짜", "일자", "기준일", "period", "timestamp"))
+    ]
+    if not date_cols:
+        return df, "기간 컬럼 없음 (전체 섹터 표시)"
+
+    now_dt = datetime.now(KST).replace(tzinfo=None)
+    cutoff_dt = now_dt - timedelta(days=31)
+    col = date_cols[0]
+    parsed = pd.to_datetime(df[col], errors="coerce")
+    valid = parsed.notna()
+    if not valid.any():
+        return df, f"'{col}' 날짜 파싱 불가 (전체 표시)"
+
+    mask = valid & (parsed >= cutoff_dt) & (parsed <= now_dt + timedelta(days=1))
+    filtered = df.loc[mask].copy()
+    if filtered.empty:
+        return df, f"최근 1개월({cutoff_dt.strftime('%Y-%m-%d')}~) 해당 없음 · 전체 표시"
+    return filtered, f"최근 1개월({cutoff_dt.strftime('%Y-%m-%d')} ~ {now_dt.strftime('%Y-%m-%d')}, 기준: {col})"
+
+
 def render() -> None:
     st.markdown(f"## 🌐 {MENU_NAME}")
     st.caption("Apify MCP (`oneonlee/korea-stock-themes`, `apify/web-search`, `apify/web-fetch`) 기반 KRX 테마·섹터 조회 및 다운로드 모듈")
@@ -182,9 +218,9 @@ def render() -> None:
         )
         col1, col2 = st.columns(2)
         with col1:
-            query_val = st.text_input("검색어 / 테마 필터 / URL", value="반도체", key="apify_query_val")
+            query_val = st.text_input("검색어 / 테마 필터 / URL (비워두면 전체 섹터)", value="", key="apify_query_val")
         with col2:
-            limit_val = st.number_input("최대 결과 수", min_value=1, max_value=100, value=20, key="apify_limit_val")
+            limit_val = st.number_input("최대 결과 수 (0=전체)", min_value=0, max_value=500, value=0, key="apify_limit_val")
         use_rest_fallback = st.checkbox("테마 조회 시 Apify Actor REST API 폴백 사용", value=True, key="apify_rest_fb")
 
     if not api_key:
@@ -193,10 +229,11 @@ def render() -> None:
     run_btn = st.button("🚀 Apify 조회 실행", type="primary", use_container_width=True, key="apify_run_btn")
 
     if run_btn:
+        eff_limit = int(limit_val) if int(limit_val) > 0 else 500
         if tool_choice == "oneonlee/korea-stock-themes":
-            args = {"query": query_val.strip(), "limit": int(limit_val)}
+            args = {"query": query_val.strip(), "allSectors": not bool(query_val.strip()), "limit": eff_limit}
         elif tool_choice == "apify/web-search":
-            args = {"query": query_val.strip() or "KRX stock themes", "maxResults": int(limit_val)}
+            args = {"query": query_val.strip() or "KRX stock themes", "maxResults": eff_limit}
         else:
             args = {"url": query_val.strip() or "https://finance.naver.com/sise/sise_group.naver?type=theme"}
 
@@ -238,9 +275,16 @@ def render() -> None:
     st.caption(f"출처: `{last['source']}` · 조회시각: `{last['time']}`")
 
     rows = _flatten_records(last.get("items"))
-    df_out = pd.DataFrame(rows) if rows else pd.DataFrame([{"상태": "응답 데이터 없음", "원문길이": len(last.get("raw") or "")}])
+    df_raw = pd.DataFrame(rows) if rows else pd.DataFrame([{"상태": "응답 데이터 없음", "원문길이": len(last.get("raw") or "")}])
+    df_out, period_status = _filter_last_month(df_raw)
 
-    st.markdown("### 조회 결과")
+    only_last_month = st.checkbox("기간별 자료는 최근 1개월만 표시", value=True, key="apify_1m_filter")
+    if not only_last_month:
+        df_out = df_raw
+        period_status = "전체 기간 표시"
+
+    st.caption(f"표시 범위: `{period_status}` · 총 `{len(df_out)}`개 섹터/항목")
+    st.markdown("### 조회 결과 (전체 섹터)")
     st.dataframe(df_out, use_container_width=True, hide_index=True)
 
     with st.expander("원문 응답 (JSON / SSE)", expanded=False):
