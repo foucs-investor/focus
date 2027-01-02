@@ -247,11 +247,19 @@ def render():
                 width="small",
                 help="작은 숫자일수록 메뉴 상단에 표시됩니다.",
             ),
-            "구분": st.column_config.SelectColumn(
-                "구분",
-                options=["프로그램", "구분선"],
-                required=True,
-                width="small",
+            "구분": (
+                st.column_config.SelectColumn(
+                    "구분",
+                    options=["프로그램", "구분선"],
+                    required=True,
+                    width="small",
+                )
+                if hasattr(st.column_config, "SelectColumn")
+                else st.column_config.TextColumn(
+                    "구분",
+                    width="small",
+                    help="프로그램 또는 구분선 입력",
+                )
             ),
             "프로그램명": st.column_config.TextColumn(
                 "프로그램명",
