@@ -1398,6 +1398,36 @@ def build_index_vs_ad_chart_long(
     )
     fig.add_hline(y=0, line_color="#94a3b8", line_width=1, row=2, col=1)
 
+    if "NET_AD" in df.columns and df["NET_AD"].notna().any():
+        net_s = df["NET_AD"].dropna()
+        max_val = float(net_s.max())
+        min_val = float(net_s.min())
+        max_dt_str = net_s.idxmax().strftime("%Y-%m-%d")
+        min_dt_str = net_s.idxmin().strftime("%Y-%m-%d")
+
+        fig.add_hline(
+            y=max_val,
+            line_dash="dot",
+            line_color="#ef4444",
+            line_width=1.4,
+            annotation_text=f"최고: {max_val:+,.0f} ({max_dt_str})",
+            annotation_position="top right",
+            annotation_font=dict(color="#f87171", size=10.5),
+            row=2,
+            col=1,
+        )
+        fig.add_hline(
+            y=min_val,
+            line_dash="dot",
+            line_color="#38bdf8",
+            line_width=1.4,
+            annotation_text=f"최저: {min_val:+,.0f} ({min_dt_str})",
+            annotation_position="bottom right",
+            annotation_font=dict(color="#7dd3fc", size=10.5),
+            row=2,
+            col=1,
+        )
+
     fig.update_layout(
         height=600,
         template="plotly_dark",
