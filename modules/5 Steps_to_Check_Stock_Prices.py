@@ -450,15 +450,25 @@ def _select_target_date(df: pd.DataFrame, user_date) -> tuple[pd.Timestamp, bool
     return df.index[-1], True
 
 
-def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str, code: str) -> go.Figure:
-    """가격 + 이동평균 + ATR*1.5 급등/급락 마커 + 거래량 2단 차트"""
-    sub = df.tail(120).copy()
+def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str, code: str, idx_series: pd.Series | None = None, rs_window: int = 252) -> go.Figure:
+    """가격 + 이동평균 + ATR*1.5 급등/급락 마커 + 거래량 + 맨스필드 RS 3단 차트"""
+    work_df = df.copy()
+    rs_series = pd.Series(dtype=float)
+    if idx_series is not None and not idx_series.empty:
+        aligned_idx = idx_series.reindex(work_df.index).ffill()
+        rp = (work_df["Close"] / aligned_idx.replace(0, np.nan)) * 100.0
+        win = max(20, min(rs_window, len(rp.dropna())))
+        rp_ma = rp.rolling(window=win, min_periods=max(20, win // 3)).mean()
+        rs_series = ((rp / rp_ma.replace(0, np.nan)) - 1.0) * 100.0
+    work_df["Mansfield_RS"] = rs_series
+
+    sub = work_df.tail(120).copy()
     fig = make_subplots(
-        rows=2,
+        rows=3,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.06,
-        row_heights=[0.70, 0.30],
+        vertical_spacing=0.05,
+        row_heights=[0.56, 0.22, 0.22],
     )
 
     fig.add_trace(
@@ -521,11 +531,56 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
             col=1,
         )
 
+    # 3단: 맨스필드 RS (Mansfield Relative Strength)
+    if sub["Mansfield_RS"].notna().any():
+        mrs = sub["Mansfield_RS"]
+        pos_mrs = np.where(mrs >= 0, mrs, np.nan)
+        neg_mrs = np.where(mrs < 0, mrs, np.nan)
+        fig.add_trace(
+            go.Scatter(
+                x=sub.index,
+                y=pos_mrs,
+                mode="lines",
+                name="맨스필드 RS (+)",
+                line=dict(color="#10b981", width=1.6),
+                fill="tozeroy",
+                fillcolor="rgba(16, 185, 129, 0.20)",
+                hovertemplate="날짜: %{x|%Y-%m-%d}<br>Mansfield RS: %{y:+.2f}<extra></extra>",
+            ),
+            row=3,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=sub.index,
+                y=neg_mrs,
+                mode="lines",
+                name="맨스필드 RS (-)",
+                line=dict(color="#ef4444", width=1.6),
+                fill="tozeroy",
+                fillcolor="rgba(239, 68, 68, 0.20)",
+                hovertemplate="날짜: %{x|%Y-%m-%d}<br>Mansfield RS: %{y:+.2f}<extra></extra>",
+            ),
+            row=3,
+            col=1,
+        )
+        fig.add_hline(y=0, line_width=1.0, line_dash="dash", line_color="#94a3b8", row=3, col=1)
+    else:
+        fig.add_annotation(
+            text="지수 데이터 부족으로 맨스필드 RS를 계산할 수 없습니다.",
+            xref="x3 domain", yref="y3 domain", x=0.5, y=0.5,
+            showarrow=False, font=dict(color="#94a3b8", size=12),
+        )
+
+    fig.update_yaxes(title_text="주가(원)", row=1, col=1)
+    fig.update_yaxes(title_text="거래량", row=2, col=1)
+    fig.update_yaxes(title_text="맨스필드 RS", row=3, col=1)
+
     fig.update_layout(
-        title=f"{name} ({code}) 일봉 & ATR×1.5 변곡점 차트 (기준일: {target_ts.strftime('%Y-%m-%d')})",
+        title=f"{name} ({code}) 일봉 & ATR×1.5 변곡점 · 맨스필드 RS 차트 (기준일: {target_ts.strftime('%Y-%m-%d')})",
         template="plotly_dark",
-        height=470,
-        margin=dict(l=45, r=20, t=55, b=35),
+        height=640,
+        margin=dict(l=50, r=20, t=58, b=35),
         xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=10)),
     )
@@ -920,7 +975,7 @@ def render() -> None:
     m4.metric("직전 ATR(14) / 배수", f"{atr_prev:,.0f}원", f"{atr_mult:.2f} × ATR")
     m5.metric("20일 평균 대비 거래량", f"{vol_ratio:.2f}배", f"{int(row['Volume']):,}주")
 
-    fig = _build_price_atr_chart(df, target_ts, name, code)
+    fig = _build_price_atr_chart(df, target_ts, name, code, idx_series=idx_series)
     st.plotly_chart(fig, use_container_width=True)
 
     recent_spikes = df[df["Is_Spike"].fillna(False)].tail(8).sort_index(ascending=False)
