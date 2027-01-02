@@ -13,7 +13,7 @@ import streamlit as st
 from firebase_store import is_firebase_configured, load_from_firebase, save_to_firebase
 
 # 사이드바 라디오 버튼에 표시될 메뉴명
-MENU_NAME = "기업별 관심 블로그"
+MENU_NAME = "즐겨찾기(블로그/사이트 등)"
 
 # Firebase Realtime Database 노드 경로 (navigator_tags와 분리)
 FIREBASE_NODE_PATH = "company_blogs"
