@@ -203,105 +203,178 @@ def fetch_fundamental_data(ticker: str, start_str: str, end_str: str) -> pd.Data
     return df
 
 
-def build_metrics_chart(df: pd.DataFrame, ticker: str, company_name: str, period_label: str) -> io.BytesIO:
-    """원본 PBR_PER.PY 스타일을 유지한 PBR/PER/ROE 차트 PNG 버퍼를 생성합니다."""
-    _configure_korean_font()
-    kr_prop = fm.FontProperties(family=plt.rcParams.get("font.family", "DejaVu Sans"))
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.56, 5.6), sharex=True)
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
-    legend_pbr = "PBR\n"
-    legend_per = "PER\n"
-    last_pbr = last_per = None
+
+def build_metrics_plotly_chart(df: pd.DataFrame, ticker: str, company_name: str, period_label: str) -> go.Figure:
+    """Plotly 기반 인터랙티브 PBR/PER/ROE 차트를 생성합니다 (한글 깨짐 없음)."""
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        shared_xaxes=True,
+        horizontal_spacing=0.12,
+        subplot_titles=(
+            f"PBR & ROE 추이 ({company_name})",
+            f"PER & ROE 추이 ({company_name})",
+        ),
+    )
+
+    pbr_summary = ""
+    per_summary = ""
 
     if "PBR" in df.columns and df["PBR"].notna().any():
         pbr_s = df["PBR"].dropna()
-        ax1.plot(df.index, df["PBR"], color="#2ca02c", linewidth=2.6, label="PBR")
         last_pbr = float(pbr_s.iloc[-1])
         max_pbr = float(pbr_s.max())
         min_pbr = float(pbr_s.min())
         mean_pbr = float(pbr_s.mean())
         denom = last_pbr - min_pbr
-        profit = (max_pbr - last_pbr) / denom if denom != 0 else float("inf")
-        profit_txt = f"{profit:6.2f}" if profit != float("inf") else "   inf"
-        legend_pbr += f"최고PBR  {max_pbr:6.2f}\n평균PBR  {mean_pbr:6.2f}\n최저PBR  {min_pbr:6.2f}\nPBR손익비 {profit_txt}"
-        ax1.axhline(last_pbr, color="blue", linestyle=":", alpha=0.8)
-        ax1.scatter(pbr_s.index[-1], last_pbr, color="blue", s=110, zorder=5, edgecolor="black", linewidth=1.4)
+        profit_pbr = (max_pbr - last_pbr) / denom if denom != 0 else float("inf")
+        profit_pbr_txt = f"{profit_pbr:.2f}" if profit_pbr != float("inf") else "inf"
+        pbr_summary = f"최종 {last_pbr:.2f} | 최고 {max_pbr:.2f} | 평균 {mean_pbr:.2f} | 최저 {min_pbr:.2f} | 손익비 {profit_pbr_txt}"
 
-        if "ROE" in df.columns and df["ROE"].notna().any():
-            ax1_roe = ax1.twinx()
-            ax1_roe.plot(df.index, df["ROE"], color="#9467bd", linewidth=2.2, alpha=0.85, label="ROE")
-            ax1_roe.set_ylabel("ROE (%)", color="#9467bd", fontsize=9.5)
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["PBR"],
+                name="PBR",
+                mode="lines",
+                line=dict(color="#2ca02c", width=2.6),
+                hovertemplate="%{x|%Y-%m-%d}<br>PBR: %{y:.2f}<extra></extra>",
+            ),
+            row=1,
+            col=1,
+            secondary_y=False,
+        )
+        fig.add_hline(y=last_pbr, line_dash="dot", line_color="blue", opacity=0.7, row=1, col=1)
+        fig.add_trace(
+            go.Scatter(
+                x=[pbr_s.index[-1]],
+                y=[last_pbr],
+                name="최종 PBR",
+                mode="markers",
+                marker=dict(color="blue", size=11, line=dict(color="black", width=1.5)),
+                showlegend=False,
+                hovertemplate="최종 PBR: %{y:.2f}<extra></extra>",
+            ),
+            row=1,
+            col=1,
+            secondary_y=False,
+        )
+
+    if "ROE" in df.columns and df["ROE"].notna().any():
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["ROE"],
+                name="ROE (%)",
+                mode="lines",
+                line=dict(color="#9467bd", width=2.0),
+                opacity=0.85,
+                hovertemplate="%{x|%Y-%m-%d}<br>ROE: %{y:.1f}%<extra></extra>",
+            ),
+            row=1,
+            col=1,
+            secondary_y=True,
+        )
 
     if "PER" in df.columns and df["PER"].notna().any():
         per_s = df["PER"].dropna()
-        ax2.plot(df.index, df["PER"], color="#d62728", linewidth=2.6, label="PER")
         last_per = float(per_s.iloc[-1])
         max_per = float(per_s.max())
         min_per = float(per_s.min())
         mean_per = float(per_s.mean())
         denom = last_per - min_per
-        profit = (max_per - last_per) / denom if denom != 0 else float("inf")
-        profit_txt = f"{profit:6.2f}" if profit != float("inf") else "   inf"
-        legend_per += f"최고PER  {max_per:6.2f}\n평균PER  {mean_per:6.2f}\n최저PER  {min_per:6.2f}\nPER손익비 {profit_txt}"
-        ax2.axhline(last_per, color="red", linestyle=":", alpha=0.8)
-        ax2.scatter(per_s.index[-1], last_per, color="red", s=110, zorder=5, edgecolor="black", linewidth=1.4)
+        profit_per = (max_per - last_per) / denom if denom != 0 else float("inf")
+        profit_per_txt = f"{profit_per:.2f}" if profit_per != float("inf") else "inf"
+        per_summary = f"최종 {last_per:.2f} | 최고 {max_per:.2f} | 평균 {mean_per:.2f} | 최저 {min_per:.2f} | 손익비 {profit_per_txt}"
 
-        if "ROE" in df.columns and df["ROE"].notna().any():
-            ax2_roe = ax2.twinx()
-            ax2_roe.plot(df.index, df["ROE"], color="#9467bd", linewidth=2.2, alpha=0.85, label="ROE")
-            ax2_roe.set_ylabel("ROE (%)", color="#9467bd", fontsize=9.5)
-
-    span_days = max((df.index[-1] - df.index[0]).days, 1) if len(df) > 1 else 365
-    for ax in (ax1, ax2):
-        if span_days <= 240:
-            ax.xaxis.set_major_locator(mdates.MonthLocator(interval=1))
-            ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-        elif span_days <= 760:
-            ax.xaxis.set_major_locator(mdates.MonthLocator(interval=2))
-            ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-        else:
-            ax.xaxis.set_major_locator(mdates.MonthLocator(interval=6))
-            ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-        ax.grid(True, alpha=0.3, linestyle="--")
-        ax.tick_params(axis="x", rotation=45)
-
-    ax1.text(
-        0.02, 0.98, legend_pbr, transform=ax1.transAxes, fontsize=10, va="top",
-        bbox=dict(boxstyle="round,pad=0.55", facecolor="white", alpha=0.95, edgecolor="#2ca02c"),
-        fontproperties=kr_prop,
-    )
-    ax2.text(
-        0.02, 0.98, legend_per, transform=ax2.transAxes, fontsize=10, va="top",
-        bbox=dict(boxstyle="round,pad=0.55", facecolor="white", alpha=0.95, edgecolor="#d62728"),
-        fontproperties=kr_prop,
-    )
-
-    if last_pbr is not None:
-        ax1.text(
-            0.98, 0.95, f"최종 PBR\n{last_pbr:.2f}",
-            transform=ax1.transAxes, fontsize=15, fontweight="bold",
-            color="#2ca02c", ha="right", va="top",
-            bbox=dict(boxstyle="round,pad=0.7", facecolor="white", alpha=0.92, edgecolor="#2ca02c", linewidth=2),
-        fontproperties=kr_prop,
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["PER"],
+                name="PER",
+                mode="lines",
+                line=dict(color="#d62728", width=2.6),
+                hovertemplate="%{x|%Y-%m-%d}<br>PER: %{y:.2f}<extra></extra>",
+            ),
+            row=1,
+            col=2,
+            secondary_y=False,
         )
-    if last_per is not None:
-        ax2.text(
-            0.98, 0.95, f"최종 PER\n{last_per:.2f}",
-            transform=ax2.transAxes, fontsize=15, fontweight="bold",
-            color="#d62728", ha="right", va="top",
-            bbox=dict(boxstyle="round,pad=0.7", facecolor="white", alpha=0.92, edgecolor="#d62728", linewidth=2),
-        fontproperties=kr_prop,
+        fig.add_hline(y=last_per, line_dash="dot", line_color="red", opacity=0.7, row=1, col=2)
+        fig.add_trace(
+            go.Scatter(
+                x=[per_s.index[-1]],
+                y=[last_per],
+                name="최종 PER",
+                mode="markers",
+                marker=dict(color="red", size=11, line=dict(color="black", width=1.5)),
+                showlegend=False,
+                hovertemplate="최종 PER: %{y:.2f}<extra></extra>",
+            ),
+            row=1,
+            col=2,
+            secondary_y=False,
         )
 
-    plt.suptitle(f"{company_name} ({ticker})  ─  최근 {period_label} PER·PBR·ROE 추이", fontsize=15, fontweight="bold", y=0.98, fontproperties=kr_prop)
-    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    if "ROE" in df.columns and df["ROE"].notna().any():
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["ROE"],
+                name="ROE (%)",
+                mode="lines",
+                line=dict(color="#9467bd", width=2.0),
+                opacity=0.85,
+                showlegend=False,
+                hovertemplate="%{x|%Y-%m-%d}<br>ROE: %{y:.1f}%<extra></extra>",
+            ),
+            row=1,
+            col=2,
+            secondary_y=True,
+        )
 
-    buf = io.BytesIO()
-    plt.savefig(buf, format="png", dpi=180, bbox_inches="tight")
-    plt.close(fig)
-    buf.seek(0)
-    return buf
+    subtitle_parts = [f"{company_name} ({ticker}) ─ 최근 {period_label} PER·PBR·ROE 추이"]
+    if pbr_summary:
+        subtitle_parts.append(f"PBR: {pbr_summary}")
+    if per_summary:
+        subtitle_parts.append(f"PER: {per_summary}")
 
+    fig.update_layout(
+        title=dict(text="<br>".join(subtitle_parts), font=dict(size=14)),
+        template="plotly_white",
+        height=480,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        margin=dict(t=105, b=50, l=55, r=55),
+        hovermode="x unified",
+    )
+    fig.update_yaxes(title_text="PBR (배)", row=1, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="ROE (%)", row=1, col=1, secondary_y=True)
+    fig.update_yaxes(title_text="PER (배)", row=1, col=2, secondary_y=False)
+    fig.update_yaxes(title_text="ROE (%)", row=1, col=2, secondary_y=True)
+    return fig
+
+
+def _build_html_report(figs: list[tuple[str, str, go.Figure]], summary_df: pd.DataFrame, period_label: str, end_str: str) -> bytes:
+    """모든 종목의 Plotly 차트와 요약표를 담은 단독 HTML 리포트(한글 완벽 지원)를 생성합니다."""
+    parts = [
+        "<!DOCTYPE html><html lang='ko'><head><meta charset='utf-8'>",
+        f"<title>PBR_PER확인 ({period_label}, {end_str})</title>",
+        "<style>body{font-family:'Malgun Gothic','NanumGothic',sans-serif;margin:24px;background:#fafafa;color:#222;}",
+        "h1,h2{margin-top:28px;}table{border-collapse:collapse;width:100%;background:#fff;margin:12px 0;}",
+        "th,td{border:1px solid #ddd;padding:8px;text-align:center;font-size:13px;}th{background:#f0f2f6;}</style></head><body>",
+        f"<h1>PBR_PER확인 리포트 — 최근 {period_label} ({end_str})</h1>",
+        "<h2>요약 테이블</h2>",
+        summary_df.to_html(index=False, border=0),
+    ]
+    for idx, (full_name, ticker, fig) in enumerate(figs):
+        parts.append(f"<h2>{full_name} ({ticker})</h2>")
+        chart_html = fig.to_html(full_html=False, include_plotlyjs="cdn" if idx == 0 else False)
+        parts.append(chart_html)
+    parts.append("</body></html>")
+    return "\n".join(parts).encode("utf-8")
 
 def _build_pdf_bytes(buffers: list[io.BytesIO]) -> bytes:
     """수집된 차트 PNG 버퍼들을 멀티페이지 PDF 바이트로 변환합니다."""
@@ -404,7 +477,7 @@ def render() -> None:
         st.info(f"분석 기간: **{period_label}** ({start_str} ~ {end_str}) · **🔍 분석 실행** 버튼을 눌러 조회하세요.")
 
     results: list[dict] = []
-    chart_buffers: list[io.BytesIO] = []
+    chart_figs: list[tuple[str, str, go.Figure]] = []
     summary_rows: list[dict] = []
 
     progress = st.progress(0.0, text="종목 데이터 수집 준비 중...")
@@ -423,8 +496,8 @@ def render() -> None:
             st.warning(f"[{full_name} ({ticker})] 해당 기간 데이터가 없습니다.")
             continue
 
-        buf = build_metrics_chart(df, ticker, full_name, period_label)
-        chart_buffers.append(buf)
+        fig = build_metrics_plotly_chart(df, ticker, full_name, period_label)
+        chart_figs.append((full_name, ticker, fig))
 
         last_pbr = float(df["PBR"].dropna().iloc[-1]) if df["PBR"].notna().any() else None
         last_per = float(df["PER"].dropna().iloc[-1]) if df["PER"].notna().any() else None
@@ -459,7 +532,7 @@ def render() -> None:
         results.append({
             "ticker": ticker,
             "full_name": full_name,
-            "buf": buf,
+            "fig": fig,
             "yearly_df": yearly_df,
         })
 
@@ -475,12 +548,11 @@ def render() -> None:
     for item in results:
         with st.container(border=True):
             st.markdown(f"### {item['full_name']} ({item['ticker']}) — {period_label}")
-            item["buf"].seek(0)
-            st.image(item["buf"], use_container_width=True)
+            st.plotly_chart(item["fig"], use_container_width=True, key=f"pbr_per_chart_{item['ticker']}")
             if not item["yearly_df"].empty:
                 st.dataframe(item["yearly_df"], use_container_width=True, hide_index=True)
 
-    pdf_bytes = _build_pdf_bytes(chart_buffers)
+    html_bytes = _build_html_report(chart_figs, summary_df, period_label, end_str)
     csv_bytes = summary_df.to_csv(index=False).encode("utf-8-sig")
 
     col_dl1, col_dl2 = st.columns(2)
@@ -494,15 +566,14 @@ def render() -> None:
             key="pbr_per_dl_csv",
         )
     with col_dl2:
-        if pdf_bytes:
-            st.download_button(
-                label="📥 차트 PDF 다운로드 (.pdf)",
-                data=pdf_bytes,
-                file_name=f"PBR_PER_{period_label}_{end_str}.pdf",
-                mime="application/pdf",
-                use_container_width=True,
-                key="pbr_per_dl_pdf",
-            )
+        st.download_button(
+            label="📥 차트 리포트 HTML 다운로드 (.html)",
+            data=html_bytes,
+            file_name=f"PBR_PER_{period_label}_{end_str}.html",
+            mime="text/html",
+            use_container_width=True,
+            key="pbr_per_dl_html",
+        )
 
 
 if __name__ == "__main__":
