@@ -21,6 +21,55 @@ def _is_divider_entry(name: str) -> bool:
     return s == DIVIDER_TOKEN or s.startswith(DIVIDER_PREFIX)
 
 
+def _parse_order_tuple(val) -> tuple[int, int, str]:
+    """'1-1', '2-3', '10' 등의 계층형 순서 문자열을 자연 정렬용 튜플로 변환합니다."""
+    s = str(val or "").strip()
+    if not s:
+        return (999999, 999999, "")
+    parts = re.split(r"[-._]", s)
+    nums: list[int] = []
+    for p in parts:
+        p_clean = p.strip()
+        if p_clean.isdigit():
+            nums.append(int(p_clean))
+        else:
+            break
+    if not nums:
+        return (999999, 999999, s)
+    major = nums[0]
+    minor = nums[1] if len(nums) > 1 else 0
+    return (major, minor, s)
+
+
+def _format_hierarchical_orders(rows: list[dict]) -> list[dict]:
+    """
+    구분선을 대분류(1, 2, 3...) 경계로 삼아
+    구분선 자체는 '1', '2', ... 로 두고 그룹 내 항목은 '1-1', '1-2', '2-1', '2-2', '2-3' 형태로 부여합니다.
+    """
+    has_any_divider = any(
+        (r.get("구분") == "구분선" or _is_divider_entry(r.get("프로그램명", "")))
+        for r in rows
+    )
+    section_no = 1 if not has_any_divider else 0
+    item_no = 0
+    out: list[dict] = []
+
+    for r in rows:
+        item = dict(r)
+        is_div = item.get("구분") == "구분선" or _is_divider_entry(item.get("프로그램명", ""))
+        if is_div:
+            section_no += 1
+            item_no = 0
+            item["순서"] = f"{section_no}"
+        else:
+            if section_no == 0:
+                section_no = 1
+            item_no += 1
+            item["순서"] = f"{section_no}-{item_no}"
+        out.append(item)
+    return out
+
+
 def _normalize_divider_label(raw_label: str) -> str:
     label = (raw_label or "").strip()
     if label.startswith(DIVIDER_PREFIX):
@@ -40,98 +89,97 @@ def _scan_module_files() -> list[str]:
 
 
 def _load_menu_config(module_files: list[str]) -> pd.DataFrame:
-    """저장된 menu_config.json을 불러와 현재 modules 폴더의 파일 목록 및 구분선과 병합합니다."""
     saved_rows: list[dict] = []
-    if CONFIG_PATH.exists():
+    if CONFIG_FILE.exists():
         try:
-            payload = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
-            if isinstance(payload, dict) and isinstance(payload.get("menus"), list):
-                saved_rows = payload["menus"]
-            elif isinstance(payload, list):
-                saved_rows = payload
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("items"), list):
+                saved_rows = data["items"]
+            elif isinstance(data, list):
+                saved_rows = data
         except Exception:
             saved_rows = []
 
-    merged: list[dict] = []
-    seen_files: set[str] = set()
-    div_idx = 0
+    rows: list[dict] = []
+    seen_modules: set[str] = set()
 
-    for row in saved_rows:
-        if not isinstance(row, dict) or not row.get("프로그램명"):
+    for idx_row, item in enumerate(saved_rows, start=1):
+        if not isinstance(item, dict):
             continue
-        raw_name = str(row["프로그램명"]).strip()
-        kind = str(row.get("구분", "")).strip()
-        is_on = bool(row.get("on/off", True))
-        order_val = int(pd.to_numeric(row.get("순서", 999), errors="coerce") or 999)
+        item_type = str(item.get("type") or item.get("구분") or "프로그램").strip()
+        name = str(item.get("module") or item.get("프로그램명") or "").strip()
+        order_raw = str(item.get("순서") if item.get("순서") is not None else item.get("order", idx_row)).strip() or str(idx_row)
+        enabled = _parse_enabled(item.get("enabled", item.get("on/off", True)))
 
-        if kind == "구분선" or _is_divider_entry(raw_name):
-            div_idx += 1
-            merged.append({
-                "순서": order_val,
+        if item_type == "구분선" or _is_divider_entry(name):
+            rows.append({
+                "_sort_key": _parse_order_tuple(order_raw),
+                "_seq": idx_row,
+                "순서": order_raw,
                 "구분": "구분선",
-                "프로그램명": _normalize_divider_label(raw_name),
-                "on/off": is_on,
+                "프로그램명": _normalize_divider_label(name),
+                "on/off": enabled,
             })
-        elif raw_name in module_files and raw_name not in seen_files:
-            seen_files.add(raw_name)
-            merged.append({
-                "순서": order_val,
+        elif name:
+            rows.append({
+                "_sort_key": _parse_order_tuple(order_raw),
+                "_seq": idx_row,
+                "순서": order_raw,
                 "구분": "프로그램",
-                "프로그램명": raw_name,
-                "on/off": is_on,
+                "프로그램명": name,
+                "on/off": enabled,
             })
+            seen_modules.add(name)
 
-    max_order = max((r["순서"] for r in merged), default=0)
-    for fname in module_files:
-        if fname not in seen_files:
-            max_order += 1
-            merged.append({
-                "순서": max_order,
+    max_major = max((r["_sort_key"][0] for r in rows if r["_sort_key"][0] < 999999), default=0)
+    for mod in module_files:
+        if mod not in seen_modules:
+            max_major += 1
+            rows.append({
+                "_sort_key": (max_major, 0, f"{max_major}-1"),
+                "_seq": len(rows) + 1,
+                "순서": f"{max_major}-1",
                 "구분": "프로그램",
-                "프로그램명": fname,
+                "프로그램명": mod,
                 "on/off": True,
             })
 
-    if not merged:
+    if not rows:
         return pd.DataFrame(columns=["순서", "구분", "프로그램명", "on/off"])
 
-    df = pd.DataFrame(merged).sort_values(by=["순서", "구분", "프로그램명"]).reset_index(drop=True)
-    df["순서"] = range(1, len(df) + 1)
+    rows.sort(key=lambda r: (r["_sort_key"], r["_seq"]))
+    formatted = _format_hierarchical_orders(rows)
+    df = pd.DataFrame(formatted)
     return df[["순서", "구분", "프로그램명", "on/off"]]
 
-
 def _build_config_payload(df: pd.DataFrame) -> dict:
-    """DataFrame을 menu_config.json 저장용 dict로 변환합니다."""
     work = df.copy()
-    work["순서"] = pd.to_numeric(work["순서"], errors="coerce").fillna(999).astype(int)
-    work["on/off"] = work["on/off"].astype(bool)
-    work["프로그램명"] = work["프로그램명"].astype(str).str.strip()
-    work = work[work["프로그램명"] != ""].copy()
-    work = work.sort_values(by=["순서", "구분", "프로그램명"]).reset_index(drop=True)
-    work["순서"] = range(1, len(work) + 1)
+    work["순서"] = work["순서"].astype(str).str.strip()
+    work["_sort_key"] = work["순서"].apply(_parse_order_tuple)
+    work["_seq"] = range(len(work))
+    work = work.sort_values(by=["_sort_key", "_seq"]).reset_index(drop=True)
 
-    records: list[dict] = []
-    for _, r in work.iterrows():
+    formatted = _format_hierarchical_orders(work.to_dict("records"))
+    items: list[dict] = []
+    for r in formatted:
+        prog_name = str(r.get("프로그램명", "")).strip()
         kind = str(r.get("구분", "프로그램")).strip()
-        prog_name = str(r["프로그램명"]).strip()
         if kind == "구분선" or _is_divider_entry(prog_name):
-            prog_name = _normalize_divider_label(prog_name)
             kind = "구분선"
-        else:
-            kind = "프로그램"
-        records.append({
-            "순서": int(r["순서"]),
-            "구분": kind,
-            "프로그램명": prog_name,
-            "on/off": bool(r["on/off"]),
+            prog_name = _normalize_divider_label(prog_name)
+        if not prog_name:
+            continue
+        items.append({
+            "순서": str(r["순서"]),
+            "order": str(r["순서"]),
+            "type": kind,
+            "module": prog_name,
+            "enabled": _parse_enabled(r.get("on/off", True)),
         })
-
     return {
-        "updated_at": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S (KST)"),
-        "count": len(records),
-        "menus": records,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "items": items,
     }
-
 
 def _save_menu_config(df: pd.DataFrame) -> dict:
     """메뉴 설정 DataFrame을 assets/menu_config.json에 저장하고 payload를 반환합니다."""
@@ -185,12 +233,9 @@ def render():
             key="menu_update_div_label",
         )
     with col_div_pos:
-        div_order = st.number_input(
-            "삽입 순서",
-            min_value=1,
-            max_value=max(1, len(df) + 1),
-            value=max(1, len(df) + 1),
-            step=1,
+        div_order = st.text_input(
+            "삽입 순서 (예: 1-1, 2-3, 3)",
+            value=f"{max((_parse_order_tuple(x)[0] for x in df['순서'] if _parse_order_tuple(x)[0] < 999999), default=0) + 1}",
             key="menu_update_div_order",
         )
     with col_div_btn:
@@ -199,18 +244,18 @@ def render():
             current_payload = _build_config_payload(df)
             rows = current_payload["menus"]
             new_row = {
-                "순서": int(div_order),
+                "순서": str(div_order).strip() or "1",
                 "구분": "구분선",
                 "프로그램명": _normalize_divider_label(div_label),
                 "on/off": True,
             }
             for r in rows:
-                if r["순서"] >= int(div_order):
-                    r["순서"] += 1
+                if _parse_order_tuple(r["순서"]) >= _parse_order_tuple(div_order):
+                    maj, min_v, _ = _parse_order_tuple(r["순서"])
+                    r["순서"] = f"{maj + 1}-{max(min_v, 1)}"
             rows.append(new_row)
-            rows.sort(key=lambda x: (x["순서"], x["프로그램명"]))
-            for i, r in enumerate(rows, start=1):
-                r["순서"] = i
+            rows.sort(key=lambda x: (_parse_order_tuple(x["순서"]), x["프로그램명"]))
+            rows = _format_hierarchical_orders(rows)
             CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
             CONFIG_PATH.write_text(
                 json.dumps(
@@ -229,7 +274,7 @@ def render():
 
     st.markdown("### 메뉴 및 구분선 목록 편집")
     st.caption(
-        "`순서` 숫자를 수정하고 저장하면 해당 순서대로 정렬됩니다. "
+        "`순서`를 `1-1`, `1-2`, `2-1`, `2-2`, `2-3` 형태로 수정하고 저장하면 해당 순서대로 정렬됩니다. "
         "구분선의 `프로그램명`은 `---` 또는 `---:섹션명` 형식으로 수정할 수 있으며, `on/off` 해제 시 숨겨집니다."
     )
 
@@ -239,13 +284,10 @@ def render():
         hide_index=True,
         num_rows="dynamic",
         column_config={
-            "순서": st.column_config.NumberColumn(
+            "순서": st.column_config.TextColumn(
                 "순서",
-                min_value=1,
-                step=1,
-                format="%d",
-                width="small",
-                help="작은 숫자일수록 메뉴 상단에 표시됩니다.",
+                help="예: 1-1, 1-2, 2-1, 2-2, 2-3 (구분선·그룹 기준 자동 정렬)",
+                required=True,
             ),
             "구분": (
                 st.column_config.SelectColumn(
