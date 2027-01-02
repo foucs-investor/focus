@@ -531,7 +531,7 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
         )
 
     if target_ts in sub.index:
-        fig.add_vline(x=target_ts, line_width=1.6, line_dash="dash", line_color="#fbbf24")
+        fig.add_vline(x=target_ts, line_width=1.6, line_dash="dash", line_color="#fbbf24", row="all", col=1)
 
     vol_colors = ["#ef4444" if c >= o else "#3b82f6" for c, o in zip(sub["Close"], sub["Open"])]
     fig.add_trace(
@@ -920,11 +920,15 @@ def render() -> None:
                     key="five_steps_date_input",
                 )
             else:
-                chk_c1, chk_c2 = st.columns(2)
-                with chk_c1:
-                    show_surge = st.checkbox("급등", value=True, key="five_steps_show_surge")
-                with chk_c2:
-                    show_drop = st.checkbox("급락", value=False, key="five_steps_show_drop")
+                spike_mode = st.radio(
+                    "변곡점 방향",
+                    options=["급등", "급락", "모두"],
+                    index=0,
+                    horizontal=True,
+                    key="five_steps_spike_mode",
+                )
+                show_surge = spike_mode in ("급등", "모두")
+                show_drop = spike_mode in ("급락", "모두")
                 st.caption("미입력 시 선택한 방향의 **ATR(14) × 배수 이상** 최근일 탐색")
         with c3:
             atr_mult_threshold = st.number_input(
