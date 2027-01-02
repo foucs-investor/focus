@@ -38,6 +38,18 @@ def _load_module_from_path(module_path: Path):
     return mod
 
 
+def _order_sort_key(val) -> tuple[int, int, str]:
+    s = str(val or "").strip()
+    if not s:
+        return (999999, 999999, "")
+    parts = [p.strip() for p in s.replace(".", "-").replace("_", "-").split("-") if p.strip().isdigit()]
+    if not parts:
+        return (999999, 999999, s)
+    major = int(parts[0])
+    minor = int(parts[1]) if len(parts) > 1 else 0
+    return (major, minor, s)
+
+
 def _get_ordered_menu_items() -> list[tuple[str, object]]:
     """
     assets/menu_config.json을 읽어 순서대로 정렬하고 on/off가 True(on)인 항목만 반환합니다.
@@ -68,7 +80,7 @@ def _get_ordered_menu_items() -> list[tuple[str, object]]:
 
     sorted_rows = sorted(
         (r for r in rows if isinstance(r, dict) and r.get("프로그램명")),
-        key=lambda r: (int(r.get("순서", 999)), str(r.get("프로그램명", ""))),
+        key=lambda r: (_order_sort_key(r.get("순서", "999")), str(r.get("프로그램명", ""))),
     )
 
     ordered_items: list[tuple[str, object]] = []
