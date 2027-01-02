@@ -747,7 +747,7 @@ def _build_kospi_kosdaq_ma_chart(
     start_ts: pd.Timestamp,
     end_ts: pd.Timestamp,
 ) -> go.Figure:
-    """중기 탭 상단: 좌측 KOSPI 지수(+20/50/200일선), 우측 KOSDAQ 지수(+20/50/200일선)"""
+    """기본값: KOSPI 지수(+20/50/200일선) 표시, KOSDAQ은 범례 클릭 시 표시(legendonly). 마우스 구간 조회(dragmode=zoom, rangeslider, selector) 지원."""
     fig = make_subplots(specs=[[{"secondary_y": True}]])
 
     def _add_index_and_mas(
@@ -756,6 +756,7 @@ def _build_kospi_kosdaq_ma_chart(
         line_color: str,
         secondary: bool,
         ma_styles: dict[int, tuple[str, str]],
+        visible_mode: bool | str = True,
     ):
         if s is None or s.empty:
             return
@@ -771,6 +772,7 @@ def _build_kospi_kosdaq_ma_chart(
                 y=s_view.values,
                 mode="lines",
                 name=f"{label} 지수 ({'좌측' if not secondary else '우측'})",
+                visible=visible_mode,
                 line=dict(color=line_color, width=2.5),
                 hovertemplate=f"%{{x|%Y-%m-%d}}<br>{label}: <b>%{{y:,.2f}}</b><extra></extra>",
             ),
@@ -784,6 +786,7 @@ def _build_kospi_kosdaq_ma_chart(
                     y=m_view.values,
                     mode="lines",
                     name=f"{label} {w}일선",
+                    visible=visible_mode,
                     line=dict(color=c_hex, width=1.4, dash=dash_style),
                     hovertemplate=f"%{{x|%Y-%m-%d}}<br>{label} {w}일선: %{{y:,.2f}}<extra></extra>",
                 ),
@@ -800,6 +803,7 @@ def _build_kospi_kosdaq_ma_chart(
             50: ("#fb923c", "dash"),
             200: ("#a78bfa", "dot"),
         },
+        visible_mode=True,
     )
     _add_index_and_mas(
         kosdaq_daily,
@@ -811,19 +815,21 @@ def _build_kospi_kosdaq_ma_chart(
             50: ("#f472b6", "dashdot"),
             200: ("#2dd4bf", "dot"),
         },
+        visible_mode="legendonly",
     )
 
     fig.update_layout(
         title=dict(
-            text="<b>KOSPI(좌측) · KOSDAQ(우측) 지수 및 이동평균선 (20일 · 50일 · 200일)</b>",
+            text="<b>KOSPI(기본 표시) · KOSDAQ(범례 클릭 시 표시) 지수 및 이동평균선 (20·50·200일)</b>",
             font=dict(size=15, color="#f8fafc"),
             x=0.02,
             y=0.97,
         ),
         paper_bgcolor="#0f172a",
         plot_bgcolor="#0f172a",
-        height=430,
-        margin=dict(l=60, r=60, t=72, b=36),
+        height=500,
+        dragmode="zoom",
+        margin=dict(l=60, r=60, t=76, b=40),
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -849,9 +855,21 @@ def _build_kospi_kosdaq_ma_chart(
     fig.update_xaxes(
         gridcolor="#1e293b",
         tickfont=dict(color="#cbd5e1", size=10.5),
+        rangeslider=dict(visible=True, thickness=0.07, bgcolor="#1e293b"),
+        rangeselector=dict(
+            bgcolor="#1e293b",
+            activecolor="#38bdf8",
+            font=dict(color="#f8fafc", size=10),
+            buttons=[
+                dict(count=1, label="1M", step="month", stepmode="backward"),
+                dict(count=3, label="3M", step="month", stepmode="backward"),
+                dict(count=6, label="6M", step="month", stepmode="backward"),
+                dict(count=1, label="1Y", step="year", stepmode="backward"),
+                dict(step="all", label="ALL"),
+            ],
+        ),
     )
     return fig
-
 
 # ==============================================================================
 # 4. 메인 렌더링
@@ -3126,7 +3144,8 @@ def _render_short_tab():
     if not buy_signals.empty:
         fig.add_trace(go.Scatter(x=buy_signals.index, y=buy_signals[target_market], mode="markers", name=f"저점 신호 ({buy_threshold}점↑)", marker=dict(color="#ef4444", size=6, symbol="circle")), row=1, col=1)
 
-    fig.update_layout(height=680, template="plotly_dark", hovermode="x unified", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1), margin=dict(l=20, r=20, t=50, b=20))
+    fig.update_layout(height=720, template="plotly_dark", dragmode="zoom", hovermode="x unified", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1), margin=dict(l=20, r=20, t=50, b=20))
+    fig.update_xaxes(rangeslider=dict(visible=True, thickness=0.06, bgcolor="#1e293b"), row=2, col=1)
     fig.update_yaxes(title_text="지수 (pt)", row=1, col=1)
     fig.update_yaxes(title_text="저점 점수 (0~100)", range=[0, 105], row=2, col=1)
     st.plotly_chart(fig, use_container_width=True)
