@@ -70,11 +70,11 @@ def _to_float(val: Any) -> float | None:
 
 # 프로젝트 내 고정 JSON 매핑 파일 탐색 경로 (루트/assets/data 폴더 지원)
 MAPPING_JSON_CANDIDATES: tuple[Path, ...] = (
-    Path("assets/naver_sector_mapping.json"),
-    Path("data/naver_sector_mapping.json"),
-    Path("naver_sector_mapping.json"),
-    Path(__file__).resolve().parent / "assets" / "naver_sector_mapping.json",
-    Path(__file__).resolve().parent.parent / "assets" / "naver_sector_mapping.json",
+    Path("assets/all_stocks.json"),
+    Path("data/all_stocks.json"),
+    Path("all_stocks.json"),
+    Path(__file__).resolve().parent / "assets" / "all_stocks.json",
+    Path(__file__).resolve().parent.parent / "assets" / "all_stocks.json",
 )
 
 def _clean_mapping_df(df: pd.DataFrame, src_label: str) -> tuple[pd.DataFrame, str]:
@@ -118,7 +118,7 @@ def _clean_mapping_df(df: pd.DataFrame, src_label: str) -> tuple[pd.DataFrame, s
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _load_local_mapping() -> tuple[pd.DataFrame, str]:
-    """저장된 JSON(assets/naver_sector_mapping.json 등)을 우선 로드하고, 없으면 로컬 엑셀/CSV를 탐색."""
+    """저장된 JSON(assets/all_stocks.json 등)을 우선 로드하고, 없으면 로컬 엑셀/CSV를 탐색."""
     for p in MAPPING_JSON_CANDIDATES:
         if p.exists():
             try:
@@ -147,7 +147,7 @@ def _load_local_mapping() -> tuple[pd.DataFrame, str]:
             except Exception:
                 continue
 
-    return pd.DataFrame(DEFAULT_MAPPING_ROWS), "내장 샘플 매핑(assets/naver_sector_mapping.json 없음)"
+    return pd.DataFrame(DEFAULT_MAPPING_ROWS), "내장 샘플 매핑(assets/all_stocks.json 없음)"
 
 @st.cache_data(ttl=600, show_spinner=False)
 def _fetch_naver_official_sectors() -> dict[str, dict[str, Any]]:
