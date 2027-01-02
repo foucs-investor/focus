@@ -489,9 +489,10 @@ def _build_investor_excel_bytes(
 
 
 def _fetch_index_ohlcv(market: str, days: int = 420) -> pd.Series:
-    """벤치마크 지수(KOSPI/KOSDAQ) 종가 조회"""
+    """벤치마크 지수(KOSPI/KOSDAQ) 종가 조회 (FDR -> yfinance -> 네이버 fchart 폴백)"""
     sym_fdr = "KQ11" if market == "KOSDAQ" else "KS11"
     sym_yf = "^KQ11" if market == "KOSDAQ" else "^KS11"
+    sym_naver = "KOSDAQ" if market == "KOSDAQ" else "KOSPI"
     start_dt = (datetime.now(KST) - timedelta(days=days)).strftime("%Y-%m-%d")
     try:
         import FinanceDataReader as fdr
@@ -499,7 +500,9 @@ def _fetch_index_ohlcv(market: str, days: int = 420) -> pd.Series:
         idf = fdr.DataReader(sym_fdr, start_dt)
         if isinstance(idf, pd.DataFrame) and not idf.empty and "Close" in idf.columns:
             idf.index = pd.to_datetime(idf.index)
-            return pd.to_numeric(idf["Close"], errors="coerce").dropna().sort_index()
+            s = pd.to_numeric(idf["Close"], errors="coerce").dropna().sort_index()
+            if not s.empty:
+                return s
     except Exception:
         pass
     try:
@@ -508,7 +511,37 @@ def _fetch_index_ohlcv(market: str, days: int = 420) -> pd.Series:
             if isinstance(ydf.columns, pd.MultiIndex):
                 ydf.columns = ydf.columns.get_level_values(0)
             ydf.index = pd.to_datetime(ydf.index)
-            return pd.to_numeric(ydf["Close"], errors="coerce").dropna().sort_index()
+            s = pd.to_numeric(ydf["Close"], errors="coerce").dropna().sort_index()
+            if not s.empty:
+                return s
+    except Exception:
+        pass
+    try:
+        resp = requests.get(
+            "https://api.finance.naver.com/siseJson.naver",
+            params={
+                "symbol": sym_naver,
+                "requestType": "1",
+                "startTime": start_dt.replace("-", ""),
+                "endTime": datetime.now(KST).strftime("%Y%m%d"),
+                "timeframe": "day",
+            },
+            headers=HEADERS,
+            timeout=5,
+        )
+        txt = resp.text.strip().replace("'", '"')
+        import json
+        rows = json.loads(txt)
+        recs = []
+        for r in rows[1:]:
+            if isinstance(r, list) and len(r) >= 5:
+                dt_s = str(r[0]).strip()
+                cl_v = r[4]
+                if len(dt_s) == 8 and cl_v is not None:
+                    recs.append((pd.to_datetime(dt_s, format="%Y%m%d"), float(cl_v)))
+        if recs:
+            idx_vals, close_vals = zip(*recs)
+            return pd.Series(close_vals, index=pd.DatetimeIndex(idx_vals)).sort_index()
     except Exception:
         pass
     return pd.Series(dtype=float)
@@ -561,13 +594,26 @@ def _select_target_date(
 def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str, code: str, idx_series: pd.Series | None = None, rs_window: int = 252) -> go.Figure:
     """가격 + 이동평균 + ATR*1.5 급등/급락 마커 + 거래량 + 맨스필드 RS 3단 차트"""
     work_df = df.copy()
-    rs_series = pd.Series(dtype=float)
+    rs_series = pd.Series(0.0, index=work_df.index, dtype=float)
     if idx_series is not None and not idx_series.empty:
-        aligned_idx = idx_series.reindex(work_df.index).ffill()
-        rp = (work_df["Close"] / aligned_idx.replace(0, np.nan)) * 100.0
-        win = max(20, min(rs_window, len(rp.dropna())))
-        rp_ma = rp.rolling(window=win, min_periods=max(20, win // 3)).mean()
-        rs_series = ((rp / rp_ma.replace(0, np.nan)) - 1.0) * 100.0
+        aligned_idx = idx_series.reindex(work_df.index).ffill().bfill()
+        valid_idx = aligned_idx.replace(0, np.nan)
+        rp = (work_df["Close"] / valid_idx) * 100.0
+        rp_clean = rp.dropna()
+        if len(rp_clean) >= 5:
+            win = max(5, min(rs_window, len(rp_clean)))
+            min_p = max(5, min(20, win // 4))
+            rp_ma = rp.rolling(window=win, min_periods=min_p).mean()
+            calc_rs = ((rp / rp_ma.replace(0, np.nan)) - 1.0) * 100.0
+            rs_series = calc_rs.fillna(0.0)
+    else:
+        # 지수 데이터가 비어있을 때 종가 기준 252일(또는 가용 기간) 이동평균 대비 상대강도 폴백
+        close_s = work_df["Close"].astype(float)
+        win = max(5, min(rs_window, len(close_s)))
+        min_p = max(5, min(20, win // 4))
+        ma_ref = close_s.rolling(window=win, min_periods=min_p).mean()
+        calc_rs = ((close_s / ma_ref.replace(0, np.nan)) - 1.0) * 100.0
+        rs_series = calc_rs.fillna(0.0)
     work_df["Mansfield_RS"] = rs_series
 
     # 최근 1년 (약 252거래일)
@@ -768,6 +814,9 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
             showarrow=False, font=dict(color="#94a3b8", size=12),
         )
 
+    fig.update_xaxes(tickformat="%Y-%m-%d", showticklabels=True, row=1, col=1)
+    fig.update_xaxes(tickformat="%Y-%m-%d", showticklabels=True, row=2, col=1)
+    fig.update_xaxes(tickformat="%Y-%m-%d", showticklabels=True, row=3, col=1)
     fig.update_yaxes(title_text="주가(원)", row=1, col=1)
     fig.update_yaxes(title_text="거래량", row=2, col=1)
     fig.update_yaxes(title_text="맨스필드 RS", row=3, col=1)
