@@ -927,6 +927,18 @@ ALL_STOCKS_JSON_PATH_LONG = os.path.join(
     "assets",
     "all_stocks.json",
 )
+
+def _resolve_all_stocks_json_path_long() -> str:
+    """./assets/all_stocks.json 경로를 탐색합니다."""
+    candidates = [
+        ALL_STOCKS_JSON_PATH_LONG,
+        os.path.join(os.getcwd(), "assets", "all_stocks.json"),
+        "assets/all_stocks.json",
+    ]
+    for p in candidates:
+        if p and os.path.exists(p):
+            return p
+    return candidates[0]
 # ==============================================================================
 # 2. 지수 조회 함수 (yfinance / pykrx)
 # ==============================================================================
