@@ -158,17 +158,92 @@ def resolve_ticker(query: str, ticker_map: dict[str, str]) -> tuple[str, str, st
     raise ValueError(f"'{q}'에 해당하는 종목을 찾을 수 없습니다.")
 
 
+import json
+import os
 import urllib.request
 
-try:
-    from bs4 import BeautifulSoup as _BeautifulSoup
-except Exception:
-    _BeautifulSoup = None
+APIFY_MCP_CONSENSUS_URL = (
+    "https://mcp.apify.com/?tools=actors,docs,rosybloomstudio/korea-stock-disclosure-digest"
+)
+
+
+def _extract_consensus_from_payload(payload: object) -> dict:
+    """Apify MCP 응답(JSON/텍스트)에서 목표주가, 투자의견, 추정 PER/PBR/EPS/BPS 및 요약 텍스트를 추출합니다."""
+    out = {
+        "목표주가": None,
+        "투자의견": "-",
+        "추정EPS": None,
+        "추정BPS": None,
+        "추정PER": None,
+        "추정PBR": None,
+        "요약": "",
+        "출처": "Apify MCP (Korea Stock Data API)",
+    }
+    text_blobs: list[str] = []
+
+    def _walk(obj: object) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    if any(x in kl for x in ("target_price", "targetprice", "목표주가")):
+                        out["목표주가"] = float(v)
+                    elif any(x in kl for x in ("forward_per", "est_per", "consensus_per", "추정per")):
+                        out["추정PER"] = float(v)
+                    elif any(x in kl for x in ("forward_pbr", "est_pbr", "consensus_pbr", "추정pbr")):
+                        out["추정PBR"] = float(v)
+                    elif any(x in kl for x in ("forward_eps", "est_eps", "추정eps")):
+                        out["추정EPS"] = float(v)
+                    elif any(x in kl for x in ("forward_bps", "est_bps", "추정bps")):
+                        out["추정BPS"] = float(v)
+                elif isinstance(v, str):
+                    if any(x in kl for x in ("rating", "opinion", "투자의견")) and len(v) < 40:
+                        out["투자의견"] = v.strip()
+                    if any(x in kl for x in ("summary", "consensus", "digest", "text", "content")):
+                        text_blobs.append(v.strip())
+                    if v.lstrip().startswith(("{", "[")):
+                        _walk(v)
+                elif isinstance(v, (list, dict)):
+                    _walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+        elif isinstance(obj, str):
+            s = obj.strip()
+            if s.startswith(("{", "[")):
+                try:
+                    _walk(json.loads(s))
+                except Exception:
+                    text_blobs.append(s)
+            elif s:
+                text_blobs.append(s)
+
+    _walk(payload)
+
+    joined = " ".join(text_blobs)
+    if out["목표주가"] is None:
+        m = re.search(r"(?:target\s*price|목표주가)[^0-9]{0,20}([0-9]{2,3}(?:,[0-9]{3})+|[0-9]{4,7})", joined, re.I)
+        if m:
+            out["목표주가"] = float(m.group(1).replace(",", ""))
+    if out["추정PER"] is None:
+        m = re.search(r"(?:fwd|forward|est|consensus)?\s*P/?E\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)", joined, re.I)
+        if m:
+            out["추정PER"] = float(m.group(1))
+    if out["추정PBR"] is None:
+        m = re.search(r"(?:fwd|forward|est|consensus)?\s*P/?B\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)", joined, re.I)
+        if m:
+            out["추정PBR"] = float(m.group(1))
+
+    if text_blobs:
+        clean_blobs = [b for b in text_blobs if not b.lstrip().startswith(("{", "["))]
+        if clean_blobs:
+            out["요약"] = clean_blobs[0][:260]
+    return out
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_naver_consensus(ticker: str) -> dict:
-    """네이버증권 종목 메인 페이지에서 컨센서스(목표주가, 투자의견, 추정 EPS/BPS/PER/PBR)를 수집합니다."""
+def fetch_apify_consensus(ticker: str, company_name: str = "") -> dict:
+    """Apify MCP(Korea Stock Data API)에서 애널리스트 컨센서스 요약을 조회합니다."""
     default_res = {
         "목표주가": None,
         "투자의견": "-",
@@ -176,99 +251,68 @@ def fetch_naver_consensus(ticker: str) -> dict:
         "추정BPS": None,
         "추정PER": None,
         "추정PBR": None,
-        "출처": "네이버증권",
+        "요약": "",
+        "출처": "Apify MCP (Korea Stock Data API)",
     }
-    if _BeautifulSoup is None:
-        return default_res
 
-    url = f"https://finance.naver.com/item/main.naver?code={ticker}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Referer": "https://finance.naver.com/",
-        },
+    token = (
+        os.getenv("APIFY_TOKEN")
+        or os.getenv("APIFY_API_TOKEN")
+        or (st.secrets.get("APIFY_TOKEN", "") if hasattr(st, "secrets") else "")
     )
+    mcp_url = os.getenv("APIFY_MCP_CONSENSUS_URL") or APIFY_MCP_CONSENSUS_URL
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "User-Agent": "Mozilla/5.0",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    rpc_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rosybloomstudio/korea-stock-disclosure-digest",
+            "arguments": {
+                "ticker": ticker,
+                "symbol": ticker,
+                "company": company_name or ticker,
+                "includeConsensus": True,
+            },
+        },
+    }
+
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            raw = resp.read()
-        html = raw.decode("euc-kr", errors="ignore")
+        req = urllib.request.Request(
+            mcp_url,
+            data=json.dumps(rpc_payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            raw_txt = resp.read().decode("utf-8", errors="ignore")
     except Exception:
         return default_res
 
-    soup = _BeautifulSoup(html, "html.parser")
-
-    def _to_float(txt: str) -> float | None:
-        cleaned = re.sub(r"[^0-9.-]", "", (txt or "").strip())
-        if not cleaned or cleaned in ("-", "."):
-            return None
+    parsed_items: list[object] = []
+    for line in raw_txt.splitlines():
+        if line.startswith("data:"):
+            chunk = line[5:].strip()
+            if chunk and chunk != "[DONE]":
+                try:
+                    parsed_items.append(json.loads(chunk))
+                except Exception:
+                    parsed_items.append(chunk)
+    if not parsed_items and raw_txt.strip():
         try:
-            return float(cleaned)
+            parsed_items.append(json.loads(raw_txt.strip()))
         except Exception:
-            return None
+            parsed_items.append(raw_txt.strip())
 
-    # 목표주가 & 투자의견
-    target_price = None
-    opinion = "-"
-    try:
-        em_target = soup.select_one("div.tab_con1 em#target_stock_price") or soup.select_one("table.rwidth em")
-        if em_target:
-            target_price = _to_float(em_target.get_text())
-    except Exception:
-        pass
-
-    try:
-        opinion_el = soup.select_one("div.invest_opinion em") or soup.select_one("span.f_up em")
-        if opinion_el:
-            t = opinion_el.get_text(" ", strip=True)
-            if t:
-                opinion = t
-    except Exception:
-        pass
-
-    # cop_analysis(최근 연간/추정 실적 테이블)에서 추정치(E) 컬럼 추출
-    est_eps = est_bps = est_per = est_pbr = None
-    try:
-        table = soup.select_one("div.cop_analysis table")
-        if table:
-            rows = table.select("tr")
-            est_cols: list[int] = []
-            headers = rows[1].select("th") if len(rows) > 1 else []
-            for idx, th in enumerate(headers):
-                if "(E)" in th.get_text():
-                    est_cols.append(idx)
-            target_col = est_cols[0] if est_cols else -1
-
-            for tr in rows[2:]:
-                th = tr.select_one("th")
-                if not th:
-                    continue
-                row_name = th.get_text(" ", strip=True)
-                tds = tr.select("td")
-                if not tds:
-                    continue
-                col_idx = target_col if 0 <= target_col < len(tds) else len(tds) - 1
-                val = _to_float(tds[col_idx].get_text())
-                if "EPS" in row_name and est_eps is None:
-                    est_eps = val
-                elif "BPS" in row_name and est_bps is None:
-                    est_bps = val
-                elif "PER" in row_name and est_per is None:
-                    est_per = val
-                elif "PBR" in row_name and est_pbr is None:
-                    est_pbr = val
-    except Exception:
-        pass
-
-    return {
-        "목표주가": target_price,
-        "투자의견": opinion,
-        "추정EPS": est_eps,
-        "추정BPS": est_bps,
-        "추정PER": est_per,
-        "추정PBR": est_pbr,
-        "출처": "네이버증권",
-    }
+    return _extract_consensus_from_payload(parsed_items)
 
 
 def fetch_fundamental_data(ticker: str, start_str: str, end_str: str) -> pd.DataFrame | None:
@@ -450,8 +494,8 @@ def build_metrics_plotly_chart(
         subplot_titles=(
             f"PBR 추이 ({company_name})",
             f"PER 추이 ({company_name})",
-            "PBR 스프레드 Area (vs 평균 & 네이버 추정PBR)",
-            "PER 스프레드 Area (vs 평균 & 네이버 추정PER)",
+            "PBR 스프레드 Area (vs 평균 & 컨센서스 추정PBR)",
+            "PER 스프레드 Area (vs 평균 & 컨센서스 추정PER)",
         ),
     )
 
@@ -464,7 +508,7 @@ def build_metrics_plotly_chart(
     pbr_summary = ""
     per_summary = ""
 
-    # 상단 좌측: PBR + MA + 네이버 추정PBR
+    # 상단 좌측: PBR + MA + 컨센서스 추정PBR
     if "PBR" in df_plot.columns and df_plot["PBR"].notna().any():
         pbr_s = pd.to_numeric(df_plot["PBR"], errors="coerce").dropna()
         last_pbr = float(pbr_s.iloc[-1])
@@ -508,7 +552,7 @@ def build_metrics_plotly_chart(
             row=1, col=1,
         )
 
-        # 하단 좌측: PBR 스프레드 Area (EPS/BPS 제거, 평균 대비 및 네이버 추정PBR 스프레드)
+        # 하단 좌측: PBR 스프레드 Area (EPS/BPS 제거, 평균 대비 및 컨센서스 추정PBR 스프레드)
         pbr_spread_mean = df_plot["PBR"] - mean_pbr
         fig.add_trace(
             go.Scatter(
@@ -528,7 +572,7 @@ def build_metrics_plotly_chart(
                 row=2, col=1,
             )
 
-    # 상단 우측: PER + MA + 네이버 추정PER
+    # 상단 우측: PER + MA + 컨센서스 추정PER
     if "PER" in df_plot.columns and df_plot["PER"].notna().any():
         per_s = pd.to_numeric(df_plot["PER"], errors="coerce").dropna()
         last_per = float(per_s.iloc[-1])
@@ -572,7 +616,7 @@ def build_metrics_plotly_chart(
             row=1, col=2,
         )
 
-        # 하단 우측: PER 스프레드 Area (EPS/BPS 제거, 평균 대비 및 네이버 추정PER 스프레드)
+        # 하단 우측: PER 스프레드 Area (EPS/BPS 제거, 평균 대비 및 컨센서스 추정PER 스프레드)
         per_spread_mean = df_plot["PER"] - mean_per
         fig.add_trace(
             go.Scatter(
@@ -599,7 +643,7 @@ def build_metrics_plotly_chart(
         cons_txt.append(f"추정PBR {est_pbr:.2f}")
     if est_per is not None:
         cons_txt.append(f"추정PER {est_per:.2f}")
-    cons_line = "네이버 컨센서스: " + " | ".join(cons_txt) if cons_txt else "네이버 컨센서스: 조회값 없음"
+    cons_line = "Apify 컨센서스: " + " | ".join(cons_txt) if cons_txt else "Apify 컨센서스: 조회값 없음"
 
     subtitle_parts = [f"{company_name} ({ticker}) ─ 최근 {period_label} PBR·PER 추이 & 스프레드 (MA 20/50/200)"]
     if pbr_summary:
@@ -767,7 +811,7 @@ def render() -> None:
         if df.empty:
             df = df_full.copy()
 
-        consensus = fetch_naver_consensus(ticker)
+        consensus = fetch_apify_consensus(ticker, full_name)
         fig = build_metrics_plotly_chart(df_full, ticker, full_name, period_label, consensus=consensus)
         # Slice x-axis range to requested period while keeping 200MA warm-up
         fig.update_xaxes(range=[start_str, end_str])
@@ -850,7 +894,7 @@ def render() -> None:
                 f"**동인 요약 (최근 ~3개월 기준)**\n"
                 f"- **PBR × BPS 관점:** {drv_p.get('설명', '')}\n"
                 f"- **PER × EPS 관점:** {drv_e.get('설명', '')}\n"
-                f"- **네이버증권 컨센서스:** {cons_summary}"
+                f"- **Apify MCP 컨센서스:** {cons_summary}"
             )
             if "decomp_df" in item and not item["decomp_df"].empty:
                 st.dataframe(item["decomp_df"], use_container_width=True, hide_index=True)
