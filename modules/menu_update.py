@@ -1,6 +1,7 @@
 # modules/menu_update.py
 from datetime import datetime
 import json
+import re
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -14,6 +15,17 @@ CONFIG_PATH = MODULES_DIR.parent / "assets" / "menu_config.json"
 
 DIVIDER_TOKEN = "---"
 DIVIDER_PREFIX = "---:"
+
+
+def _parse_enabled(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val or "").strip().lower()
+    if s in {"false", "0", "off", "no", "n", "hide", "hidden"}:
+        return False
+    return True
 
 
 def _is_divider_entry(name: str) -> bool:
@@ -90,9 +102,9 @@ def _scan_module_files() -> list[str]:
 
 def _load_menu_config(module_files: list[str]) -> pd.DataFrame:
     saved_rows: list[dict] = []
-    if CONFIG_FILE.exists():
+    if CONFIG_PATH.exists():
         try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("items"), list):
                 saved_rows = data["items"]
             elif isinstance(data, list):
@@ -242,7 +254,15 @@ def render():
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
         if st.button("➕ 구분선 추가", use_container_width=True, key="menu_update_add_div"):
             current_payload = _build_config_payload(df)
-            rows = current_payload["menus"]
+            rows = [
+                {
+                    "순서": it.get("순서", it.get("order", "1")),
+                    "구분": it.get("type", "프로그램"),
+                    "프로그램명": it.get("module", ""),
+                    "on/off": bool(it.get("enabled", True)),
+                }
+                for it in current_payload.get("items", [])
+            ]
             new_row = {
                 "순서": str(div_order).strip() or "1",
                 "구분": "구분선",
