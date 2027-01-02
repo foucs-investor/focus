@@ -246,7 +246,20 @@ def _save_menu_config(df: pd.DataFrame) -> dict:
     """메뉴 설정 DataFrame을 assets/menu_config.json에 저장하고 payload를 반환합니다."""
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     payload = _build_config_payload(df)
+    menus_rows = [
+        {
+            "순서": it.get("순서", it.get("order", "1")),
+            "구분": it.get("type", "프로그램"),
+            "프로그램명": it.get("module", ""),
+            "메뉴이름": it.get("메뉴이름") or it.get("menu_name") or "",
+            "on/off": bool(it.get("enabled", True)),
+        }
+        for it in payload.get("items", [])
+    ]
+    payload["count"] = len(menus_rows)
+    payload["menus"] = menus_rows
     CONFIG_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    st.session_state.pop("menu_update_editor", None)
     return payload
 
 
@@ -302,7 +315,8 @@ def render():
     with col_div_btn:
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
         if st.button("➕ 구분선 추가", use_container_width=True, key="menu_update_add_div"):
-            current_payload = _build_config_payload(df)
+            base_df = edited_df.copy() if "edited_df" in locals() and edited_df is not None else df.copy()
+            current_payload = _build_config_payload(base_df)
             rows = [
                 {
                     "순서": it.get("순서", it.get("order", "1")),
@@ -314,20 +328,51 @@ def render():
                 for it in current_payload.get("items", [])
             ]
             div_prog = _normalize_divider_label(div_label)
+            target_order_raw = str(div_order).strip() or "1"
+            target_tuple = _parse_order_tuple(target_order_raw)
+            target_major = target_tuple[0] if target_tuple[0] < 999999 else 1
+
+            # 삽입 위치가 '2'처럼 대분류만 지정된 경우 '2-0'으로 취급해 해당 섹션 앞에 배치
+            insert_key = (target_major, 0, f"{target_major}-0") if "-" not in target_order_raw and "." not in target_order_raw else target_tuple
+
+            for r in rows:
+                r_key = _parse_order_tuple(r["순서"])
+                if r_key >= insert_key:
+                    maj, min_v, _ = r_key
+                    if r.get("구분") == "구분선" or _is_divider_entry(r.get("프로그램명", "")):
+                        r["순서"] = f"{maj + 1}-0"
+                    else:
+                        r["순서"] = f"{maj + 1}-{max(min_v, 1)}"
+
             new_row = {
-                "순서": str(div_order).strip() or "1",
+                "순서": f"{target_major}-0",
                 "구분": "구분선",
                 "프로그램명": div_prog,
                 "메뉴이름": _resolve_menu_display_name("구분선", div_prog),
                 "on/off": True,
             }
-            for r in rows:
-                if _parse_order_tuple(r["순서"]) >= _parse_order_tuple(div_order):
-                    maj, min_v, _ = _parse_order_tuple(r["순서"])
-                    r["순서"] = f"{maj + 1}-{max(min_v, 1)}"
             rows.append(new_row)
-            rows.sort(key=lambda x: (_parse_order_tuple(x["순서"]), x["프로그램명"]))
+            rows.sort(key=lambda x: (_parse_order_tuple(x["순서"]), 0 if (x.get("구분") == "구분선" or _is_divider_entry(x.get("프로그램명", ""))) else 1, x["프로그램명"]))
             rows = _format_hierarchical_orders(rows)
+
+            items_payload = []
+            for r in rows:
+                prog_name = str(r.get("프로그램명", "")).strip()
+                kind = str(r.get("구분", "프로그램")).strip()
+                if kind == "구분선" or _is_divider_entry(prog_name):
+                    kind = "구분선"
+                    prog_name = _normalize_divider_label(prog_name)
+                menu_name = str(r.get("메뉴이름") or "").strip() or _resolve_menu_display_name(kind, prog_name)
+                items_payload.append({
+                    "순서": str(r["순서"]),
+                    "order": str(r["순서"]),
+                    "type": kind,
+                    "module": prog_name,
+                    "menu_name": menu_name,
+                    "메뉴이름": menu_name,
+                    "enabled": _parse_enabled(r.get("on/off", True)),
+                })
+
             CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
             CONFIG_PATH.write_text(
                 json.dumps(
@@ -335,13 +380,16 @@ def render():
                         "updated_at": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S (KST)"),
                         "count": len(rows),
                         "menus": rows,
+                        "items": items_payload,
                     },
                     ensure_ascii=False,
                     indent=2,
                 ),
                 encoding="utf-8",
             )
-            st.success("구분선이 추가되었습니다.")
+            # data_editor 캐시(session_state) 초기화하여 추가된 구분선이 표에 즉시 반영되도록 함
+            st.session_state.pop("menu_update_editor", None)
+            st.success(f"구분선 '{div_prog}'이(가) 추가되었습니다.")
             st.rerun()
 
     st.markdown("### 메뉴 및 구분선 목록 편집")
