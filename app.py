@@ -147,19 +147,44 @@ def main():
         st.info("표시할 메뉴가 없습니다. `menu_update.py`에서 메뉴를 ON으로 설정해 주세요.")
         return
 
+    # 사이드바에 구분선과 메뉴를 순서대로 렌더링
+    # 중복 MENU_NAME 충돌 방지 (모듈명 병기)
+    seen_labels: dict[str, int] = {}
+    dedup_entries: list[tuple[str, Path]] = []
+    label_remap: dict[str, str] = {}
+    for lbl, p in menu_entries:
+        if lbl in seen_labels:
+            seen_labels[lbl] += 1
+            new_lbl = f"{lbl} ({p.stem})"
+            label_remap[p.stem] = new_lbl
+            dedup_entries.append((new_lbl, p))
+        else:
+            seen_labels[lbl] = 1
+            dedup_entries.append((lbl, p))
+    menu_entries = dedup_entries
+
+    updated_plan = []
+    for plan_type, plan_val in sidebar_render_plan:
+        if plan_type == "module":
+            match = next((lbl for lbl, p in menu_entries if lbl == plan_val or lbl.startswith(f"{plan_val} (")), plan_val)
+            updated_plan.append((plan_type, match))
+        else:
+            updated_plan.append((plan_type, plan_val))
+    sidebar_render_plan = updated_plan
+
     labels = [label for label, _ in menu_entries]
     if "main_sidebar_menu" not in st.session_state or st.session_state["main_sidebar_menu"] not in labels:
         st.session_state["main_sidebar_menu"] = labels[0]
 
     selected_label = st.session_state["main_sidebar_menu"]
-    for plan_type, plan_val in sidebar_render_plan:
+    for idx, (plan_type, plan_val) in enumerate(sidebar_render_plan):
         if plan_type == "divider":
             _render_sidebar_divider(plan_val)
         else:
             is_selected = plan_val == selected_label
             if st.sidebar.button(
                 plan_val,
-                key=f"sidebar_nav_{plan_val}",
+                key=f"sidebar_nav_{idx}_{plan_val}",
                 use_container_width=True,
                 type="primary" if is_selected else "secondary",
             ):
