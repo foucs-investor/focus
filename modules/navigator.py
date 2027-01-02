@@ -25,7 +25,7 @@ import yfinance as yf
 from firebase_store import is_firebase_configured, load_from_firebase, save_to_firebase
 
 # 사이드바 라디오 버튼에 표시될 메뉴명
-MENU_NAME = "navigator"
+MENU_NAME = "자료 정리"
 FIREBASE_NODE_PATH = "navigator_tags"
 FIREBASE_BLOG_LINKS_PATH = "recommended_links"
 KST = ZoneInfo("Asia/Seoul")
