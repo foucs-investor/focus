@@ -112,16 +112,15 @@ def _render_sidebar_divider(label: str) -> None:
     if label:
         safe_label = label.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         st.sidebar.markdown(
-            f'<div style="display:flex;align-items:center;gap:8px;margin:10px 0 6px 0;">'
-            f'<hr style="flex:1;border:none;border-top:1px solid #475569;margin:0;">'
-            f'<span style="font-size:11.5px;font-weight:700;color:#94a3b8;white-space:nowrap;">{safe_label}</span>'
+            f'<div style="display:flex;align-items:center;gap:8px;margin:12px 0 6px 0;">'
+            f'<span style="font-size:17.25px;font-weight:700;color:#94a3b8;white-space:nowrap;text-align:left;">{safe_label}</span>'
             f'<hr style="flex:1;border:none;border-top:1px solid #475569;margin:0;">'
             f'</div>',
             unsafe_allow_html=True,
         )
     else:
         st.sidebar.markdown(
-            '<hr style="border:none;border-top:1px solid #475569;margin:10px 0 6px 0;">',
+            '<hr style="border:none;border-top:1px solid #475569;margin:12px 0 6px 0;">',
             unsafe_allow_html=True,
         )
 
