@@ -822,17 +822,13 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
     fig.update_yaxes(title_text="맨스필드 RS", row=3, col=1)
 
     fig.update_layout(
+        title=f"{name} ({code}) 일봉 & ATR×1.5 변곡점 · 맨스필드 RS 차트 (최근 1년, 기준일: {target_ts.strftime('%Y-%m-%d')})",
         template="plotly_dark",
-        height=690,
-        margin=dict(l=60, r=24, t=78, b=42),
-        font=dict(size=15),
-        title=dict(
-            text=f"{name} ({code}) 일봉 & ATR×1.5 변곡점 · 맨스필드 RS 차트 (최근 1년, 기준일: {target_ts.strftime('%Y-%m-%d')})",
-            font=dict(size=22),
-        ),
+        height=640,
+        margin=dict(l=50, r=20, t=58, b=35),
         dragmode="pan",
         xaxis_rangeslider_visible=False,
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=15)),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=10)),
     )
     return fig
 
@@ -1122,28 +1118,6 @@ def _evaluate_priced_in_checklist(
 
 
 def render() -> None:
-    st.markdown(
-        """
-        <style>
-        html, body, [class*="css"], .stMarkdown, .stText, p, li, label, .stRadio label, .stCheckbox label {
-            font-size: 21px !important;
-        }
-        [data-testid="stMetricValue"] {
-            font-size: 36px !important;
-        }
-        [data-testid="stMetricLabel"] {
-            font-size: 20px !important;
-        }
-        .stCaption, [data-testid="stCaptionContainer"] {
-            font-size: 18px !important;
-        }
-        [data-testid="stDataFrame"] * {
-            font-size: 18px !important;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
     st.markdown("## 🔎 주가 확인 5단계 (기관투자자 급등/급락 원인 분석)")
     st.caption(
         "5단계 검증 프레임워크(변곡점/수급 → 공시/리포트 → EPS/PER → 동종업계 → 내러티브) 및 "
