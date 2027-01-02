@@ -814,8 +814,8 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
             showarrow=False, font=dict(color="#94a3b8", size=12),
         )
 
-    fig.update_xaxes(tickformat="%Y-%m-%d", showticklabels=True, row=1, col=1)
-    fig.update_xaxes(tickformat="%Y-%m-%d", showticklabels=True, row=2, col=1)
+    fig.update_xaxes(showticklabels=False, row=1, col=1)
+    fig.update_xaxes(showticklabels=False, row=2, col=1)
     fig.update_xaxes(tickformat="%Y-%m-%d", showticklabels=True, row=3, col=1)
     fig.update_yaxes(title_text="주가(원)", row=1, col=1)
     fig.update_yaxes(title_text="거래량", row=2, col=1)
