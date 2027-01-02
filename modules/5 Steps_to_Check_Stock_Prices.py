@@ -531,7 +531,17 @@ def _build_price_atr_chart(df: pd.DataFrame, target_ts: pd.Timestamp, name: str,
         )
 
     if target_ts in sub.index:
-        fig.add_vline(x=target_ts, line_width=1.6, line_dash="dash", line_color="#fbbf24", row="all", col=1)
+        fig.add_shape(
+            type="line",
+            x0=target_ts,
+            x1=target_ts,
+            y0=0,
+            y1=1,
+            xref="x",
+            yref="paper",
+            line=dict(color="#fbbf24", width=1.6, dash="dash"),
+            layer="above",
+        )
 
     vol_colors = ["#ef4444" if c >= o else "#3b82f6" for c, o in zip(sub["Close"], sub["Open"])]
     fig.add_trace(
