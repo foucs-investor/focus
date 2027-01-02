@@ -1,5 +1,5 @@
 {
-  "updated_at": "2027-01-02 15:03:11",
+  "updated_at": "2027-01-02 15:26:49",
   "items": [
     {
       "순서": "1-0",
@@ -77,14 +77,23 @@
       "순서": "1-8",
       "order": "1-8",
       "type": "프로그램",
+      "module": "today_news.py",
+      "menu_name": "오늘의 뉴스",
+      "메뉴이름": "오늘의 뉴스",
+      "enabled": true
+    },
+    {
+      "순서": "1-9",
+      "order": "1-9",
+      "type": "프로그램",
       "module": "99_excel_to_stocks_json.py",
       "menu_name": "엑셀->stocks.json변환",
       "메뉴이름": "엑셀->stocks.json변환",
       "enabled": false
     },
     {
-      "순서": "1-9",
-      "order": "1-9",
+      "순서": "1-10",
+      "order": "1-10",
       "type": "프로그램",
       "module": "99_psr_analysis.py",
       "menu_name": "📈 전종목 PSR 분석",
@@ -92,8 +101,8 @@
       "enabled": false
     },
     {
-      "순서": "1-10",
-      "order": "1-10",
+      "순서": "1-11",
+      "order": "1-11",
       "type": "프로그램",
       "module": "99_schedule.py",
       "menu_name": "주요 일정",
@@ -101,8 +110,8 @@
       "enabled": false
     },
     {
-      "순서": "1-11",
-      "order": "1-11",
+      "순서": "1-12",
+      "order": "1-12",
       "type": "프로그램",
       "module": "Ask_the_Disclosures.py",
       "menu_name": "공시에서 물어보기",
@@ -110,8 +119,8 @@
       "enabled": false
     },
     {
-      "순서": "1-12",
-      "order": "1-12",
+      "순서": "1-13",
+      "order": "1-13",
       "type": "프로그램",
       "module": "Sector_Returns_by_Period.py",
       "menu_name": "기간별(월별) 섹터별 수익률",
@@ -119,8 +128,8 @@
       "enabled": false
     },
     {
-      "순서": "1-13",
-      "order": "1-13",
+      "순서": "1-14",
+      "order": "1-14",
       "type": "프로그램",
       "module": "convert_excel_to_json.py",
       "menu_name": "전종목 엑셀 json 변환",
@@ -128,8 +137,8 @@
       "enabled": false
     },
     {
-      "순서": "1-14",
-      "order": "1-14",
+      "순서": "1-15",
+      "order": "1-15",
       "type": "프로그램",
       "module": "market_analysis_long_term.py",
       "menu_name": "시장분석(장기)",
@@ -137,8 +146,8 @@
       "enabled": false
     },
     {
-      "순서": "1-15",
-      "order": "1-15",
+      "순서": "1-16",
+      "order": "1-16",
       "type": "프로그램",
       "module": "market_analysis_medium_long_term.py",
       "menu_name": "시장분석(중장기)",
@@ -146,8 +155,8 @@
       "enabled": false
     },
     {
-      "순서": "1-16",
-      "order": "1-16",
+      "순서": "1-17",
+      "order": "1-17",
       "type": "프로그램",
       "module": "medium_market_analysis.py",
       "menu_name": "시장분석(중장기)",
@@ -155,8 +164,8 @@
       "enabled": false
     },
     {
-      "순서": "1-17",
-      "order": "1-17",
+      "순서": "1-18",
+      "order": "1-18",
       "type": "프로그램",
       "module": "navigator.py",
       "menu_name": "자료 정리",
@@ -317,7 +326,7 @@
       "enabled": true
     }
   ],
-  "count": 35,
+  "count": 36,
   "menus": [
     {
       "순서": "1-0",
@@ -378,68 +387,75 @@
     {
       "순서": "1-8",
       "구분": "프로그램",
+      "프로그램명": "today_news.py",
+      "메뉴이름": "오늘의 뉴스",
+      "on/off": true
+    },
+    {
+      "순서": "1-9",
+      "구분": "프로그램",
       "프로그램명": "99_excel_to_stocks_json.py",
       "메뉴이름": "엑셀->stocks.json변환",
       "on/off": false
     },
     {
-      "순서": "1-9",
+      "순서": "1-10",
       "구분": "프로그램",
       "프로그램명": "99_psr_analysis.py",
       "메뉴이름": "📈 전종목 PSR 분석",
       "on/off": false
     },
     {
-      "순서": "1-10",
+      "순서": "1-11",
       "구분": "프로그램",
       "프로그램명": "99_schedule.py",
       "메뉴이름": "주요 일정",
       "on/off": false
     },
     {
-      "순서": "1-11",
+      "순서": "1-12",
       "구분": "프로그램",
       "프로그램명": "Ask_the_Disclosures.py",
       "메뉴이름": "공시에서 물어보기",
       "on/off": false
     },
     {
-      "순서": "1-12",
+      "순서": "1-13",
       "구분": "프로그램",
       "프로그램명": "Sector_Returns_by_Period.py",
       "메뉴이름": "기간별(월별) 섹터별 수익률",
       "on/off": false
     },
     {
-      "순서": "1-13",
+      "순서": "1-14",
       "구분": "프로그램",
       "프로그램명": "convert_excel_to_json.py",
       "메뉴이름": "전종목 엑셀 json 변환",
       "on/off": false
     },
     {
-      "순서": "1-14",
+      "순서": "1-15",
       "구분": "프로그램",
       "프로그램명": "market_analysis_long_term.py",
       "메뉴이름": "시장분석(장기)",
       "on/off": false
     },
     {
-      "순서": "1-15",
+      "순서": "1-16",
       "구분": "프로그램",
       "프로그램명": "market_analysis_medium_long_term.py",
       "메뉴이름": "시장분석(중장기)",
       "on/off": false
     },
     {
-      "순서": "1-16",
+      "순서": "1-17",
       "구분": "프로그램",
       "프로그램명": "medium_market_analysis.py",
       "메뉴이름": "시장분석(중장기)",
       "on/off": false
     },
     {
-      "순서": "1-17",
+      "순서": "1-18",
       "구분": "프로그램",
       "프로그램명": "navigator.py",
       "메뉴이름": "자료 정리",
